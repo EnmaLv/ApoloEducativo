@@ -1,0 +1,1 @@
+"""Interfaz gráfica del asistente: la burbuja flotante (burbuja.py) y el puente para manejarla (puente.py)."""

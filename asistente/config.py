@@ -1,0 +1,91 @@
+"""Configuración central. Todo lo que se pueda querer cambiar vive aquí o en .env."""
+import os
+import sys
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+RAIZ = Path(__file__).resolve().parent.parent
+load_dotenv(RAIZ / ".env")
+
+NOMBRE = os.getenv("ASISTENTE_NOMBRE", "Apolo")
+HOME = Path.home()
+
+# Datos del asistente (registro, respaldos). Fuera del repositorio a propósito.
+DIR_DATOS = Path(os.getenv("XDG_DATA_HOME", HOME / ".local/share")) / "apolo"
+DIR_RESPALDOS = DIR_DATOS / "respaldos"
+ARCHIVO_REGISTRO = DIR_DATOS / "registro.jsonl"
+ARCHIVO_PERSONALIDAD = RAIZ / "personalidad.md"
+
+# Límites del agente
+MAX_PASOS = 8              # llamadas a herramientas encadenadas por turno
+MAX_MENSAJES = 30          # mensajes de historial que se envían al modelo
+MAX_SALIDA = 3000          # caracteres de salida de una herramienta que ve el modelo
+TIEMPO_COMANDO = 30        # segundos antes de matar un comando
+TIEMPO_LLM = 40            # segundos de espera por proveedor
+
+# Cadena de respaldo: se intenta en este orden. Los tres hablan el protocolo
+# de OpenAI, por eso basta una sola librería. Los modelos se cambian en .env
+# sin tocar código (los gratuitos rotan cada pocos meses).
+PROVEEDORES = [
+    {
+        "nombre": "gemini",
+        "base_url": "https://generativelanguage.googleapis.com/v1beta/openai/",
+        "clave": "GEMINI_API_KEY",
+        "modelo": os.getenv("GEMINI_MODELO", "gemini-3.5-flash-lite"),
+    },
+    {
+        "nombre": "groq",
+        "base_url": "https://api.groq.com/openai/v1",
+        "clave": "GROQ_API_KEY",
+        "modelo": os.getenv("GROQ_MODELO", "openai/gpt-oss-120b"),
+    },
+    {
+        "nombre": "openrouter",
+        "base_url": "https://openrouter.ai/api/v1",
+        "clave": "OPENROUTER_API_KEY",
+        "modelo": os.getenv("OPENROUTER_MODELO", "openrouter/free"),
+    },
+]
+
+# --- Voz ---------------------------------------------------------------------
+# Reconocimiento (voz -> texto): Whisper en Groq. Usa una cuota aparte de la del
+# chat, así que hablar no gasta los tokens de Gemini.
+VOZ_STT = os.getenv("VOZ_STT", "groq")                       # groq | local
+VOZ_STT_MODELO = os.getenv("VOZ_STT_MODELO", "whisper-large-v3-turbo")
+VOZ_STT_LOCAL = os.getenv("VOZ_STT_LOCAL", "base")           # modelo de faster-whisper
+VOZ_VOCABULARIO = os.getenv(
+    "VOZ_VOCABULARIO",
+    f"{NOMBRE}, Hyprland, CachyOS, KDE Plasma, Firefox, Dolphin, Minecraft, terminal, carpeta, archivo.")
+# Síntesis (texto -> voz): edge-tts, gratis y sin clave.
+VOZ_TTS = os.getenv("VOZ_TTS", "edge")                       # edge | piper | ninguno
+VOZ_NOMBRE = os.getenv("VOZ_NOMBRE", "es-VE-PaolaNeural")
+VOZ_VELOCIDAD = os.getenv("VOZ_VELOCIDAD", "+8%")
+VOZ_PIPER_MODELO = os.getenv("VOZ_PIPER_MODELO", "")         # ruta a un .onnx de Piper
+# Micrófono
+VOZ_UMBRAL = float(os.getenv("VOZ_UMBRAL", "350"))           # volumen mínimo para contar como voz
+VOZ_SILENCIO = float(os.getenv("VOZ_SILENCIO", "1.2"))       # segundos callado = terminaste de hablar
+VOZ_ESPERA = float(os.getenv("VOZ_ESPERA", "7"))             # segundos esperando a que empieces
+VOZ_MAXIMO = float(os.getenv("VOZ_MAXIMO", "30"))            # duración máxima de una frase
+VOZ_DISPOSITIVO = os.getenv("VOZ_DISPOSITIVO") or None       # nombre o número; vacío = el predeterminado
+VOZ_TONOS = os.getenv("VOZ_TONOS", "1") != "0"               # pitido al empezar y terminar de escuchar
+VOZ_CONFIRMAR = os.getenv("VOZ_CONFIRMAR", "voz")            # voz | teclado
+ARCHIVO_PID = DIR_DATOS / "pid"                              # para el atajo de teclado global
+
+# Variables que nunca se heredan a los comandos que ejecuta el asistente,
+# para que un `env` o `printenv` no le entregue las claves al modelo.
+VARIABLES_SECRETAS = tuple(p["clave"] for p in PROVEEDORES)
+
+
+def entorno_limpio() -> dict:
+    """Entorno para los programas que lanza el asistente: sin las claves de API
+    y sin el entorno virtual de Python, para que una terminal o un programa
+    abierto por él arranque igual que si lo abrieras tú."""
+    env = {k: v for k, v in os.environ.items()
+           if k not in VARIABLES_SECRETAS and "API_KEY" not in k and "TOKEN" not in k}
+    venv = env.pop("VIRTUAL_ENV", None) or (sys.prefix if sys.prefix != sys.base_prefix else None)
+    env.pop("VIRTUAL_ENV_PROMPT", None)
+    if venv:
+        env["PATH"] = os.pathsep.join(d for d in env.get("PATH", "").split(os.pathsep)
+                                      if not d.startswith(venv))
+    return env
