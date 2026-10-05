@@ -8,14 +8,24 @@ from dotenv import load_dotenv
 RAIZ = Path(__file__).resolve().parent.parent
 load_dotenv(RAIZ / ".env")
 
-NOMBRE = os.getenv("ASISTENTE_NOMBRE", "Apolo")
+NOMBRE = os.getenv("ASISTENTE_NOMBRE", "Turpial")
 HOME = Path.home()
 
 # Datos del asistente (registro, respaldos). Fuera del repositorio a propósito.
-DIR_DATOS = Path(os.getenv("XDG_DATA_HOME", HOME / ".local/share")) / "apolo"
+DIR_DATOS = Path(os.getenv("XDG_DATA_HOME", HOME / ".local/share")) / "turpial"
 DIR_RESPALDOS = DIR_DATOS / "respaldos"
 ARCHIVO_REGISTRO = DIR_DATOS / "registro.jsonl"
 ARCHIVO_PERSONALIDAD = RAIZ / "personalidad.md"
+ARCHIVO_HISTORIAL = DIR_DATOS / "historial.db"          # la conversación, para la ventana de chat
+ARCHIVO_TERMINAL = DIR_DATOS / "terminal.log"           # salida del último comando lanzado en una terminal
+
+# Permisos de administrador. Con ADMIN=1 el asistente puede PROPONER comandos con
+# sudo, que se ejecutan en una terminal visible donde la persona escribe su
+# contraseña. Con ADMIN=0 nunca los lanza: solo dice cuál es el comando.
+ADMIN = os.getenv("ADMIN", "1") != "0"
+# Con HISTORIAL_TERMINAL=1 puede leer los últimos comandos que escribiste en la
+# terminal (para explicártelos). Con 0, no.
+HISTORIAL_TERMINAL = os.getenv("HISTORIAL_TERMINAL", "1") != "0"
 
 # Límites del agente
 MAX_PASOS = 8              # llamadas a herramientas encadenadas por turno

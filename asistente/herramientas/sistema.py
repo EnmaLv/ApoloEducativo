@@ -1,15 +1,17 @@
 """Herramientas generales del sistema: terminal, información y abrir aplicaciones."""
 import os
 import platform
+import re
 import shlex
 import shutil
 import signal
 import subprocess
 from pathlib import Path
 
-from ..config import HOME, TIEMPO_COMANDO, entorno_limpio
+from ..config import (ADMIN, ARCHIVO_TERMINAL, DIR_DATOS, HISTORIAL_TERMINAL, HOME, NOMBRE, TIEMPO_COMANDO,
+                      entorno_limpio)
 from ..registro import registrar
-from ..seguridad import Veredicto, evaluar_comando, evaluar_ruta
+from ..seguridad import MOTIVO_ADMIN, Veredicto, evaluar_comando, evaluar_ruta
 from . import herramienta
 
 
@@ -38,24 +40,152 @@ def correr(argv_o_texto, shell: bool = False, tiempo: int = TIEMPO_COMANDO) -> t
 
 @herramienta(
     "ejecutar_comando",
-    "Ejecuta un comando de terminal (bash) y devuelve su salida. Úsala solo si ninguna "
+    "Ejecuta un comando (bash) en segundo plano y devuelve su salida. Úsala solo si ninguna "
     "otra herramienta sirve. Los comandos de solo lectura corren directo; los demás piden "
-    "confirmación al usuario. No hay sudo: si hace falta, explica el comando para que el "
-    "usuario lo ejecute.",
+    "confirmación. Aquí no hay sudo ni programas interactivos: para eso está ejecutar_en_terminal.",
     {"comando": {"type": "string", "description": "Comando exacto, una sola línea."}},
     ["comando"],
 )
 def ejecutar_comando(ctx, comando: str) -> str:
     veredicto, motivo = evaluar_comando(comando)
     registrar("comando", comando=comando, veredicto=veredicto.value, motivo=motivo)
+    if veredicto is Veredicto.BLOQUEAR and motivo == MOTIVO_ADMIN:
+        if ADMIN:
+            return ("Este comando necesita administrador y aquí no se puede. Si la persona pidió hacerlo, "
+                    "usa ejecutar_en_terminal con el mismo comando.")
+        return ("BLOQUEADO: los permisos de administrador están desactivados. Dale el comando a la persona "
+                "para que lo ejecute ella.")
     if veredicto is Veredicto.BLOQUEAR:
         return f"BLOQUEADO por seguridad: {motivo}. No lo reintentes con otra forma; explícaselo al usuario."
     if veredicto is Veredicto.CONFIRMAR:
-        if not ctx.confirmar(f"Ejecutar en la terminal ({motivo}):\n\n    {comando}\n"):
+        if not ctx.confirmar(f"Ejecutar en segundo plano ({motivo}):\n\n    {comando}\n"):
             registrar("comando_rechazado", comando=comando)
             return "El usuario NO autorizó el comando. No insistas; pregunta qué prefiere."
     codigo, salida = correr(comando, shell=True)
     return f"[código de salida {codigo}]\n{salida.strip() or '(sin salida)'}"
+
+
+# Terminales conocidas y cómo se les pasa un comando. Se usa la primera instalada.
+TERMINALES = [("kitty", ["kitty"]), ("konsole", ["konsole", "-e"]), ("alacritty", ["alacritty", "-e"]),
+              ("foot", ["foot"]), ("ghostty", ["ghostty", "-e"]), ("wezterm", ["wezterm", "start", "--"]),
+              ("gnome-terminal", ["gnome-terminal", "--"]), ("xfce4-terminal", ["xfce4-terminal", "-x"]),
+              ("xterm", ["xterm", "-e"])]
+
+# Lo que corre dentro de la ventana: muestra el comando, lo ejecuta dejando una
+# copia de la salida para que el asistente pueda contar cómo terminó, y espera
+# una tecla para que dé tiempo a leer.
+GUION_TERMINAL = r'''
+printf '\033[1m%s va a ejecutar:\033[0m\n\n    %s\n\n' "$ASISTENTE_NOMBRE" "$ASISTENTE_ORDEN"
+rm -f "$ASISTENTE_SALIDA.codigo"
+bash -c "$ASISTENTE_ORDEN" 2>&1 | tee "$ASISTENTE_SALIDA"
+codigo=${PIPESTATUS[0]}
+echo "$codigo" > "$ASISTENTE_SALIDA.codigo"
+if [ "$codigo" = 0 ]; then printf '\n\033[32mTerminó bien.\033[0m'; else printf '\n\033[31mTerminó con error %s.\033[0m' "$codigo"; fi
+read -n 1 -s -r -p " Pulsa una tecla para cerrar."
+'''
+
+
+def terminal_disponible() -> list[str] | None:
+    preferida = os.getenv("TERMINAL", "").strip()
+    orden = sorted(TERMINALES, key=lambda t: (t[0] != preferida,
+                                              t[0] != ("konsole" if "KDE" in os.getenv("XDG_CURRENT_DESKTOP", "") else "kitty")))
+    return next((list(argv) for nombre, argv in orden if shutil.which(nombre)), None)
+
+
+@herramienta(
+    "ejecutar_en_terminal",
+    "Abre una ventana de terminal y ejecuta ahí un comando a la vista de la persona. Es la ÚNICA forma "
+    "de usar sudo (instalar, quitar o actualizar programas, manejar servicios): la contraseña la escribe "
+    "la persona en esa ventana, tú nunca la pides ni la recibes. También sirve para programas interactivos. "
+    "No espera a que termine: después usa resultado_terminal para saber cómo quedó.",
+    {"comando": {"type": "string", "description": "Comando exacto, una sola línea. Con sudo: un comando simple, sin encadenar."}},
+    ["comando"],
+)
+def ejecutar_en_terminal(ctx, comando: str) -> str:
+    veredicto, motivo = evaluar_comando(comando, terminal=True)
+    registrar("comando_terminal", comando=comando, veredicto=veredicto.value, motivo=motivo)
+    if veredicto is Veredicto.BLOQUEAR:
+        return f"BLOQUEADO: {motivo}. No lo reintentes con otra forma; explícaselo a la persona."
+    terminal = terminal_disponible()
+    if not terminal:
+        return "No encontré ningún programa de terminal instalado. Dale el comando a la persona."
+    if not ctx.confirmar(f"Abrir una terminal y ejecutar ({motivo}):\n\n    {comando}\n"):
+        registrar("comando_rechazado", comando=comando)
+        return "La persona NO autorizó el comando. No insistas; pregunta qué prefiere."
+    DIR_DATOS.mkdir(parents=True, exist_ok=True)
+    for viejo in (ARCHIVO_TERMINAL, Path(f"{ARCHIVO_TERMINAL}.codigo")):
+        viejo.unlink(missing_ok=True)
+    entorno = entorno_limpio() | {"ASISTENTE_ORDEN": comando, "ASISTENTE_NOMBRE": NOMBRE,
+                                  "ASISTENTE_SALIDA": str(ARCHIVO_TERMINAL)}
+    try:
+        subprocess.Popen([*terminal, "bash", "-c", GUION_TERMINAL], cwd=HOME, env=entorno, start_new_session=True,
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError as e:
+        return f"No pude abrir la terminal: {e}"
+    return ("Se abrió una terminal con el comando; ahí se ve el avance y, si hace falta, pide la contraseña. "
+            "Todavía no sabes cómo terminó: dile a la persona que ya se está ejecutando y que te avise, "
+            "y usa resultado_terminal cuando pregunte.")
+
+
+@herramienta(
+    "resultado_terminal",
+    "Dice cómo terminó el último comando lanzado con ejecutar_en_terminal: si sigue en marcha, "
+    "si acabó bien o con error, y el final de su salida.",
+)
+def resultado_terminal(ctx) -> str:
+    if not ARCHIVO_TERMINAL.exists():
+        return "No hay ningún comando lanzado en una terminal (o todavía no ha empezado a escribir nada)."
+    salida = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]|\r", "", ARCHIVO_TERMINAL.read_text(errors="replace"))[-2500:]
+    codigo = Path(f"{ARCHIVO_TERMINAL}.codigo")
+    estado = (f"terminó con código {codigo.read_text().strip()} (0 = bien)" if codigo.exists()
+              else "sigue en marcha o esperando a la persona (por ejemplo, la contraseña)")
+    return f"[{estado}]\n{salida.strip() or '(sin salida todavía)'}"
+
+
+SECRETO = re.compile(r"(?i)((?:pass(?:word|wd)?|token|secret|api[_-]?key|clave|contrase\w+)\w*[=: ]+)\S+"
+                     r"|\b[A-Za-z0-9+/_-]{32,}={0,2}")
+
+
+def _leer_historial_shell() -> tuple[str, list[str]]:
+    """Devuelve (nombre de la shell, comandos del más viejo al más nuevo)."""
+    candidatos = [("fish", HOME / ".local/share/fish/fish_history"), ("zsh", HOME / ".zsh_history"),
+                  ("bash", HOME / ".bash_history")]
+    existentes = [(n, r) for n, r in candidatos if r.is_file()]
+    if not existentes:
+        return "", []
+    nombre, ruta = max(existentes, key=lambda c: c[1].stat().st_mtime)     # la que se usó más recientemente
+    lineas = ruta.read_bytes()[-60000:].decode("utf-8", errors="replace").splitlines()
+    if nombre == "fish":
+        comandos = [l[7:] for l in lineas if l.startswith("- cmd: ")]
+    elif nombre == "zsh":
+        comandos = [l.split(";", 1)[1] if l.startswith(": ") and ";" in l else l for l in lineas]
+    else:
+        comandos = [l for l in lineas if not l.startswith("#")]
+    return nombre, [c.strip() for c in comandos if c.strip()]
+
+
+@herramienta(
+    "ultimos_comandos",
+    "Devuelve los últimos comandos que la persona escribió en su terminal (del historial de la shell). "
+    "Úsala cuando pregunte por algo que 'acaba de poner' o 'acaba de ejecutar' en la terminal, para "
+    "explicárselo. Solo ves los comandos, no lo que respondieron.",
+    {"cuantos": {"type": "integer", "description": "Cuántos comandos, del más reciente hacia atrás. Por defecto 5, máximo 15."}},
+)
+def ultimos_comandos(ctx, cuantos: int = 5) -> str:
+    if not HISTORIAL_TERMINAL:
+        return "BLOQUEADO: leer el historial de la terminal está desactivado (HISTORIAL_TERMINAL=0)."
+    try:
+        cuantos = max(1, min(15, int(cuantos)))
+    except (TypeError, ValueError):
+        cuantos = 5
+    shell, comandos = _leer_historial_shell()
+    if not comandos:
+        return "No encontré historial de la terminal."
+    recientes = [SECRETO.sub(lambda m: (m.group(1) or "") + "[oculto]", c)[:300] for c in comandos[-cuantos:]]
+    registrar("ultimos_comandos", cuantos=len(recientes), shell=shell)
+    nota = " (bash guarda el historial al cerrar la terminal: puede faltar lo último)" if shell == "bash" else ""
+    return (f"Últimos comandos en {shell}{nota}, del más antiguo al más reciente:\n"
+            + "\n".join(f"{i}. {c}" for i, c in enumerate(recientes, 1)))
 
 
 @herramienta(

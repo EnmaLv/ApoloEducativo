@@ -2,7 +2,7 @@
 
     python -m asistente               modo texto
     python -m asistente --voz         modo voz (también acepta texto)
-    python -m asistente --servicio    modo voz en segundo plano, sin terminal (lo usan los scripts)
+    python -m asistente --servicio    en segundo plano, sin terminal: voz, burbuja y chat (lo usan los scripts)
     python -m asistente --probar-voz  comprueba micrófono, reconocimiento y voz
 """
 import argparse
@@ -10,7 +10,8 @@ import os
 import sys
 
 from .agente import Agente
-from .config import ARCHIVO_PID, ARCHIVO_REGISTRO, NOMBRE, VOZ_NOMBRE, VOZ_STT, VOZ_TTS
+from .config import ARCHIVO_HISTORIAL, ARCHIVO_PID, ARCHIVO_REGISTRO, NOMBRE, VOZ_NOMBRE, VOZ_STT, VOZ_TTS
+from .historial import Historial
 from .herramientas import REGISTRO
 from .llm import CadenaLLM, ErrorLLM
 
@@ -43,6 +44,7 @@ def avisar(nombre: str, resumen: str) -> None:
 
 
 def modo_texto(agente: Agente, llm: CadenaLLM) -> int:
+    historial = Historial(ARCHIVO_HISTORIAL)
     while True:
         try:
             texto = input(f"\n{VERDE}tú > {FIN}").strip()
@@ -74,6 +76,8 @@ def modo_texto(agente: Agente, llm: CadenaLLM) -> int:
             continue
         via = f" {GRIS}[{llm.ultimo}]{FIN}" if llm.ultimo else ""
         print(f"\n{NEGRITA}{NOMBRE}{FIN}{via} > {respuesta}")
+        historial.agregar("usuario", texto, "terminal")
+        historial.agregar("asistente", respuesta, "terminal")
 
 
 def ya_en_marcha() -> int | None:
@@ -114,19 +118,23 @@ def modo_voz(agente: Agente, llm: CadenaLLM, servicio: bool = False) -> int:
     eventos = Eventos()
     conectar_entradas(eventos, teclado=not servicio)
     ui = puente.crear(al_clic=lambda: eventos.poner("voz"),
-                      al_fin_sesion=(lambda: eventos.poner("salir")) if servicio else None)
+                      al_fin_sesion=(lambda: eventos.poner("salir")) if servicio else None,
+                      al_chat=lambda: eventos.poner("abrir_chat"))
+    chat = puente.Chat(ARCHIVO_HISTORIAL, al_recibir=eventos.poner)
     escritorio = os.getenv("XDG_CURRENT_DESKTOP", "?")
     print(f"{GRIS}Micrófono: {microfono.descripcion()} · oído: {VOZ_STT} · voz: {VOZ_TTS} ({VOZ_NOMBRE}) · "
           f"burbuja: {getattr(ui, 'modo', '') or 'no'} · escritorio: {escritorio}{FIN}")
     if servicio and not ui.activa:
         notificar(f"{NOMBRE} está listo", "Pulsa tu atajo para hablar.")
     try:
-        return SesionVoz(agente, microfono, Voz(), transcribir, eventos, llm, ui=ui, teclado=not servicio).ejecutar()
+        return SesionVoz(agente, microfono, Voz(), transcribir, eventos, llm, ui=ui, teclado=not servicio,
+                         historial=Historial(ARCHIVO_HISTORIAL), chat=chat).ejecutar()
     except KeyboardInterrupt:
         print()
         return 0
     finally:
         ui.cerrar()
+        chat.cerrar()
 
 
 def probar_voz() -> int:

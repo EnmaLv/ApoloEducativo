@@ -9,7 +9,7 @@
 # Lo que el asistente escribiría en la terminal queda en servicio.log.
 
 PROYECTO="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
-DATOS="${XDG_DATA_HOME:-$HOME/.local/share}/apolo"
+DATOS="${XDG_DATA_HOME:-$HOME/.local/share}/turpial"
 PID="$DATOS/pid"
 LOG="$DATOS/servicio.log"
 PYTHON="$PROYECTO/.venv/bin/python"

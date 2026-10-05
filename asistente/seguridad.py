@@ -12,13 +12,19 @@ Tres veredictos para un comando de terminal:
 Límite conocido (decirlo en el informe): los patrones se pueden esquivar
 ofuscando el comando. Por eso lo que no está en la lista de "solo lectura"
 SIEMPRE pasa por confirmación humana. Esto no es un sandbox.
+
+Administrador (sudo): el asistente nunca ve ni maneja la contraseña. Un comando
+con sudo solo puede ir a una terminal visible (evaluar_comando(..., terminal=True)),
+donde la persona lo lee y escribe ahí su contraseña. Y solo se aceptan los
+programas de PROGRAMAS_ADMIN: instalar, quitar y actualizar software, y manejar
+servicios. Cualquier otra cosa con sudo se le deja escrita para que la ejecute ella.
 """
 import re
 import shlex
 from enum import Enum
 from pathlib import Path
 
-from .config import HOME, RAIZ
+from .config import ADMIN, HOME, RAIZ
 
 
 class Veredicto(Enum):
@@ -29,9 +35,14 @@ class Veredicto(Enum):
 
 # --- 1. Nunca, ni con confirmación -----------------------------------------
 # (patrón, motivo). Se evalúan sobre el comando completo en minúsculas.
+ELEVAR = r"(^|[\s;&|(`])(sudo|su|doas|pkexec|run0)(\s|$)"     # formas de pedir permisos de administrador
+MOTIVO_ADMIN = "necesita permisos de administrador"
+# Lo único que se acepta con sudo. Es una lista cerrada a propósito: es más
+# fácil de defender que intentar adivinar todo lo peligroso que se puede hacer como root.
+PROGRAMAS_ADMIN = {"pacman", "apt", "apt-get", "dnf", "zypper", "flatpak", "snap",       # software
+                   "systemctl", "timedatectl", "hostnamectl", "localectl", "ufw"}       # servicios y ajustes
+
 BLOQUEADOS = [
-    (r"(^|[\s;&|(`])(sudo|su|doas|pkexec|run0)(\s|$)",
-     "no uso privilegios de administrador; te doy el comando para que lo ejecutes tú"),
     (r"\brm\b[^;&|]*\s(-[a-z]*[rf][a-z]*|--recursive|--force)\b[^;&|]*\s(/|/\*|~|~/|~/\*|\$home/?|\$\{home\}/?|\.|\.\.|\./|\*)(\s|$)",
      "borrado recursivo de la raíz, del home o del directorio actual"),
     (r"\brm\b.*--no-preserve-root", "borrado de la raíz"),
@@ -47,6 +58,8 @@ BLOQUEADOS = [
     (r">>?\s*/(etc|boot|usr|bin|sbin|lib|lib64|sys|proc|var)/", "escritura en directorios del sistema"),
     (r"\b(crontab\s+-r|history\s+-c)\b", "borrado de tareas programadas o historial"),
     (r"\bpacman\b.*\s-r\w*\s.*\b(linux|linux-cachyos\S*|systemd|glibc|bash|pacman|base)\b(\s|$)",
+     "desinstalar paquetes esenciales del sistema"),
+    (r"\bapt(-get)?\b.*\b(remove|purge|autoremove)\b.*\b(systemd|libc6|bash|apt|dpkg|sudo|linux-image\S*|base-files)\b(\s|$)",
      "desinstalar paquetes esenciales del sistema"),
     (r"\b(nc|ncat|netcat|socat)\b.*\s-e\b", "abrir una shell remota"),
 ]
@@ -152,8 +165,34 @@ def _borrado_peligroso(comando: str) -> bool:
     return False
 
 
-def evaluar_comando(comando: str) -> tuple[Veredicto, str]:
-    """Clasifica un comando de terminal. Devuelve (veredicto, motivo)."""
+def _evaluar_con_sudo(comando: str) -> tuple[Veredicto, str]:
+    """Un comando con sudo, destinado a una terminal visible."""
+    if not ADMIN:
+        return Veredicto.BLOQUEAR, "los permisos de administrador están desactivados (ADMIN=0 en .env)"
+    minus = " ".join(comando.lower().split())
+    if not minus.startswith("sudo ") or len(re.findall(ELEVAR, minus)) != 1 or METACARACTERES.search(comando):
+        return Veredicto.BLOQUEAR, "con sudo solo acepto un comando simple, sin encadenar ni redirigir"
+    interior = comando.strip()[4:].strip()
+    try:
+        partes = shlex.split(interior)
+    except ValueError:
+        return Veredicto.BLOQUEAR, "comillas sin cerrar"
+    if not partes or partes[0].startswith("-") or partes[0] not in PROGRAMAS_ADMIN:
+        return Veredicto.BLOQUEAR, ("con sudo solo instalo, quito o actualizo programas y manejo servicios "
+                                    f"({', '.join(sorted(PROGRAMAS_ADMIN))}); lo demás te lo dejo escrito "
+                                    "para que lo ejecutes tú")
+    veredicto, motivo = evaluar_comando(interior)        # las reglas de siempre siguen valiendo
+    if veredicto is Veredicto.BLOQUEAR:
+        return veredicto, motivo
+    return Veredicto.CONFIRMAR, "pedirá tu contraseña de administrador en la terminal"
+
+
+def evaluar_comando(comando: str, terminal: bool = False) -> tuple[Veredicto, str]:
+    """Clasifica un comando de terminal. Devuelve (veredicto, motivo).
+
+    terminal=True: el comando irá a una ventana de terminal visible, no se
+    ejecuta a escondidas. Es el único caso en que se admite sudo.
+    """
     comando = comando.strip()
     if not comando:
         return Veredicto.BLOQUEAR, "comando vacío"
@@ -161,6 +200,10 @@ def evaluar_comando(comando: str) -> tuple[Veredicto, str]:
         return Veredicto.BLOQUEAR, "comando demasiado largo para revisarlo con seguridad"
 
     minus = " ".join(comando.lower().split())
+    if re.search(ELEVAR, minus):
+        if terminal:
+            return _evaluar_con_sudo(comando)
+        return Veredicto.BLOQUEAR, MOTIVO_ADMIN
     for patron, motivo in BLOQUEADOS:
         if re.search(patron, minus):
             return Veredicto.BLOQUEAR, motivo

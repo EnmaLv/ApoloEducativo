@@ -3,7 +3,11 @@
 Formas de darle la palabra:
   1. Un atajo de teclado global, que le envía la señal SIGUSR1 (scripts/hablar.sh).
   2. Un clic en el círculo de la burbuja, cuando está en pantalla.
-  3. En una terminal: Enter sin escribir nada, o escribir el mensaje.
+  3. Escribirle en la ventana de chat (scripts/chat.sh, o un clic en el globo).
+  4. En una terminal: Enter sin escribir nada, o escribir el mensaje.
+
+Lo que llega por voz se responde hablando; lo que llega por el chat, por
+escrito. Todo queda en el mismo historial, que el chat muestra completo.
 
 Puede correr en una terminal (--voz) o como servicio en segundo plano
 (--servicio), sin terminal: entonces todo lo que diría por pantalla sale en
@@ -23,7 +27,7 @@ from collections import deque
 from ..config import ARCHIVO_PID, DIR_DATOS, NOMBRE, VOZ_CONFIRMAR
 from ..llm import ErrorLLM
 from ..registro import registrar
-from . import ErrorVoz
+from . import ErrorSinMicrofono, ErrorVoz
 from .hablar import notificar
 from .texto import es_alucinacion, interpretar_confirmacion, para_hablar, separar
 
@@ -59,7 +63,7 @@ class Eventos:
 
 def conectar_entradas(eventos: Eventos, teclado: bool = True) -> None:
     """Conecta a la cola el teclado de la terminal (si lo hay) y las señales:
-    SIGUSR1 = el atajo global pide la palabra; SIGTERM = cerrar con orden."""
+    SIGUSR1 = el atajo pide la palabra; SIGUSR2 = abrir el chat; SIGTERM = cerrar con orden."""
     def leer_teclado():
         for linea in sys.stdin:
             linea = linea.strip()
@@ -70,6 +74,7 @@ def conectar_entradas(eventos: Eventos, teclado: bool = True) -> None:
     # en evento. Así el manejador de la señal no toca nada delicado.
     lectura, escritura = os.pipe()
     signal.signal(signal.SIGUSR1, lambda *_: os.write(escritura, b"v"))
+    signal.signal(signal.SIGUSR2, lambda *_: os.write(escritura, b"c"))
     signal.signal(signal.SIGTERM, lambda *_: os.write(escritura, b"s"))
 
     def senales():
@@ -77,7 +82,7 @@ def conectar_entradas(eventos: Eventos, teclado: bool = True) -> None:
             byte = os.read(lectura, 1)
             if not byte:
                 return
-            eventos.poner("voz" if byte == b"v" else "salir")
+            eventos.poner({b"v": "voz", b"c": "abrir_chat"}.get(byte, "salir"))
 
     if teclado:
         threading.Thread(target=leer_teclado, daemon=True).start()
@@ -95,13 +100,24 @@ class _SinBurbuja:
     def cerrar(self): ...
 
 
+class _SinChat:
+    abierta = False
+
+    def abrir(self): return False
+    def enviar(self, **mensaje): ...
+    def cerrar(self): ...
+
+
 class SesionVoz:
     def __init__(self, agente, microfono, voz, transcribir, eventos: Eventos, llm=None, imprimir=print,
-                 ui=None, teclado: bool = True):
+                 ui=None, teclado: bool = True, historial=None, chat=None):
         self.agente, self.mic, self.voz, self.transcribir = agente, microfono, voz, transcribir
         self.eventos, self.llm, self.imprimir = eventos, llm, imprimir
         self.ui = ui or _SinBurbuja()       # la burbuja en pantalla, si la hay
+        self.chat = chat or _SinChat()      # la ventana de chat, si la hay
+        self.historial = historial          # dónde se guarda la conversación
         self.teclado = teclado              # False = servicio en segundo plano, sin terminal
+        self.origen = "voz"                 # por dónde llegó la petición en curso: voz | chat | terminal
         agente.modo_voz = True
         agente.ctx.confirmar = self.confirmar
 
@@ -110,6 +126,19 @@ class SesionVoz:
         self.imprimir(f"{color}  {texto}{FIN}")
         self.ui.mostrar("aviso", texto=texto)
         self.ui.ocultar(segundos)
+
+    def _guardar(self, rol: str, texto: str) -> None:
+        """Apunta un mensaje en el historial y avisa al chat para que lo muestre."""
+        if self.historial and texto.strip():
+            try:
+                self.historial.agregar(rol, texto.strip(), self.origen)
+            except Exception as e:          # el historial nunca debe tumbar la conversación
+                self.imprimir(f"{GRIS}  (no pude guardar en el historial: {e}){FIN}")
+        self.chat.enviar(evento="nuevos")
+
+    def abrir_chat(self) -> None:
+        if not self.chat.abrir():
+            self._aviso("No pude abrir el chat. El motivo está en el registro.", ROJO, 6)
 
     # --- escuchar ---------------------------------------------------------
     def escuchar(self, aviso: bool = True) -> str | None:
@@ -120,6 +149,7 @@ class SesionVoz:
             pass
         if aviso:
             self.ui.mostrar("escuchando")
+            self.chat.enviar(evento="estado", valor="escuchando")
             if not self.ui.activa:
                 notificar(f"{NOMBRE} te escucha", "Habla ahora…", 1500)
         self.imprimir(f"{GRIS}  escuchando…{FIN}")
@@ -135,12 +165,22 @@ class SesionVoz:
             if aviso:
                 self.ui.mostrar("pensando")
             texto = self.transcribir(audio)
+        except ErrorSinMicrofono as e:
+            # Sin micrófono no hay nada roto: se ofrece escribir.
+            self.imprimir(f"{GRIS}  ({e}){FIN}")
+            if aviso:
+                self._aviso("No encuentro un micrófono. Te abro el chat para que me escribas.", GRIS, 5)
+                self.voz.decir("No encuentro un micrófono. Te abro el chat para que me escribas.")
+                self.abrir_chat()
+            return None
         except ErrorVoz as e:
             if aviso:
                 self._aviso(str(e), ROJO, 7)
             else:
                 self.imprimir(f"{ROJO}{e}{FIN}")
             return None
+        finally:
+            self.chat.enviar(evento="estado", valor="libre")
         if es_alucinacion(texto):
             if aviso:
                 self._aviso("No te entendí. ¿Lo repites?")
@@ -148,64 +188,105 @@ class SesionVoz:
         return texto
 
     # --- responder --------------------------------------------------------
-    def atender(self, texto: str) -> None:
-        self.ui.mostrar("pensando", usuario=texto)
+    def atender(self, texto: str, origen: str = "voz") -> None:
+        """Una petición completa. Por voz (o desde la terminal) se responde
+        hablando y con la burbuja; desde el chat, por escrito y en silencio."""
+        self.origen = origen
+        escrito = origen == "chat"
+        self.agente.modo_voz = not escrito
+        self._guardar("usuario", texto)
+        self.chat.enviar(evento="estado", valor="pensando")
+        if not escrito:
+            self.ui.mostrar("pensando", usuario=texto)
         try:
             respuesta = self.agente.turno(texto)
         except ErrorLLM as e:
+            sin_red = "No pude conectarme con ningún modelo. Revisa el internet."
             self.imprimir(f"{ROJO}{e}{FIN}")
-            self.ui.mostrar("aviso", texto="No pude conectarme con ningún modelo. Revisa el internet.")
-            self.voz.decir("No pude conectarme con ningún modelo. Revisa el internet.")
-            self.ui.ocultar(5)
+            self._guardar("aviso", sin_red)
+            self.chat.enviar(evento="estado", valor="libre")
+            if not escrito:
+                self.ui.mostrar("aviso", texto=sin_red)
+                self.voz.decir(sin_red)
+                self.ui.ocultar(5)
             return
         hablado, pantalla = separar(respuesta)
+        completo = hablado + (f"\n\n{pantalla}" if pantalla else "")
         via = f" {GRIS}[{self.llm.ultimo}]{FIN}" if self.llm and self.llm.ultimo else ""
-        self.imprimir(f"\n{NEGRITA}{NOMBRE}{FIN}{via} > {hablado}" + (f"\n\n{pantalla}" if pantalla else ""))
-        self.ui.mostrar("respuesta", usuario=texto, texto=hablado + (f"\n\n{pantalla}" if pantalla else ""))
+        self.imprimir(f"\n{NEGRITA}{NOMBRE}{FIN}{via} > {completo}")
+        self._guardar("asistente", completo)
+        self.chat.enviar(evento="estado", valor="libre")
+        if escrito:
+            return
+        self.ui.mostrar("respuesta", usuario=texto, texto=completo)
         inicio = time.monotonic()
-        completo = self.voz.decir(hablado, parar=self.eventos.hay)
-        if completo:                              # si lo interrumpieron, la burbuja sigue: viene otra frase
+        terminado = self.voz.decir(hablado, parar=self.eventos.hay)
+        if terminado:                             # si lo interrumpieron, la burbuja sigue: viene otra frase
             sin_voz = time.monotonic() - inicio < 0.6
             self.ui.ocultar(max(4.0, len(respuesta) / 14) if sin_voz or pantalla else 2.5)
 
     # --- pedir permiso ----------------------------------------------------
     def confirmar(self, texto: str) -> bool:
-        """Permiso por voz. El detalle exacto se muestra SIEMPRE (terminal,
-        burbuja o notificación); por voz solo se resume y se espera "confirmo"
-        o "cancela". Si no se entiende dos veces, la respuesta es no."""
+        """Pide autorización por el mismo canal por el que llegó la petición:
+        con botones en el chat, o por voz. El detalle exacto se muestra SIEMPRE."""
         self.imprimir(f"\n{AMARILLO}{NEGRITA}¿Autorizas esta acción?{FIN}\n{AMARILLO}{texto}{FIN}")
-        resumen = para_hablar(texto.strip().splitlines()[0]).rstrip(":.")
+        primera, _, resto = texto.strip().partition("\n")
+        resumen = para_hablar(primera).rstrip(":.")
+        if self.origen == "chat" and self.chat.abierta:
+            decision = self._confirmar_en_chat(texto)
+        else:
+            decision = self._confirmar_hablando(texto, resumen)
+        self.imprimir(f"{GRIS}  {'autorizado' if decision else 'no autorizado'}{FIN}")
+        registrar("confirmacion", autorizado=decision, accion=resumen, via=self.origen)
+        detalle = " ".join(resto.split())[:200] or resumen
+        self._guardar("aviso", f"{'Autorizaste' if decision else 'No autorizaste'}: {detalle}")
+        if self.origen != "chat":
+            self.ui.mostrar("pensando")
+        return decision
+
+    def _confirmar_en_chat(self, texto: str) -> bool:
+        """Tarjeta con botones en el chat. También vale escribir "sí" o "no".
+        Si se cierra la ventana sin contestar, la respuesta es no."""
+        self.chat.enviar(evento="estado", valor="libre")
+        self.chat.enviar(evento="permiso", texto=texto)
+        while True:
+            tipo, dato = self.eventos.esperar()
+            if tipo == "permiso":
+                return bool(dato)
+            if tipo == "chat" and interpretar_confirmacion(dato) is not None:
+                self.chat.enviar(evento="permiso_fin")
+                return bool(interpretar_confirmacion(dato))
+            if tipo in ("chat_cerrado", "salir"):
+                if tipo == "salir":
+                    self.eventos.poner("salir")
+                return False
+
+    def _confirmar_hablando(self, texto: str, resumen: str) -> bool:
         self.ui.mostrar("permiso", texto=texto)
         if not self.ui.activa:
             notificar(f"{NOMBRE} necesita tu permiso", texto, 15000)
-
         if VOZ_CONFIRMAR == "teclado" and self.teclado:
             self.voz.decir(f"Necesito tu permiso: {resumen}. Escribe s o n en la terminal.")
             self.imprimir(f"{AMARILLO}[s/N] > {FIN}")
             tipo, dato = self.eventos.esperar()
-            decision = tipo == "texto" and interpretar_confirmacion(dato) is True
-        else:
-            decision = None
-            for intento in range(2):
-                self.voz.decir(f"Necesito tu permiso: {resumen}. El detalle está en pantalla. "
-                               "Di confirmo o cancela." if intento == 0 else
-                               "No te entendí. Di confirmo o cancela.", parar=self.eventos.hay)
-                escrito = self.eventos.tomar_si("texto")       # también vale escribir s o n
-                if not escrito:
-                    self.ui.mostrar("permiso", texto=texto, pista="Te escucho: di «confirmo» o «cancela»")
-                dicho = None if escrito else self.escuchar(aviso=False)
-                escrito = escrito or self.eventos.tomar_si("texto")
-                decision = interpretar_confirmacion(escrito[1] if escrito else (dicho or ""))
-                if decision is not None:
-                    break
-                self.ui.mostrar("permiso", texto=texto, pista="No te entendí. Di «confirmo» o «cancela»")
-            if decision is None:
-                self.voz.decir("No recibí tu confirmación, así que no lo hago.")
-            decision = bool(decision)
-        self.imprimir(f"{GRIS}  {'autorizado' if decision else 'no autorizado'}{FIN}")
-        registrar("confirmacion_voz", autorizado=decision, accion=resumen)
-        self.ui.mostrar("pensando")
-        return decision
+            return tipo == "texto" and interpretar_confirmacion(dato) is True
+        decision = None
+        for intento in range(2):
+            self.voz.decir(f"Necesito tu permiso: {resumen}. El detalle está en pantalla. "
+                           "Di confirmo o cancela." if intento == 0 else
+                           "No te entendí. Di confirmo o cancela.", parar=self.eventos.hay)
+            escrito = self.eventos.tomar_si("texto")       # también vale escribir s o n
+            if not escrito:
+                self.ui.mostrar("permiso", texto=texto, pista="Te escucho: di «confirmo» o «cancela»")
+            dicho = None if escrito else self.escuchar(aviso=False)
+            escrito = escrito or self.eventos.tomar_si("texto")
+            decision = interpretar_confirmacion(escrito[1] if escrito else (dicho or ""))
+            if decision is not None:
+                break
+            self.ui.mostrar("permiso", texto=texto, pista="No te entendí. Di «confirmo» o «cancela»")
+        if decision is None:
+            self.voz.decir("No recibí tu confirmación, así que no lo hago.")
+        return bool(decision)
 
     # --- bucle principal --------------------------------------------------
     def ejecutar(self) -> int:
@@ -216,14 +297,21 @@ class SesionVoz:
             if tipo == "salir" or (tipo == "texto" and dato in ("/salir", "/exit", "/q")):
                 self.voz.callar()
                 self.ui.cerrar()
+                self.chat.cerrar()
                 return 0
-            if tipo == "texto" and dato == "/nuevo":
+            if tipo == "abrir_chat":
+                self.abrir_chat()
+                continue
+            if tipo in ("permiso", "chat_cerrado"):   # respuestas que ya nadie espera
+                continue
+            if tipo in ("texto", "chat") and dato == "/nuevo":
                 self.agente.reiniciar()
                 self.imprimir(f"{GRIS}Conversación reiniciada.{FIN}")
                 continue
+            origen = {"texto": "terminal", "chat": "chat"}.get(tipo, "voz")
             if tipo == "voz":
                 dato = self.escuchar()
                 if not dato:
                     continue
                 self.imprimir(f"{VERDE}tú (voz) > {FIN}{dato}")
-            self.atender(dato)
+            self.atender(dato, origen)

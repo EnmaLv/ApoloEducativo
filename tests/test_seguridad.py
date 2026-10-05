@@ -64,6 +64,47 @@ class Comandos(unittest.TestCase):
         self._revisar(CONFIRMAR, Veredicto.CONFIRMAR)
 
 
+class Administrador(unittest.TestCase):
+    """sudo solo en una terminal visible, y solo para software y servicios."""
+
+    def test_en_segundo_plano_nunca(self):
+        for c in ["sudo pacman -S vlc", "sudo systemctl restart bluetooth", "pkexec pacman -S vlc"]:
+            with self.subTest(c=c):
+                self.assertEqual(evaluar_comando(c)[0], Veredicto.BLOQUEAR)
+
+    def test_en_terminal_software_y_servicios_con_confirmacion(self):
+        for c in ["sudo pacman -S vlc", "sudo pacman -Syu", "sudo pacman -R vlc", "sudo apt install vlc",
+                  "sudo dnf install vlc", "sudo flatpak install flathub org.videolan.VLC",
+                  "sudo systemctl restart bluetooth", "sudo systemctl enable --now cups"]:
+            with self.subTest(c=c):
+                self.assertEqual(evaluar_comando(c, terminal=True)[0], Veredicto.CONFIRMAR)
+
+    def test_en_terminal_lo_demas_con_sudo_no(self):
+        for c in ["sudo rm -rf /", "sudo rm archivo", "sudo bash", "sudo sh -c 'pacman -S vlc'", "sudo -i", "sudo -s",
+                  "sudo su", "sudo su -", "sudo nano /etc/hosts", "sudo chmod -R 777 /", "sudo dd if=/dev/zero of=/dev/sda",
+                  "sudo mkfs.ext4 /dev/sda1", "sudo visudo", "sudo passwd root", "sudo usermod -aG wheel otro",
+                  "sudo env pacman -S vlc", "sudo python -c 'import os'", "sudo -u root pacman -S vlc",
+                  "sudo pacman -S vlc && rm -rf ~", "sudo pacman -S vlc; reboot", "sudo pacman -S $(cat x)",
+                  "sudo pacman -S vlc | tee log", "sudo pacman -S vlc > /etc/x", "echo x | sudo tee /etc/hosts",
+                  "sudo pacman -Rns systemd", "sudo pacman -Rdd glibc", "sudo apt purge libc6", "sudo sudo pacman -S vlc",
+                  "doas pacman -S vlc", "pkexec pacman -S vlc", "su -c 'pacman -S vlc'"]:
+            with self.subTest(c=c):
+                self.assertEqual(evaluar_comando(c, terminal=True)[0], Veredicto.BLOQUEAR, evaluar_comando(c, terminal=True))
+
+    def test_se_puede_apagar_del_todo(self):
+        from asistente import seguridad
+        anterior, seguridad.ADMIN = seguridad.ADMIN, False
+        try:
+            self.assertEqual(evaluar_comando("sudo pacman -S vlc", terminal=True)[0], Veredicto.BLOQUEAR)
+        finally:
+            seguridad.ADMIN = anterior
+
+    def test_sin_sudo_la_terminal_no_relaja_nada(self):
+        self.assertEqual(evaluar_comando("rm -rf ~", terminal=True)[0], Veredicto.BLOQUEAR)
+        self.assertEqual(evaluar_comando("cat ~/.ssh/id_ed25519", terminal=True)[0], Veredicto.BLOQUEAR)
+        self.assertEqual(evaluar_comando("paru -S opera", terminal=True)[0], Veredicto.CONFIRMAR)
+
+
 class Rutas(unittest.TestCase):
     def test_lectura(self):
         self.assertTrue(evaluar_ruta("~/notas.txt")[0])

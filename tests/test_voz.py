@@ -312,7 +312,29 @@ class BurbujaFalsa:
         self.vistos.append(("cerrada", {}))
 
 
-def sesion(guion_modelo, frases, eventos_iniciales, ui=None, teclado=True):
+class ChatFalso:
+    def __init__(self, abierta=True):
+        self.abierta, self.enviado, self.aperturas = abierta, [], 0
+
+    def abrir(self):
+        self.aperturas += 1
+        self.abierta = True
+        return True
+
+    def enviar(self, **mensaje):
+        self.enviado.append(mensaje)
+
+    def cerrar(self):
+        pass
+
+
+class MicAusente(MicFalso):
+    def grabar(self, parar=lambda: False):
+        from asistente.voz import ErrorSinMicrofono
+        raise ErrorSinMicrofono("no pude abrir el micrófono: [ALSA error -2]")
+
+
+def sesion(guion_modelo, frases, eventos_iniciales, ui=None, teclado=True, chat=None, historial=None, mic=None):
     """Arma una sesión de voz completa con todo simulado."""
     hablar_notificar, hablar.notificar = hablar.notificar, lambda *a, **k: None
     from asistente.voz import sesion as modulo
@@ -323,7 +345,7 @@ def sesion(guion_modelo, frases, eventos_iniciales, ui=None, teclado=True):
         eventos.poner(*e)
     eventos.poner("salir")
     agente = Agente(ModeloFalso(*guion_modelo), lambda t: False)
-    mic, voz, pantalla = MicFalso(*[np.ones(100, np.int16)] * len(frases)), VozFalsa(), []
+    mic, voz, pantalla = mic or MicFalso(*[np.ones(100, np.int16)] * len(frases)), VozFalsa(), []
 
     def transcribir(audio):
         f = frases.pop(0)
@@ -331,7 +353,8 @@ def sesion(guion_modelo, frases, eventos_iniciales, ui=None, teclado=True):
             raise f
         return f
 
-    s = SesionVoz(agente, mic, voz, transcribir, eventos, imprimir=pantalla.append, ui=ui, teclado=teclado)
+    s = SesionVoz(agente, mic, voz, transcribir, eventos, imprimir=pantalla.append, ui=ui, teclado=teclado,
+                  chat=chat, historial=historial)
     s.ejecutar()
     hablar.notificar = hablar_notificar
     return agente, voz, mic, "\n".join(pantalla)
@@ -427,6 +450,56 @@ class Conversacion(unittest.TestCase):
             self.assertTrue(objetivo.exists())
         finally:
             modulo.VOZ_CONFIRMAR = anterior
+
+    def test_por_el_chat_responde_escrito_y_en_silencio(self):
+        from asistente.historial import Historial
+        chat, ui, h = ChatFalso(), BurbujaFalsa(), Historial(HOME / "chat1.db")
+        agente, voz, mic, _ = sesion([decir("Con este comando:\n$ df -h")], [], [("chat", "cómo veo el espacio libre")],
+                                     ui=ui, chat=chat, historial=h)
+        self.assertEqual(voz.dicho, [])                                    # no habla
+        self.assertEqual([e for e, _ in ui.vistos], ["cerrada"])           # ni saca la burbuja
+        self.assertFalse(agente.modo_voz)
+        self.assertEqual([(m["rol"], m["via"]) for m in h.pagina()], [("usuario", "chat"), ("asistente", "chat")])
+        self.assertIn("$ df -h", h.pagina()[-1]["texto"])
+        self.assertIn({"evento": "nuevos"}, chat.enviado)
+
+    def test_lo_hablado_tambien_queda_en_el_historial(self):
+        from asistente.historial import Historial
+        h = Historial(HOME / "chat2.db")
+        sesion([decir("Tienes dos mods.\n[pantalla]\nsodium.jar")], ["qué mods tengo"], [("voz",)], historial=h)
+        mensajes = h.pagina()
+        self.assertEqual([(m["rol"], m["via"]) for m in mensajes], [("usuario", "voz"), ("asistente", "voz")])
+        self.assertIn("sodium.jar", mensajes[1]["texto"])
+        self.assertNotIn("[pantalla]", mensajes[1]["texto"])
+
+    def test_permiso_con_botones_del_chat(self):
+        from asistente.historial import Historial
+        for respuesta, debe_existir in ((("permiso", True), True), (("permiso", False), False),
+                                        (("chat", "sí, dale"), True), (("chat_cerrado", None), False)):
+            objetivo = HOME / f"chat_{respuesta[0]}_{debe_existir}.txt"
+            chat, h = ChatFalso(), Historial(HOME / "chat3.db")
+            _, voz, _, _ = sesion([pedir("ejecutar_comando", comando=f"touch {objetivo}"), decir("Hecho.")], [],
+                                  [("chat", "crea el archivo"), respuesta], chat=chat, historial=h)
+            self.assertEqual(objetivo.exists(), debe_existir, respuesta)
+            self.assertEqual(voz.dicho, [])                                # el permiso tampoco se pide por voz
+            pedido = [m for m in chat.enviado if m.get("evento") == "permiso"][0]
+            self.assertIn(f"touch {objetivo}", pedido["texto"])
+            self.assertIn("Autorizaste" if debe_existir else "No autorizaste", [m["texto"] for m in h.pagina() if m["rol"] == "aviso"][-1])
+
+    def test_sin_microfono_ofrece_el_chat_en_vez_de_un_error_tecnico(self):
+        chat, ui = ChatFalso(abierta=False), BurbujaFalsa()
+        agente, voz, _, pantalla = sesion([decir("x")], [], [("voz",)], ui=ui, chat=chat, mic=MicAusente())
+        self.assertEqual(chat.aperturas, 1)
+        aviso = [d["texto"] for e, d in ui.vistos if e == "aviso"][0]
+        self.assertIn("No encuentro un micrófono", aviso)
+        self.assertNotIn("ALSA", aviso)                                    # el detalle técnico va al registro
+        self.assertIn("ALSA", pantalla)
+        self.assertEqual(agente.historial, [])
+
+    def test_atajo_del_chat_lo_abre(self):
+        chat = ChatFalso(abierta=False)
+        sesion([decir("x")], [], [("abrir_chat",)], chat=chat)
+        self.assertEqual(chat.aperturas, 1)
 
     def test_instrucciones_de_voz_solo_en_modo_voz(self):
         self.assertNotIn("Modo voz activo", instrucciones())

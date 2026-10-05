@@ -1,9 +1,9 @@
-# Apolo — asistente virtual para GNU/Linux
+# Turpial — asistente virtual para GNU/Linux
 
 > Informe técnico del proyecto «La IA en nuestras vidas».
 > Integrantes: [POR COMPLETAR] · Sección: [POR COMPLETAR] · Fecha: [POR COMPLETAR]
 
-Apolo es un asistente de ayuda y guía que vive en la computadora del usuario.
+Turpial es un asistente de ayuda y guía que vive en la computadora del usuario.
 Recibe peticiones en lenguaje cotidiano, escritas o habladas ("pon los bordes
 más gruesos", "busca mi informe"), las ejecuta sobre el sistema y confirma el
 resultado en una frase. Si la persona quiere aprender, le explica qué comando
@@ -26,6 +26,11 @@ terminal. [POR COMPLETAR: perfil concreto — estudiantes, instituciones públic
 | Probar cambios de diseño en vivo (Hyprland) | `ajustar_hyprland`, `recargar_hyprland` | No (son temporales) |
 | Ejecutar comandos de terminal | `ejecutar_comando` | Solo lectura: no. El resto: sí |
 | Conversar por voz | modo `--voz` | Los permisos también se piden y se dan hablando |
+| Conversar por escrito | ventana de chat | Con botones Autorizar / Cancelar |
+| Explicar lo último que se escribió en la terminal | `ultimos_comandos` | No (máximo 15 comandos, con secretos ocultos) |
+| Instalar, quitar o actualizar programas y manejar servicios | `ejecutar_en_terminal`, `resultado_terminal` | Sí, y la contraseña la escribe la persona en la terminal |
+
+**Qué queda fuera:** [POR COMPLETAR según el estado final — voz, KDE Plasma, etc.]
 
 ## 2. Lenguaje
 
@@ -56,14 +61,19 @@ el modelo responde, así que ninguna frase convincente las desactiva.
 
 | Nivel | Qué entra | Qué pasa |
 |---|---|---|
-| Bloqueado | `sudo`, borrado recursivo del home o la raíz, formateo, descargar y ejecutar, rutas con secretos, sus propios archivos | Nunca se ejecuta, ni con confirmación |
-| Confirmación | Todo lo que no sea solo lectura | Se muestra el comando o la diferencia exacta; un humano escribe `s` |
+| Bloqueado | Borrado recursivo del home o la raíz, formateo, descargar y ejecutar, rutas con secretos, sus propios archivos, y cualquier `sudo` fuera de la lista de administrador | Nunca se ejecuta, ni con confirmación |
+| Administrador | `sudo` con una lista cerrada de programas: instalar, quitar y actualizar software (`pacman`, `apt`, `dnf`, `flatpak`) y manejar servicios (`systemctl`). Un solo comando, sin encadenar | Confirmación + se abre una terminal visible y la persona escribe ahí su contraseña |
+| Confirmación | Todo lo demás que no sea solo lectura | Se muestra el comando o la diferencia exacta; un humano lo autoriza (por voz, por botón o escribiendo) |
 | Permitido | Lista cerrada de comandos de solo lectura, sin encadenamiento | Se ejecuta directo |
+
+La contraseña de administrador nunca pasa por el asistente: no se dicta, no se
+escribe en el chat, no se envía a ningún servicio ni queda en ningún registro.
+El nivel Administrador se apaga con `ADMIN=0` en `.env`.
 
 Además: límite de 30 s por comando, máximo 8 acciones encadenadas por
 petición, respaldo automático antes de modificar un archivo, las claves de API
 no se heredan a los comandos, y bitácora de todo en
-`~/.local/share/apolo/registro.jsonl`.
+`~/.local/share/turpial/registro.jsonl`.
 
 ### Reconocidos (lo que NO garantiza)
 - No es un sandbox: un comando ofuscado puede esquivar los patrones de bloqueo.
@@ -210,6 +220,26 @@ globo la esconde. Para ver el diseño sin el asistente:
 | `asistente/interfaz/burbuja.py` | Programa GTK que dibuja la burbuja (capa layer-shell en Wayland) |
 | `asistente/interfaz/puente.py` | Arranca la burbuja y le envía los cambios de estado |
 | `scripts/servicio.sh` | Inicia, detiene y consulta el asistente en segundo plano |
+
+### Chat escrito
+
+Para quien no tiene micrófono, o prefiere escribir. Se abre con
+`scripts/chat.sh` (asignable a otro atajo), con un clic en el globo de la
+burbuja, o solo, cuando se pulsa el atajo de voz y no hay micrófono.
+
+- Muestra toda la conversación, también la hablada (marcada "por voz").
+- El historial vive en un archivo SQLite y se carga por páginas de 30
+  mensajes: los últimos al abrir y los anteriores al subir.
+- Los comandos aparecen aparte, con un botón Copiar; el texto se puede
+  seleccionar y en la caja se puede pegar.
+- Lo escrito se responde por escrito y en silencio; lo hablado, hablando.
+- Los permisos se piden con una tarjeta y dos botones.
+
+| Archivo | Responsabilidad |
+|---|---|
+| `asistente/historial.py` | Guarda y pagina la conversación (SQLite) |
+| `asistente/interfaz/chat.py` | Ventana de chat (GTK) |
+| `scripts/chat.sh` | Abre el chat desde un atajo de teclado |
 
 ## 9. Resultados de las pruebas
 

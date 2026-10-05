@@ -13,13 +13,14 @@ import os
 import queue
 import wave
 from collections import deque
+from contextlib import contextmanager
 
 import numpy as np
 
 from ..config import (TIEMPO_LLM, VOZ_DISPOSITIVO, VOZ_ESPERA, VOZ_MAXIMO, VOZ_SILENCIO,
                       VOZ_STT, VOZ_STT_LOCAL, VOZ_STT_MODELO, VOZ_TONOS, VOZ_UMBRAL, VOZ_VOCABULARIO)
 from ..registro import registrar
-from . import ErrorVoz
+from . import ErrorSinMicrofono, ErrorVoz
 
 FRECUENCIA = 16000                 # Hz; lo que usa Whisper
 MUESTRAS_BLOQUE = 480              # 30 ms
@@ -106,14 +107,21 @@ class Microfono:
         self.dispositivo = int(VOZ_DISPOSITIVO) if (VOZ_DISPOSITIVO or "").isdigit() else VOZ_DISPOSITIVO
         self.piso: float | None = None      # ruido del ambiente; se actualiza en cada grabación
 
+    @contextmanager
     def _flujo(self, cola):
+        """Abre el micrófono y va dejando los bloques de audio en `cola`."""
         def recibir(datos, cuadros, tiempo, estado):
             cola.put(datos[:, 0].copy())
         try:
-            return self.sd.InputStream(samplerate=FRECUENCIA, channels=1, dtype="int16",
-                                       blocksize=MUESTRAS_BLOQUE, device=self.dispositivo, callback=recibir)
-        except Exception as e:
-            raise ErrorVoz(f"No pude abrir el micrófono: {e}") from e
+            flujo = self.sd.InputStream(samplerate=FRECUENCIA, channels=1, dtype="int16",
+                                        blocksize=MUESTRAS_BLOQUE, device=self.dispositivo, callback=recibir)
+            flujo.__enter__()
+        except Exception as e:              # no hay micrófono, está ocupado o el audio no arrancó
+            raise ErrorSinMicrofono(f"no pude abrir el micrófono: {e}") from e
+        try:
+            yield flujo
+        finally:
+            flujo.__exit__(None, None, None)
 
     def descripcion(self) -> str:
         try:

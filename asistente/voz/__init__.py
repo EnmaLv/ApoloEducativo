@@ -9,3 +9,7 @@
 
 class ErrorVoz(Exception):
     """Algo falló con el audio. El asistente sigue funcionando por texto."""
+
+
+class ErrorSinMicrofono(ErrorVoz):
+    """No hay micrófono o no se pudo abrir. No es un fallo: se ofrece escribir."""

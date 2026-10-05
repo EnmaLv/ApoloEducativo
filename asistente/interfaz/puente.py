@@ -22,6 +22,7 @@ from pathlib import Path
 from ..config import NOMBRE, entorno_limpio
 
 PROGRAMA = Path(__file__).with_name("burbuja.py")
+PROGRAMA_CHAT = Path(__file__).with_name("chat.py")
 PAQUETES = {
     "pacman": "sudo pacman -S --needed python-gobject python-cairo gtk3 gtk-layer-shell",
     "apt": "sudo apt install python3-gi python3-gi-cairo gir1.2-gtk-3.0 gir1.2-gtklayershell-0.1",
@@ -51,8 +52,8 @@ class SinInterfaz:
 
 
 class Burbuja(SinInterfaz):
-    def __init__(self, al_clic=None, al_fin_sesion=None):
-        self.al_clic, self.al_fin_sesion = al_clic, al_fin_sesion
+    def __init__(self, al_clic=None, al_fin_sesion=None, al_chat=None):
+        self.al_clic, self.al_fin_sesion, self.al_chat = al_clic, al_fin_sesion, al_chat
         self.proceso: subprocess.Popen | None = None
         self.activa = self.cerrada = False
         self.modo, self.ultimo_intento = "", 0.0
@@ -87,6 +88,8 @@ class Burbuja(SinInterfaz):
         for linea in proceso.stdout:
             if linea.strip() == "clic" and self.al_clic:
                 self.al_clic()
+            elif linea.strip() == "chat" and self.al_chat:
+                self.al_chat()
         if proceso is not self.proceso or self.cerrada:
             return
         self.activa = False                 # la burbuja se cerró sin que se lo pidiéramos
@@ -124,14 +127,14 @@ class Burbuja(SinInterfaz):
             pass
 
 
-def crear(al_clic=None, al_fin_sesion=None) -> SinInterfaz:
+def crear(al_clic=None, al_fin_sesion=None, al_chat=None) -> SinInterfaz:
     """Arranca la burbuja. Devuelve SinInterfaz (y explica por qué) si no se puede."""
     if os.getenv("INTERFAZ", "1") == "0":
         return SinInterfaz()
     if not (os.getenv("WAYLAND_DISPLAY") or os.getenv("DISPLAY")):
         print(f"{GRIS}(sin sesión gráfica: no hay burbuja){FIN}")
         return SinInterfaz()
-    burbuja = Burbuja(al_clic, al_fin_sesion)
+    burbuja = Burbuja(al_clic, al_fin_sesion, al_chat)
     gestor = "pacman" if Path("/usr/bin/pacman").exists() else "apt"
     if not burbuja.activa:
         print(f"{GRIS}(no pude abrir la burbuja; el motivo está en las líneas de arriba. "
@@ -142,3 +145,77 @@ def crear(al_clic=None, al_fin_sesion=None) -> SinInterfaz:
         print(f"{GRIS}(la burbuja saldrá como una ventana normal porque falta gtk-layer-shell: "
               f"{PAQUETES[gestor]}){FIN}")
     return burbuja
+
+
+class Chat:
+    """La ventana de chat. Se abre cuando hace falta y se cierra cuando la persona
+    la cierra; el historial vive en el archivo, así que no se pierde nada.
+
+    `al_recibir(tipo, dato)` se llama con lo que llega de la ventana:
+    ("chat", texto), ("permiso", True/False) o ("voz", None).
+    """
+
+    def __init__(self, ruta_historial, al_recibir):
+        self.ruta, self.al_recibir = str(ruta_historial), al_recibir
+        self.proceso: subprocess.Popen | None = None
+
+    @property
+    def abierta(self) -> bool:
+        return self.proceso is not None and self.proceso.poll() is None
+
+    def abrir(self) -> bool:
+        """Abre la ventana, o la trae al frente si ya estaba. False si no se pudo."""
+        if self.abierta:
+            self.enviar(evento="mostrar")
+            return True
+        if not (os.getenv("WAYLAND_DISPLAY") or os.getenv("DISPLAY")):
+            return False
+        candidatos = [os.getenv("INTERFAZ_PYTHON"), "/usr/bin/python3", "/usr/bin/python", sys.executable]
+        for python in dict.fromkeys(c for c in candidatos if c and Path(c).exists()):
+            try:
+                proceso = subprocess.Popen(
+                    [python, str(PROGRAMA_CHAT), "--nombre", NOMBRE, "--db", self.ruta], text=True, bufsize=1,
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=entorno_limpio())
+            except OSError:
+                continue
+            primera = queue.Queue()
+            threading.Thread(target=lambda p=proceso: primera.put(p.stdout.readline()), daemon=True).start()
+            try:
+                if primera.get(timeout=8).strip() == "listo":
+                    self.proceso = proceso
+                    threading.Thread(target=self._oir, args=(proceso,), daemon=True).start()
+                    return True
+            except queue.Empty:
+                pass
+            proceso.kill()
+        print(f"{GRIS}(no pude abrir el chat; el motivo está en las líneas de arriba){FIN}")
+        return False
+
+    def _oir(self, proceso: subprocess.Popen) -> None:
+        for linea in proceso.stdout:
+            try:
+                m = json.loads(linea)
+            except ValueError:
+                continue
+            if m.get("tipo") == "mensaje" and str(m.get("texto", "")).strip():
+                self.al_recibir("chat", str(m["texto"]).strip())
+            elif m.get("tipo") == "permiso":
+                self.al_recibir("permiso", bool(m.get("valor")))
+            elif m.get("tipo") == "voz":
+                self.al_recibir("voz", None)
+        self.al_recibir("chat_cerrado", None)       # si había un permiso pendiente, cuenta como "no"
+
+    def enviar(self, **mensaje) -> None:
+        if not self.abierta:
+            return
+        try:
+            self.proceso.stdin.write(json.dumps(mensaje, ensure_ascii=False) + "\n")
+            self.proceso.stdin.flush()
+        except (BrokenPipeError, OSError, ValueError):
+            pass
+
+    def cerrar(self) -> None:
+        try:
+            self.proceso.stdin.close()
+        except (OSError, AttributeError):
+            pass

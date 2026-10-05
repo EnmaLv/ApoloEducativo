@@ -14,8 +14,9 @@ va escribiendo por la entrada estándar una línea JSON por cada cambio:
     {"estado": "aviso", "texto": "No te escuché."}
     {"estado": "oculto", "espera": 3}
 
-Y la burbuja contesta por la salida estándar: "listo <modo>" al arrancar y
-"clic" cuando se pulsa el círculo (para volver a hablarle).
+Y la burbuja contesta por la salida estándar: "listo <modo>" al arrancar,
+"clic" cuando se pulsa el círculo (para volver a hablarle) y "chat" cuando se
+pulsa el globo de texto (para abrir la conversación completa).
 
 Modos, según lo que ofrezca el escritorio:
   capa     Wayland con layer-shell (Hyprland, KDE Plasma, Sway...). Es el bueno:
@@ -123,7 +124,7 @@ class Burbuja(Gtk.Window):
         self.globo = Gtk.EventBox(visible_window=False, valign=Gtk.Align.END, margin_start=14,
                                   margin_top=12, margin_bottom=(LADO - 2 * RADIO) // 2)
         self.globo.add(fondo)
-        self.globo.connect("button-press-event", self._bajar)
+        self.globo.connect("button-press-event", self._abrir_chat)
         self.fondo = fondo
 
         self.circulo = Gtk.DrawingArea(valign=Gtk.Align.END)
@@ -265,6 +266,11 @@ class Burbuja(Gtk.Window):
         self.asomo += paso if self.destino > self.asomo else -paso
         self._mover()
         return True
+
+    def _abrir_chat(self, *_) -> None:
+        """Un clic en el globo abre la conversación completa, como en un chat."""
+        self._decir("chat")
+        self._bajar()
 
     def _bajar(self, *_) -> bool:
         self.espera = None
