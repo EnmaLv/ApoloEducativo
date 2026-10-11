@@ -8,11 +8,11 @@ from dotenv import load_dotenv
 RAIZ = Path(__file__).resolve().parent.parent
 load_dotenv(RAIZ / ".env")
 
-NOMBRE = os.getenv("ASISTENTE_NOMBRE", "Turpial")
+NOMBRE = os.getenv("ASISTENTE_NOMBRE", "Apolo")
 HOME = Path.home()
 
 # Datos del asistente (registro, respaldos). Fuera del repositorio a propósito.
-DIR_DATOS = Path(os.getenv("XDG_DATA_HOME", HOME / ".local/share")) / "turpial"
+DIR_DATOS = Path(os.getenv("XDG_DATA_HOME", HOME / ".local/share")) / "apolo"
 DIR_RESPALDOS = DIR_DATOS / "respaldos"
 ARCHIVO_REGISTRO = DIR_DATOS / "registro.jsonl"
 ARCHIVO_PERSONALIDAD = RAIZ / "personalidad.md"

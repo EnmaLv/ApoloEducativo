@@ -3,7 +3,7 @@
 # conversación). Asígnalo a un atajo de teclado, igual que hablar.sh.
 
 AQUI="$(dirname "$(readlink -f "$0")")"
-PID="${XDG_DATA_HOME:-$HOME/.local/share}/turpial/pid"
+PID="${XDG_DATA_HOME:-$HOME/.local/share}/apolo/pid"
 
 en_marcha() {
     local pid

@@ -1,9 +1,9 @@
-# Turpial — asistente virtual para GNU/Linux
+# Apolo — asistente virtual para GNU/Linux
 
 > Informe técnico del proyecto «La IA en nuestras vidas».
 > Integrantes: [POR COMPLETAR] · Sección: [POR COMPLETAR] · Fecha: [POR COMPLETAR]
 
-Turpial es un asistente de ayuda y guía que vive en la computadora del usuario.
+Apolo es un asistente de ayuda y guía que vive en la computadora del usuario.
 Recibe peticiones en lenguaje cotidiano, escritas o habladas ("pon los bordes
 más gruesos", "busca mi informe"), las ejecuta sobre el sistema y confirma el
 resultado en una frase. Si la persona quiere aprender, le explica qué comando
@@ -73,7 +73,7 @@ El nivel Administrador se apaga con `ADMIN=0` en `.env`.
 Además: límite de 30 s por comando, máximo 8 acciones encadenadas por
 petición, respaldo automático antes de modificar un archivo, las claves de API
 no se heredan a los comandos, y bitácora de todo en
-`~/.local/share/turpial/registro.jsonl`.
+`~/.local/share/apolo/registro.jsonl`.
 
 ### Reconocidos (lo que NO garantiza)
 - No es un sandbox: un comando ofuscado puede esquivar los patrones de bloqueo.
