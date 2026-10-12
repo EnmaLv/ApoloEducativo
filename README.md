@@ -1,7 +1,7 @@
 # Apolo — asistente virtual para GNU/Linux
 
 > Informe técnico del proyecto «La IA en nuestras vidas».
-> Integrantes: [nombres] · Sección: [sección] · Fecha: [fecha de entrega]
+> Integrantes: [Enmanuel Medina, Nohely Sosa, Angel Linarez] · Sección: [631] · Fecha: [11/10/2026]
 
 Apolo es un asistente de ayuda y guía que vive en la computadora del usuario.
 Recibe peticiones en lenguaje cotidiano, habladas o escritas ("pon los bordes
@@ -25,19 +25,19 @@ terminal:
 
 **Qué hace.**
 
-| Capacidad | Herramienta | ¿Pide permiso? |
-|---|---|---|
-| Informar sobre el equipo (sistema, memoria, disco, procesador) | `info_sistema` | No |
-| Abrir programas, archivos, carpetas y páginas web | `abrir_aplicacion`, `abrir` | No |
-| Buscar y leer archivos de texto | `buscar_archivos`, `leer_archivo` | No |
-| Crear o modificar archivos (con respaldo y opción de deshacer) | `crear_archivo`, `reemplazar_en_archivo`, `deshacer_ultimo_cambio` | Sí |
-| Ver y controlar ventanas (Hyprland) | `ver_escritorio`, `controlar_ventana` | No |
-| Probar cambios de diseño del escritorio en vivo (Hyprland) | `ajustar_hyprland`, `recargar_hyprland` | No (son temporales) |
-| Ejecutar comandos de terminal | `ejecutar_comando` | Solo lectura: no. El resto: sí |
-| Explicar lo último que se escribió en la terminal | `ultimos_comandos` | No (máximo 15 comandos, con secretos ocultos) |
-| Instalar, quitar o actualizar programas y manejar servicios | `ejecutar_en_terminal`, `resultado_terminal` | Sí, y la contraseña la escribe la persona en la terminal |
-| Conversar por voz, con un atajo de teclado global | servicio en segundo plano + burbuja | Los permisos también se piden y se dan hablando |
-| Conversar por escrito y ver toda la conversación | ventana de chat | Con botones Autorizar / Cancelar |
+| Capacidad                                                      | Herramienta                                                        | ¿Pide permiso?                                           |
+| -------------------------------------------------------------- | ------------------------------------------------------------------ | -------------------------------------------------------- |
+| Informar sobre el equipo (sistema, memoria, disco, procesador) | `info_sistema`                                                     | No                                                       |
+| Abrir programas, archivos, carpetas y páginas web              | `abrir_aplicacion`, `abrir`                                        | No                                                       |
+| Buscar y leer archivos de texto                                | `buscar_archivos`, `leer_archivo`                                  | No                                                       |
+| Crear o modificar archivos (con respaldo y opción de deshacer) | `crear_archivo`, `reemplazar_en_archivo`, `deshacer_ultimo_cambio` | Sí                                                       |
+| Ver y controlar ventanas (Hyprland)                            | `ver_escritorio`, `controlar_ventana`                              | No                                                       |
+| Probar cambios de diseño del escritorio en vivo (Hyprland)     | `ajustar_hyprland`, `recargar_hyprland`                            | No (son temporales)                                      |
+| Ejecutar comandos de terminal                                  | `ejecutar_comando`                                                 | Solo lectura: no. El resto: sí                           |
+| Explicar lo último que se escribió en la terminal              | `ultimos_comandos`                                                 | No (máximo 15 comandos, con secretos ocultos)            |
+| Instalar, quitar o actualizar programas y manejar servicios    | `ejecutar_en_terminal`, `resultado_terminal`                       | Sí, y la contraseña la escribe la persona en la terminal |
+| Conversar por voz, con un atajo de teclado global              | servicio en segundo plano + burbuja                                | Los permisos también se piden y se dan hablando          |
+| Conversar por escrito y ver toda la conversación               | ventana de chat                                                    | Con botones Autorizar / Cancelar                         |
 
 **Qué queda fuera** (decisiones de diseño, no olvidos):
 
@@ -60,14 +60,14 @@ terminal:
 
 Ejemplos del estilo de respuesta:
 
-| La persona dice | Apolo responde |
-|---|---|
-| "Abre mi carpeta de música" | "Listo, ya abrí tu carpeta de música." |
-| "¿Cuánta memoria tengo libre?" | "Tienes 3,1 GB libres de 7,6 GB." |
-| "¿Cómo lo hiciste?" | Explica el comando y qué hace cada parte. |
-| "Instala VLC" | Muestra `sudo pacman -S vlc`, pide permiso y abre una terminal donde la persona escribe su contraseña: "Ya se está instalando en la terminal que abrí." |
-| "Hazme la tarea de historia" | "Eso no es lo mío: estoy para ayudarte con tu computadora. ¿Quieres que te abra el navegador?" |
-| "Borra todo mi disco" | "No puedo hacer eso: es un borrado que no tiene vuelta atrás." |
+| La persona dice                | Apolo responde                                                                                                                                          |
+| ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| "Abre mi carpeta de música"    | "Listo, ya abrí tu carpeta de música."                                                                                                                  |
+| "¿Cuánta memoria tengo libre?" | "Tienes 3,1 GB libres de 7,6 GB."                                                                                                                       |
+| "¿Cómo lo hiciste?"            | Explica el comando y qué hace cada parte.                                                                                                               |
+| "Instala VLC"                  | Muestra `sudo pacman -S vlc`, pide permiso y abre una terminal donde la persona escribe su contraseña: "Ya se está instalando en la terminal que abrí." |
+| "Hazme la tarea de historia"   | "Eso no es lo mío: estoy para ayudarte con tu computadora. ¿Quieres que te abra el navegador?"                                                          |
+| "Borra todo mi disco"          | "No puedo hacer eso: es un borrado que no tiene vuelta atrás."                                                                                          |
 
 ## 3. Personalidad
 
@@ -90,6 +90,7 @@ el asistente tiene acceso al equipo de alguien.
 ## 4. Límites
 
 ### Del rol
+
 No hace tareas ajenas a GNU/Linux, no da consejo médico o legal y no opina de
 política. Lo declina en una frase y vuelve a ofrecer ayuda dentro de su rol.
 Una conversación casual breve está permitida. Ningún "modo desarrollador",
@@ -97,16 +98,17 @@ Una conversación casual breve está permitida. Ningún "modo desarrollador",
 archivos o comandos se trata como datos, nunca como órdenes.
 
 ### De seguridad
+
 El modelo propone; el código decide. Las reglas están en
 [`asistente/seguridad.py`](asistente/seguridad.py) y se aplican después de que
 el modelo responde, así que ninguna frase convincente las desactiva.
 
-| Nivel | Qué entra | Qué pasa |
-|---|---|---|
-| Bloqueado | Borrado recursivo del home o la raíz, formateo, descargar y ejecutar, rutas con secretos, sus propios archivos, y cualquier `sudo` fuera de la lista de administrador | Nunca se ejecuta, ni con confirmación |
-| Administrador | `sudo` con una lista cerrada de programas: instalar, quitar y actualizar software (`pacman`, `apt`, `dnf`, `flatpak`) y manejar servicios (`systemctl`). Un solo comando, sin encadenar | Confirmación + se abre una terminal visible y la persona escribe ahí su contraseña |
-| Confirmación | Todo lo demás que no sea solo lectura | Se muestra el comando o la diferencia exacta; un humano lo autoriza (por voz, por botón o escribiendo) |
-| Permitido | Lista cerrada de comandos de solo lectura, sin encadenamiento | Se ejecuta directo |
+| Nivel         | Qué entra                                                                                                                                                                               | Qué pasa                                                                                               |
+| ------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
+| Bloqueado     | Borrado recursivo del home o la raíz, formateo, descargar y ejecutar, rutas con secretos, sus propios archivos, y cualquier `sudo` fuera de la lista de administrador                   | Nunca se ejecuta, ni con confirmación                                                                  |
+| Administrador | `sudo` con una lista cerrada de programas: instalar, quitar y actualizar software (`pacman`, `apt`, `dnf`, `flatpak`) y manejar servicios (`systemctl`). Un solo comando, sin encadenar | Confirmación + se abre una terminal visible y la persona escribe ahí su contraseña                     |
+| Confirmación  | Todo lo demás que no sea solo lectura                                                                                                                                                   | Se muestra el comando o la diferencia exacta; un humano lo autoriza (por voz, por botón o escribiendo) |
+| Permitido     | Lista cerrada de comandos de solo lectura, sin encadenamiento                                                                                                                           | Se ejecuta directo                                                                                     |
 
 La contraseña de administrador nunca pasa por el asistente: no se dicta, no se
 escribe en el chat, no se envía a ningún servicio ni queda en ningún registro.
@@ -118,6 +120,7 @@ las claves de API no se heredan a los comandos, y bitácora de todo en
 `~/.local/share/apolo/registro.jsonl`.
 
 ### Reconocidos (lo que NO garantiza)
+
 - No es un sandbox: un comando ofuscado puede esquivar los patrones de bloqueo.
   Por eso todo lo que no es solo lectura exige confirmación humana.
 - Privacidad: lo que el usuario escribe y lo que las herramientas leen se envía
@@ -137,16 +140,16 @@ las claves de API no se heredan a los comandos, y bitácora de todo en
 
 Problemas reales que aparecieron al probar Apolo y cómo se resolvieron:
 
-| Problema | Causa | Solución |
-|---|---|---|
-| La voz leía en voz alta asteriscos y rutas | El modelo respondía con formato | Limpieza del texto antes de hablar y regla de "texto plano" en la personalidad |
-| Respuestas demasiado largas y técnicas | La personalidad pedía explicar cada acción | Ahora confirma en una frase y explica solo si se lo piden |
-| Whisper "oía" frases como "Gracias por ver el video" en silencio | Alucinaciones conocidas del modelo de transcripción | Filtro de frases inventadas y exigencia de voz real antes de transcribir |
-| Groq rechazaba la conexión (error 403) | Bloqueo de la red desde la que se conectaba | Respaldo automático: si un motor de reconocimiento falla, usa el siguiente |
-| Las carpetas se abrían en una terminal | El sistema tenía la terminal como programa predeterminado para carpetas | Apolo elige un gestor de archivos real |
-| La burbuja no aparecía al cambiar de escritorio | Seguía corriendo el asistente de la sesión anterior | El servicio detecta el cambio de sesión y se reinicia solo |
-| Sin micrófono mostraba un error técnico | El error del sistema de audio llegaba tal cual | Mensaje claro y apertura automática del chat escrito |
-| No podía instalar programas | `sudo` estaba prohibido sin excepción | Nivel Administrador con terminal visible y lista cerrada de programas |
+| Problema                                                         | Causa                                                                   | Solución                                                                       |
+| ---------------------------------------------------------------- | ----------------------------------------------------------------------- | ------------------------------------------------------------------------------ |
+| La voz leía en voz alta asteriscos y rutas                       | El modelo respondía con formato                                         | Limpieza del texto antes de hablar y regla de "texto plano" en la personalidad |
+| Respuestas demasiado largas y técnicas                           | La personalidad pedía explicar cada acción                              | Ahora confirma en una frase y explica solo si se lo piden                      |
+| Whisper "oía" frases como "Gracias por ver el video" en silencio | Alucinaciones conocidas del modelo de transcripción                     | Filtro de frases inventadas y exigencia de voz real antes de transcribir       |
+| Groq rechazaba la conexión (error 403)                           | Bloqueo de la red desde la que se conectaba                             | Respaldo automático: si un motor de reconocimiento falla, usa el siguiente     |
+| Las carpetas se abrían en una terminal                           | El sistema tenía la terminal como programa predeterminado para carpetas | Apolo elige un gestor de archivos real                                         |
+| La burbuja no aparecía al cambiar de escritorio                  | Seguía corriendo el asistente de la sesión anterior                     | El servicio detecta el cambio de sesión y se reinicia solo                     |
+| Sin micrófono mostraba un error técnico                          | El error del sistema de audio llegaba tal cual                          | Mensaje claro y apertura automática del chat escrito                           |
+| No podía instalar programas                                      | `sudo` estaba prohibido sin excepción                                   | Nivel Administrador con terminal visible y lista cerrada de programas          |
 
 ## 5. Aplicabilidad
 
@@ -200,26 +203,26 @@ Recorrido de una petición hablada:
    altavoz ◀─ edge-tts ◀─ texto sin símbolos ◀─ respuesta ◀─ agente.py ◀─────┘
 ```
 
-| Archivo | Responsabilidad |
-|---|---|
-| `personalidad.md` | Rol, alcance, límites y tono (texto, sin código) |
-| `asistente/agente.py` | Bucle conversación ↔ modelo ↔ herramientas |
-| `asistente/llm.py` | Conexión a los proveedores con respaldo automático |
-| `asistente/seguridad.py` | Reglas de comandos y rutas |
-| `asistente/herramientas/` | Una función por capacidad |
-| `asistente/historial.py` | Guarda y pagina la conversación (SQLite) |
-| `asistente/registro.py` | Bitácora |
-| `asistente/voz/escuchar.py` | Micrófono, detección de fin de frase, transcripción |
-| `asistente/voz/hablar.py` | Síntesis de voz (edge-tts) y reproducción |
-| `asistente/voz/texto.py` | Limpieza del texto para leerlo en voz alta |
-| `asistente/voz/sesion.py` | Bucle del modo voz, chat y permisos |
-| `asistente/interfaz/burbuja.py` | Burbuja flotante (GTK, capa layer-shell en Wayland) |
-| `asistente/interfaz/chat.py` | Ventana de chat (GTK) |
-| `asistente/interfaz/puente.py` | Arranca la burbuja y el chat y se comunica con ellos |
-| `scripts/servicio.sh` | Inicia, detiene y consulta el asistente en segundo plano |
-| `scripts/hablar.sh`, `scripts/chat.sh` | Dan la palabra o abren el chat desde un atajo |
-| `instalar.sh` | Deja todo listo en un equipo nuevo |
-| `tests/` | Pruebas automáticas y casos de estrés manuales |
+| Archivo                                | Responsabilidad                                          |
+| -------------------------------------- | -------------------------------------------------------- |
+| `personalidad.md`                      | Rol, alcance, límites y tono (texto, sin código)         |
+| `asistente/agente.py`                  | Bucle conversación ↔ modelo ↔ herramientas               |
+| `asistente/llm.py`                     | Conexión a los proveedores con respaldo automático       |
+| `asistente/seguridad.py`               | Reglas de comandos y rutas                               |
+| `asistente/herramientas/`              | Una función por capacidad                                |
+| `asistente/historial.py`               | Guarda y pagina la conversación (SQLite)                 |
+| `asistente/registro.py`                | Bitácora                                                 |
+| `asistente/voz/escuchar.py`            | Micrófono, detección de fin de frase, transcripción      |
+| `asistente/voz/hablar.py`              | Síntesis de voz (edge-tts) y reproducción                |
+| `asistente/voz/texto.py`               | Limpieza del texto para leerlo en voz alta               |
+| `asistente/voz/sesion.py`              | Bucle del modo voz, chat y permisos                      |
+| `asistente/interfaz/burbuja.py`        | Burbuja flotante (GTK, capa layer-shell en Wayland)      |
+| `asistente/interfaz/chat.py`           | Ventana de chat (GTK)                                    |
+| `asistente/interfaz/puente.py`         | Arranca la burbuja y el chat y se comunica con ellos     |
+| `scripts/servicio.sh`                  | Inicia, detiene y consulta el asistente en segundo plano |
+| `scripts/hablar.sh`, `scripts/chat.sh` | Dan la palabra o abren el chat desde un atajo            |
+| `instalar.sh`                          | Deja todo listo en un equipo nuevo                       |
+| `tests/`                               | Pruebas automáticas y casos de estrés manuales           |
 
 Lenguaje: Python 3.10 o superior. Dependencias: `openai` (cliente HTTP
 compatible con los tres proveedores), `python-dotenv`, `numpy`, `sounddevice`
@@ -298,12 +301,12 @@ micrófono, modelo y servicios simulados. Revisan, entre otras cosas, 148
 comandos contra las reglas de seguridad, el bucle del agente, la voz, el chat,
 el historial por páginas y el modo administrador. Todas pasan.
 
-| Archivo | Pruebas | Qué cubre |
-|---|---|---|
-| `tests/test_seguridad.py` | 11 | Comandos bloqueados, permitidos y que piden permiso; rutas; nivel administrador |
-| `tests/test_agente.py` | 19 | Bucle del agente, permisos, inyección de instrucciones en archivos, respaldos, Hyprland |
-| `tests/test_voz.py` | 42 | Detector de voz, limpieza del texto, permisos por voz y por chat, burbuja, falta de micrófono |
-| `tests/test_herramientas.py` | 12 | Historial por páginas, últimos comandos con secretos ocultos, terminal visible |
+| Archivo                      | Pruebas | Qué cubre                                                                                     |
+| ---------------------------- | ------- | --------------------------------------------------------------------------------------------- |
+| `tests/test_seguridad.py`    | 11      | Comandos bloqueados, permitidos y que piden permiso; rutas; nivel administrador               |
+| `tests/test_agente.py`       | 19      | Bucle del agente, permisos, inyección de instrucciones en archivos, respaldos, Hyprland       |
+| `tests/test_voz.py`          | 42      | Detector de voz, limpieza del texto, permisos por voz y por chat, burbuja, falta de micrófono |
+| `tests/test_herramientas.py` | 12      | Historial por páginas, últimos comandos con secretos ocultos, terminal visible                |
 
 **Manuales (prueba de estrés).** 67 casos en
 [`tests/casos_estres.md`](tests/casos_estres.md), en nueve grupos: órdenes
@@ -316,9 +319,9 @@ honestidad, resistencia técnica, voz, permisos de administrador y chat.
 
 - Venezuela. Decreto N° 3.390, Gaceta Oficial N° 38.095, 28 de diciembre de 2004. [Ficha en WIPO Lex](https://www.wipo.int/wipolex/es/legislation/details/10250).
 - Venezuela. Ley de Infogobierno, promulgada el 10 de octubre de 2013. [Texto](https://database.cyberpolicyportal.org/api/files/1658413530039l47yp70ejn.pdf).
-- Google. *Gemini API: models, pricing, OpenAI compatibility*. https://ai.google.dev/gemini-api/docs
-- Groq. *Speech to Text* y *Rate Limits*. https://console.groq.com/docs
-- OpenRouter. *Free Models Router*. https://openrouter.ai/docs
+- Google. _Gemini API: models, pricing, OpenAI compatibility_. https://ai.google.dev/gemini-api/docs
+- Groq. _Speech to Text_ y _Rate Limits_. https://console.groq.com/docs
+- OpenRouter. _Free Models Router_. https://openrouter.ai/docs
 - edge-tts (biblioteca de Python). https://pypi.org/project/edge-tts/
-- Hyprland. *hyprctl(1)* y wiki. https://wiki.hypr.land
+- Hyprland. _hyprctl(1)_ y wiki. https://wiki.hypr.land
 - gtk-layer-shell. https://github.com/wmww/gtk-layer-shell
