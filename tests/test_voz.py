@@ -357,7 +357,7 @@ def sesion(guion_modelo, frases, eventos_iniciales, ui=None, teclado=True, chat=
     for e in eventos_iniciales:
         eventos.poner(*e)
     eventos.poner("salir")
-    agente = Agente(ModeloFalso(*guion_modelo), lambda t: False)
+    agente = Agente(ModeloFalso(*guion_modelo), lambda t: False, usar_instantaneo=False)
     mic, voz, pantalla = mic or MicFalso(*[np.ones(100, np.int16)] * len(frases)), VozFalsa(), []
 
     def transcribir(audio):

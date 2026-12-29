@@ -260,9 +260,43 @@ class SesionVoz:
         self.chat.enviar(evento="estado", valor="pensando")
         if not escrito:
             self.ui.mostrar("pensando", usuario=texto)
+
+        usar_stream = (
+            not escrito
+            and hasattr(self.voz, "crear_cola")
+            and hasattr(self.agente.llm, "completar_stream")
+        )
+        cola_habla = self.voz.crear_cola(parar=self.eventos.hay) if usar_stream else None
+        inicio = time.monotonic()
+
+        if cola_habla is not None:
+            acumulado: list[str] = []
+            ultima_ui = [0.0]
+
+            def al_delta(delta: str) -> None:
+                if not delta:
+                    return
+                cola_habla.alimentar(delta)
+                acumulado.append(delta)
+                ahora = time.monotonic()
+                if ahora - ultima_ui[0] >= 0.25:
+                    vista = separar("".join(acumulado))[0]
+                    if vista:
+                        ultima_ui[0] = ahora
+                        self.ui.mostrar("respuesta", usuario=texto, texto=vista)
+        else:
+            acumulado = []
+            al_delta = None
+
         try:
-            respuesta = self.agente.turno(texto)
+            respuesta = (
+                self.agente.turno(texto, al_delta=al_delta)
+                if al_delta is not None
+                else self.agente.turno(texto)
+            )
         except ErrorLLM as e:
+            if cola_habla is not None:
+                cola_habla.callar()
             sin_red = "No pude conectarme con ningún modelo. Revisa el internet."
             self.imprimir(f"{ROJO}{e}{FIN}")
             self._guardar("aviso", sin_red)
@@ -272,6 +306,11 @@ class SesionVoz:
                 self.voz.decir(sin_red)
                 self.ui.ocultar(5)
             return
+        except Exception:
+            if cola_habla is not None:
+                cola_habla.callar()
+            raise
+
         hablado, pantalla = separar(respuesta)
         completo = hablado + (f"\n\n{pantalla}" if pantalla else "")
         via = f" {GRIS}[{self.llm.ultimo}]{FIN}" if self.llm and self.llm.ultimo else ""
@@ -281,8 +320,13 @@ class SesionVoz:
         if escrito:
             return
         self.ui.mostrar("respuesta", usuario=texto, texto=completo)
-        inicio = time.monotonic()
-        terminado = self.voz.decir(hablado, parar=self.eventos.hay)
+        if cola_habla is not None:
+            if not acumulado and hablado:
+                cola_habla.alimentar(hablado)
+            terminado = cola_habla.finalizar()
+        else:
+            inicio = time.monotonic()
+            terminado = self.voz.decir(hablado, parar=self.eventos.hay)
         if terminado:                             # si lo interrumpieron, la burbuja sigue: viene otra frase
             sin_voz = time.monotonic() - inicio < 0.6
             self.ui.ocultar(max(4.0, len(respuesta) / 14) if sin_voz or pantalla else 2.5)
@@ -364,7 +408,7 @@ class SesionVoz:
             if tipo == "abrir_chat":
                 self.abrir_chat()
                 continue
-            if tipo in ("permiso", "chat_cerrado"):   # respuestas que ya nadie espera
+            if tipo in ("permiso", "chat_cerrado", "_fin_live"):   # respuestas que ya nadie espera
                 continue
             if tipo in ("texto", "chat") and dato == "/nuevo":
                 self.agente.reiniciar()

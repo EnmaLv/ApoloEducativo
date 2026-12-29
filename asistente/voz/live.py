@@ -818,6 +818,7 @@ class SesionLive:
         reproductor_factory: Callable[[], ReproductorPCM24k] | None = None,
         capturador_factory: Callable[[asyncio.AbstractEventLoop, asyncio.Queue], CapturadorPCM16k] | None = None,
         capturar_fn: Callable[..., Fotograma] = capturar_pantalla,
+        cerrar_ui: bool = True,
     ) -> None:
         self.agente = agente
         self.eventos = eventos
@@ -834,6 +835,7 @@ class SesionLive:
         self._reproductor_factory = reproductor_factory
         self._capturador_factory = capturador_factory
         self.capturar_fn = capturar_fn
+        self.cerrar_ui = bool(cerrar_ui)
 
         self.escuchando: bool = True
         self._retardo_refresco_vision: float = 0.35
@@ -1220,6 +1222,7 @@ class SesionLive:
         )
 
         tareas: list[asyncio.Task] = []
+        bucle_ui_iniciado = False
         try:
             prompt_live = instrucciones(modo_voz=True) + _INSTRUCCION_LIVE
             await self._cliente.conectar(prompt_live, esquemas())
@@ -1239,6 +1242,7 @@ class SesionLive:
             )
 
             tareas.append(asyncio.create_task(self._bucle_eventos_ui()))
+            bucle_ui_iniciado = True
             tareas.append(asyncio.create_task(self._bucle_audio_entrada(cola_audio)))
             if self.vision:
                 tareas.append(asyncio.create_task(self._bucle_vision()))
@@ -1255,7 +1259,8 @@ class SesionLive:
                 self._salir.set()
             if self._permiso_futuro is not None and not self._permiso_futuro.done():
                 self._permiso_futuro.set_result(False)
-            self.eventos.poner("_fin_live")
+            if bucle_ui_iniciado:
+                self.eventos.poner("_fin_live")
 
             todas = tareas + list(self._tareas_aux)
             for t in todas:
@@ -1270,8 +1275,9 @@ class SesionLive:
                 self._reproductor.cerrar()
             if self._cliente is not None:
                 await self._cliente.cerrar()
-            self.ui.cerrar()
-            self.chat.cerrar()
+            if self.cerrar_ui:
+                self.ui.cerrar()
+                self.chat.cerrar()
 
     def ejecutar(self) -> int:
         """Punto de entrada síncrono del modo Live."""

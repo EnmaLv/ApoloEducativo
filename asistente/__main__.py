@@ -1,7 +1,8 @@
 """Punto de entrada.
 
-    python -m asistente               modo texto
-    python -m asistente --voz         modo voz (también acepta texto)
+    python -m asistente               modo texto (con streaming en vivo)
+    python -m asistente --voz         modo voz por turnos en streaming (o Live si VOZ_MODO=live)
+    python -m asistente --live        modo Skydive en tiempo real (voz full-duplex + visión con Gemini Live)
     python -m asistente --servicio    en segundo plano, sin terminal: voz, burbuja y chat (lo usan los scripts)
     python -m asistente --probar-voz  comprueba micrófono, reconocimiento y voz
 """
@@ -9,6 +10,7 @@ import argparse
 import os
 import sys
 
+from . import config
 from .agente import Agente
 from .config import ARCHIVO_HISTORIAL, ARCHIVO_PID, ARCHIVO_REGISTRO, ES_WINDOWS, NOMBRE, VOZ_NOMBRE, VOZ_STT, VOZ_TTS
 from .historial import Historial
@@ -66,16 +68,34 @@ def modo_texto(agente: Agente, llm: CadenaLLM) -> int:
             for h in REGISTRO.values():
                 print(f"  {NEGRITA}{h.nombre}{FIN}: {h.descripcion}")
             continue
+        cabecera_impresa = [False]
+
+        def al_delta(delta: str) -> None:
+            if not delta:
+                return
+            if not cabecera_impresa[0]:
+                print(f"\n{NEGRITA}{NOMBRE}{FIN} > ", end="", flush=True)
+                cabecera_impresa[0] = True
+            print(delta, end="", flush=True)
+
         try:
-            respuesta = agente.turno(texto)
+            if hasattr(llm, "completar_stream"):
+                respuesta = agente.turno(texto, al_delta=al_delta)
+            else:
+                respuesta = agente.turno(texto)
         except ErrorLLM as e:
+            if cabecera_impresa[0]:
+                print()
             print(f"{ROJO}{e}{FIN}")
             continue
         except KeyboardInterrupt:
             print(f"\n{GRIS}(interrumpido){FIN}")
             continue
         via = f" {GRIS}[{llm.ultimo}]{FIN}" if llm.ultimo else ""
-        print(f"\n{NEGRITA}{NOMBRE}{FIN}{via} > {respuesta}")
+        if cabecera_impresa[0]:
+            print(via if via else "")
+        else:
+            print(f"\n{NEGRITA}{NOMBRE}{FIN}{via} > {respuesta}")
         historial.agregar("usuario", texto, "terminal")
         historial.agregar("asistente", respuesta, "terminal")
 
@@ -95,20 +115,21 @@ def ya_en_marcha() -> int | None:
     return pid if b"asistente" in orden else None
 
 
-def modo_voz(agente: Agente, llm: CadenaLLM, servicio: bool = False) -> int:
-    """Modo voz. Con servicio=True corre sin terminal: no lee el teclado y
-    todo lo que tenga que decir sale por la burbuja."""
+def _ejecutar_sesion_voz(
+    agente: Agente,
+    llm: CadenaLLM,
+    eventos,
+    ui,
+    chat,
+    historial: Historial,
+    servicio: bool = False,
+) -> int:
+    """Arranca el micrófono y ejecuta `SesionVoz` reutilizando UI, chat y eventos abiertos."""
     from .voz import ErrorVoz
-    otro = ya_en_marcha()
-    if otro:
-        print(f"{AMARILLO}{NOMBRE} ya está escuchando en segundo plano (proceso {otro}). Usa el atajo, "
-              f"o detenlo con: scripts/servicio.sh detener{FIN}")
-        return 0 if servicio else 1
     try:
-        from .interfaz import puente
         from .voz.escuchar import Microfono, transcribir
         from .voz.hablar import Voz, notificar
-        from .voz.sesion import Eventos, SesionVoz, conectar_entradas
+        from .voz.sesion import SesionVoz
         microfono = Microfono()
     except (ErrorVoz, ImportError) as e:
         print(f"{ROJO}No se pudo iniciar la voz: {e}{FIN}")
@@ -120,20 +141,112 @@ def modo_voz(agente: Agente, llm: CadenaLLM, servicio: bool = False) -> int:
         microfono.medir_ruido(0.6)          # mide el ambiente antes de la primera frase
     except Exception as e:                  # al iniciar sesión el audio puede no estar listo todavía
         print(f"{GRIS}(aún no pude medir el micrófono: {e}; lo haré al escuchar){FIN}")
+    escritorio = "Windows" if ES_WINDOWS else os.getenv("XDG_CURRENT_DESKTOP", "?")
+    print(f"{GRIS}Micrófono: {microfono.descripcion()} · oído: {VOZ_STT} · voz: {VOZ_TTS} ({VOZ_NOMBRE}) · "
+          f"burbuja: {getattr(ui, 'modo', '') or 'no'} · escritorio: {escritorio}{FIN}")
+    if servicio and not ui.activa:
+        notificar(f"{NOMBRE} está listo", "Pulsa tu atajo para hablar.")
+    return SesionVoz(
+        agente,
+        microfono,
+        Voz(),
+        transcribir,
+        eventos,
+        llm,
+        ui=ui,
+        teclado=not servicio,
+        historial=historial,
+        chat=chat,
+    ).ejecutar()
+
+
+def modo_live(agente: Agente, llm: CadenaLLM, servicio: bool = False) -> int:
+    """Modo Skydive en tiempo real (Gemini Live full-duplex + visión).
+
+    Si falta `GEMINI_API_KEY` o la conexión Live falla al arrancar, cae
+    automáticamente al modo voz por turnos en streaming reutilizando la misma UI.
+    """
+    from .interfaz import puente
+    from .voz import ErrorVoz
+    from .voz.sesion import Eventos, conectar_entradas
+
+    otro = ya_en_marcha()
+    if otro:
+        print(f"{AMARILLO}{NOMBRE} ya está escuchando en segundo plano (proceso {otro}). Usa el atajo, "
+              f"o detenlo con: scripts/servicio.sh detener{FIN}")
+        return 0 if servicio else 1
+
+    eventos = Eventos()
+    conectar_entradas(eventos, teclado=not servicio)
+    ui = puente.crear(
+        al_clic=lambda: eventos.poner("voz"),
+        al_fin_sesion=(lambda: eventos.poner("salir")) if servicio else None,
+        al_chat=lambda: eventos.poner("abrir_chat"),
+    )
+    chat = puente.Chat(ARCHIVO_HISTORIAL, al_recibir=eventos.poner)
+    historial = Historial(ARCHIVO_HISTORIAL)
+
+    try:
+        clave_gemini = os.getenv("GEMINI_API_KEY", "").strip()
+        if clave_gemini:
+            try:
+                from .voz.live import SesionLive
+                rc = SesionLive(
+                    agente,
+                    eventos,
+                    ui=ui,
+                    chat=chat,
+                    historial=historial,
+                    cerrar_ui=False,
+                ).ejecutar()
+            except (ErrorVoz, ImportError) as e:
+                print(f"{ROJO}No se pudo iniciar el modo Live: {e}{FIN}")
+                rc = 1
+            if rc == 0:
+                return 0
+            print(f"{AMARILLO}Pasando a modo por turnos en streaming...{FIN}")
+        else:
+            print(f"{AMARILLO}Falta GEMINI_API_KEY para modo Live. Pasando a modo por turnos en streaming...{FIN}")
+
+        return _ejecutar_sesion_voz(agente, llm, eventos, ui, chat, historial, servicio=servicio)
+    except KeyboardInterrupt:
+        print()
+        return 0
+    finally:
+        ui.cerrar()
+        chat.cerrar()
+
+
+def modo_voz(agente: Agente, llm: CadenaLLM, servicio: bool = False, usar_live: bool = False) -> int:
+    """Modo voz. Con servicio=True corre sin terminal: no lee el teclado y
+    todo lo que tenga que decir sale por la burbuja."""
+    if usar_live or config.VOZ_MODO == "live":
+        return modo_live(agente, llm, servicio=servicio)
+
+    otro = ya_en_marcha()
+    if otro:
+        print(f"{AMARILLO}{NOMBRE} ya está escuchando en segundo plano (proceso {otro}). Usa el atajo, "
+              f"o detenlo con: scripts/servicio.sh detener{FIN}")
+        return 0 if servicio else 1
+    try:
+        from .interfaz import puente
+        from .voz.sesion import Eventos, conectar_entradas
+    except ImportError as e:
+        print(f"{ROJO}No se pudo iniciar la voz: {e}{FIN}")
+        if servicio:
+            return 1
+        print(f"{GRIS}Sigo en modo texto.{FIN}")
+        return modo_texto(agente, llm)
+
     eventos = Eventos()
     conectar_entradas(eventos, teclado=not servicio)
     ui = puente.crear(al_clic=lambda: eventos.poner("voz"),
                       al_fin_sesion=(lambda: eventos.poner("salir")) if servicio else None,
                       al_chat=lambda: eventos.poner("abrir_chat"))
     chat = puente.Chat(ARCHIVO_HISTORIAL, al_recibir=eventos.poner)
-    escritorio = os.getenv("XDG_CURRENT_DESKTOP", "?")
-    print(f"{GRIS}Micrófono: {microfono.descripcion()} · oído: {VOZ_STT} · voz: {VOZ_TTS} ({VOZ_NOMBRE}) · "
-          f"burbuja: {getattr(ui, 'modo', '') or 'no'} · escritorio: {escritorio}{FIN}")
-    if servicio and not ui.activa:
-        notificar(f"{NOMBRE} está listo", "Pulsa tu atajo para hablar.")
+    historial = Historial(ARCHIVO_HISTORIAL)
     try:
-        return SesionVoz(agente, microfono, Voz(), transcribir, eventos, llm, ui=ui, teclado=not servicio,
-                         historial=Historial(ARCHIVO_HISTORIAL), chat=chat).ejecutar()
+        return _ejecutar_sesion_voz(agente, llm, eventos, ui, chat, historial, servicio=servicio)
     except KeyboardInterrupt:
         print()
         return 0
@@ -184,8 +297,16 @@ def probar_voz() -> int:
 
 
 def main() -> int:
-    opciones = argparse.ArgumentParser(prog="python -m asistente", description=f"{NOMBRE}, asistente para GNU/Linux")
+    opciones = argparse.ArgumentParser(
+        prog="python -m asistente",
+        description=f"{NOMBRE}, asistente de voz y pantalla en tiempo real",
+    )
     opciones.add_argument("--voz", action="store_true", help="hablar y escuchar en vez de solo escribir")
+    opciones.add_argument(
+        "--live",
+        action="store_true",
+        help="modo Skydive en tiempo real (voz full-duplex + visión de pantalla con Gemini Live)",
+    )
     opciones.add_argument("--servicio", action="store_true", help="modo voz en segundo plano, sin terminal")
     opciones.add_argument("--probar-voz", action="store_true", help="comprobar micrófono, reconocimiento y voz")
     args = opciones.parse_args()
@@ -200,8 +321,10 @@ def main() -> int:
         print(f"{ROJO}No hay claves de API. Copia .env.example a .env y pon al menos una.{FIN}")
         return 1
     agente = Agente(llm, confirmar, avisar)
-    print(f"{NEGRITA}{NOMBRE}{FIN} — asistente para GNU/Linux. /ayuda para ver comandos.")
+    print(f"{NEGRITA}{NOMBRE}{FIN} — asistente de voz y pantalla en tiempo real. /ayuda para ver comandos.")
     print(f"{GRIS}Modelos: {' → '.join(llm.disponibles)}\nRegistro: {ARCHIVO_REGISTRO}{FIN}")
+    if args.live:
+        return modo_live(agente, llm, servicio=args.servicio)
     if args.voz or args.servicio:
         return modo_voz(agente, llm, servicio=args.servicio)
     return modo_texto(agente, llm)
