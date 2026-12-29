@@ -152,13 +152,8 @@ class LiveMulticlaveYSeguimientoTests(unittest.IsolatedAsyncioTestCase):
             agente = types.SimpleNamespace(
                 llm=ModeloFalso(
                     decir(json.dumps({
-                        "decision": "actualizar",
-                        "texto_actualizado": "Acuerdo inicial aprobado. Fecha límite viernes.",
-                        "respuesta_voz": "",
-                    })),
-                    decir(json.dumps({
                         "decision": "detener",
-                        "texto_actualizado": "Acuerdo inicial aprobado. Fecha límite viernes.",
+                        "texto_actualizado": "Acuerdo inicial aprobado. Fecha límite viernes",
                         "respuesta_voz": "Listo.",
                     })),
                 ),
@@ -212,7 +207,7 @@ class LiveMulticlaveYSeguimientoTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("Seguimiento continuo activo", prompt_cli2)
             self.assertIn("Dictado de acta", prompt_cli2)
             self.assertIn("dictado_vivo", prompt_cli2)
-            self.assertIn("Acuerdo inicial aprobado. Fecha límite viernes.", prompt_cli2)
+            self.assertIn("Acuerdo inicial aprobado. Fecha límite viernes", prompt_cli2)
             # La sesión siguió recibiendo eventos en cli2 y detuvo naturalmente el seguimiento
             self.assertFalse(seg.activo)
 
@@ -446,7 +441,7 @@ class LiveMulticlaveYSeguimientoTests(unittest.IsolatedAsyncioTestCase):
             SEGUIMIENTO.detener()
 
         self.assertEqual(rc, 0)
-        self.assertEqual(pantalla["texto"], "Hola mundo.")
+        self.assertEqual(pantalla["texto"], "Hola mundo")
         self.assertNotIn("escribe lo que digo", pantalla["texto"].lower())
         # El turno de activación sí se guarda normalmente en el historial
         msgs_usr = [m["texto"] for m in hist.pagina() if m["rol"] == "usuario"]
@@ -734,6 +729,101 @@ class MultiClaveSTTTests(unittest.TestCase):
             self.assertNotIn("secreta_A", str(ctx.exception))
             self.assertNotIn("secreta_B", str(ctx.exception))
             self.assertIn("[clave-oculta]", str(ctx.exception))
+
+
+class RegresionTimeoutYAppsNativasTests(unittest.TestCase):
+    def test_cadena_llm_timeout_max_rapido_no_espera_respaldo_lento(self):
+        import time
+        from asistente import llm as mod_llm
+        from asistente.llm import CadenaLLM, ErrorLLM, REPOSO, REPOSO_RAPIDO
+
+        proveedores_prueba = [
+            {
+                "nombre": "primario_lento",
+                "base_url": "https://p1.invalid/v1",
+                "clave": "TEST_FAST_P1",
+                "modelo": "m1",
+            },
+            {
+                "nombre": "respaldo_40s",
+                "base_url": "https://p2.invalid/v1",
+                "clave": "TEST_FAST_P2",
+                "modelo": "m2",
+            },
+        ]
+        timeouts_recibidos: list[float] = []
+        p2_llamado = {"n": 0}
+
+        class _ClienteConOpciones:
+            def __init__(self, nombre: str, timeout: float | None = None):
+                self._nombre = nombre
+                self._timeout = timeout
+                self.chat = types.SimpleNamespace(
+                    completions=types.SimpleNamespace(create=self._create)
+                )
+
+            def with_options(self, timeout: float | None = None):
+                if timeout is not None:
+                    timeouts_recibidos.append(timeout)
+                return _ClienteConOpciones(self._nombre, timeout=timeout)
+
+            def _create(self, **kwargs):
+                if self._nombre == "k1":
+                    time.sleep(0.45)
+                    raise TimeoutError("timed out")
+                p2_llamado["n"] += 1
+                time.sleep(5.0)
+                raise AssertionError("No debió invocar respaldo lento tras vencer timeout_max")
+
+        with patch.object(mod_llm, "PROVEEDORES", proveedores_prueba), patch.object(
+            mod_llm,
+            "OpenAI",
+            side_effect=lambda api_key, **kw: _ClienteConOpciones(api_key),
+        ), patch.object(mod_llm, "registrar"), patch.dict(
+            os.environ,
+            {"TEST_FAST_P1": "k1", "TEST_FAST_P2": "k2"},
+            clear=False,
+        ):
+            cadena = CadenaLLM()
+            t0 = time.monotonic()
+            antes_epoch = time.time()
+            with self.assertRaises(ErrorLLM) as ctx_err:
+                cadena.completar([{"role": "user", "content": "borra eso"}], [], timeout_max=0.5)
+            duracion = time.monotonic() - t0
+
+        self.assertLess(duracion, 2.5)
+        self.assertIn("Tiempo límite rápido agotado", str(ctx_err.exception))
+        self.assertEqual(p2_llamado["n"], 0)
+        self.assertTrue(timeouts_recibidos)
+        self.assertLessEqual(timeouts_recibidos[0], 0.55)
+        # Cooldown corto (15s) para timeouts de ruta rápida, no 120s
+        reposo_p1 = cadena.en_reposo["primario_lento"] - antes_epoch
+        self.assertGreaterEqual(reposo_p1, REPOSO_RAPIDO - 3)
+        self.assertLess(reposo_p1, REPOSO - 30)
+
+    def test_abrir_aplicacion_nativas_windows_sin_lnk(self):
+        from asistente.herramientas import Contexto, sistema
+
+        lanzados: list[list[str]] = []
+
+        def _fake_popen(argv, **kwargs):
+            lanzados.append(list(argv))
+            return types.SimpleNamespace(pid=1234)
+
+        ctx = Contexto(confirmar=lambda _: True)
+        with patch.object(sistema, "ES_WINDOWS", True), patch.object(
+            sistema, "_aplicaciones", return_value=[]
+        ), patch.object(sistema.subprocess, "Popen", side_effect=_fake_popen), patch.object(
+            sistema, "registrar"
+        ):
+            r1 = sistema.abrir_aplicacion(ctx, "notepad")
+            r2 = sistema.abrir_aplicacion(ctx, "Bloc de notas")
+            r3 = sistema.abrir_aplicacion(ctx, "el Paint")
+
+        self.assertEqual(r1, "Abierto: Bloc de notas")
+        self.assertEqual(r2, "Abierto: Bloc de notas")
+        self.assertEqual(r3, "Abierto: Paint")
+        self.assertEqual(lanzados, [["notepad.exe"], ["notepad.exe"], ["mspaint.exe"]])
 
 
 if __name__ == "__main__":

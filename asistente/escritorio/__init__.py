@@ -3,6 +3,7 @@ from .accesibilidad import ElementoUI, TablaElementos, inspeccionar_ventana
 from .accion import (
     AccionAbortada,
     FRENO,
+    FocoCambiado,
     FrenoEmergencia,
     OUR_TAG,
     arrastrar_punto,
@@ -16,6 +17,8 @@ from .accion import (
     parsear_combinacion,
     presionar_combinacion,
     sincronizar_texto_incremental,
+    titulo_ventana_id,
+    ventana_activa_id,
 )
 from .captura import Fotograma, asegurar_dpi, capturar_pantalla, diferencia
 
@@ -23,6 +26,7 @@ __all__ = [
     "AccionAbortada",
     "ElementoUI",
     "FRENO",
+    "FocoCambiado",
     "Fotograma",
     "FrenoEmergencia",
     "OUR_TAG",
@@ -42,4 +46,6 @@ __all__ = [
     "parsear_combinacion",
     "presionar_combinacion",
     "sincronizar_texto_incremental",
+    "titulo_ventana_id",
+    "ventana_activa_id",
 ]

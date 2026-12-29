@@ -1,15 +1,21 @@
 """Pruebas unitarias para el copiloto continuo en tiempo real (Wave 5B)."""
 import json
+import time
 import unittest
+from unittest.mock import patch
 
+from asistente.escritorio import accion
+from asistente.escritorio.accion import FocoCambiado, sincronizar_texto_incremental
 from asistente.herramientas import REGISTRO, Contexto
 from asistente.herramientas import seguimiento as herr_seguimiento  # noqa: F401 - registra herramientas
+from asistente.llm import ErrorLLM
 from asistente.voz.seguimiento import (
     SEGUIMIENTO,
     GestorSeguimiento,
     ResultadoSeguimiento,
     _extraer_prefijo_estable,
     _parece_cierre_tentativo,
+    _requiere_evaluacion_edicion_o_cierre,
 )
 
 
@@ -127,30 +133,29 @@ class TestSeguimientoClausulaFinal(unittest.TestCase):
         llm = _LLMFalso([
             {
                 "decision": "actualizar",
-                "texto_actualizado": "Nos vemos el martes a las 3.",
-                "respuesta_voz": "",
-            },
-            {
-                "decision": "actualizar",
                 "texto_actualizado": "Nos vemos el jueves a las 5.",
                 "respuesta_voz": "",
             },
         ])
 
+        # Frase normal -> ruta directa 0 ms sin llamar al LLM
         r1 = gestor.procesar_clausula_final("Nos vemos el martes a las tres", llm, pantalla)
         self.assertEqual(r1, ResultadoSeguimiento(
             accion="continuar",
-            texto_pantalla="Nos vemos el martes a las 3.",
+            texto_pantalla="Nos vemos el martes a las tres",
             respuesta_voz="",
         ))
-        self.assertEqual(gestor.texto_confirmado, "Nos vemos el martes a las 3.")
-        self.assertEqual(pantalla.texto, "Nos vemos el martes a las 3.")
+        self.assertEqual(len(llm.llamadas), 0)
+        self.assertEqual(gestor.texto_confirmado, "Nos vemos el martes a las tres")
+        self.assertEqual(pantalla.texto, "Nos vemos el martes a las tres")
 
+        # Autocorrección hablada -> activa evaluación semántica con LLM
         r2 = gestor.procesar_clausula_final(
             "ah no perdón quise decir el jueves a las cinco",
             llm,
             pantalla,
         )
+        self.assertEqual(len(llm.llamadas), 1)
         self.assertEqual(r2.accion, "continuar")
         self.assertEqual(r2.respuesta_voz, "")
         self.assertEqual(r2.texto_pantalla, "Nos vemos el jueves a las 5.")
@@ -158,7 +163,7 @@ class TestSeguimientoClausulaFinal(unittest.TestCase):
         # Verifica la transición limpia de la frase antigua a la corregida
         self.assertEqual(
             pantalla.transiciones[-1],
-            ("Nos vemos el martes a las 3.", "Nos vemos el jueves a las 5."),
+            ("Nos vemos el martes a las tres", "Nos vemos el jueves a las 5."),
         )
 
     def test_cierre_natural_hace_rollback_de_palabras_tentativas(self):
@@ -296,10 +301,10 @@ class TestSeguimientoClausulaFinal(unittest.TestCase):
 
     def test_fallback_resiliente_json_invalido_y_fences_y_ruido(self):
         gestor = GestorSeguimiento()
-        gestor.iniciar("Dictado libre", modo="dictado_vivo")
+        gestor.iniciar("Resumen libre", modo="sintesis_viva")
         pantalla = _PantallaSimulada()
         llm = _LLMFalso([
-            "```json\n{\"decision\": \"actualizar\", \"texto_actualizado\": \"Primera frase.\", \"respuesta_voz\": \"\"}\n```",
+            "```json\n{\"decision\": \"actualizar\", \"texto_actualizado\": \"- Primera frase.\", \"respuesta_voz\": \"\"}\n```",
             "esto no es json válido",
             RuntimeError("fallo temporal de red"),
         ])
@@ -311,17 +316,17 @@ class TestSeguimientoClausulaFinal(unittest.TestCase):
 
         # JSON con cercas ```json -> parseado correctamente
         r1 = gestor.procesar_clausula_final("primera frase", llm, pantalla)
-        self.assertEqual(r1.texto_pantalla, "Primera frase.")
+        self.assertEqual(r1.texto_pantalla, "- Primera frase.")
 
         # Respuesta no JSON -> fallback limpio que agrega sin perder texto
         r2 = gestor.procesar_clausula_final("segunda frase", llm, pantalla)
         self.assertEqual(r2.accion, "continuar")
-        self.assertEqual(r2.texto_pantalla, "Primera frase. segunda frase")
+        self.assertEqual(r2.texto_pantalla, "- Primera frase.\n- segunda frase")
 
         # Excepción del LLM -> fallback limpio sin crashear
         r3 = gestor.procesar_clausula_final("tercera frase", llm, pantalla)
         self.assertEqual(r3.accion, "continuar")
-        self.assertEqual(r3.texto_pantalla, "Primera frase. segunda frase tercera frase")
+        self.assertEqual(r3.texto_pantalla, "- Primera frase.\n- segunda frase\n- tercera frase")
 
     def test_procesar_clausula_final_es_noop_si_se_detuvo_durante_llm(self):
         casos = [
@@ -344,7 +349,7 @@ class TestSeguimientoClausulaFinal(unittest.TestCase):
                         return {"role": "assistant", "content": json.dumps(resp_llm, ensure_ascii=False)}
 
                 res = gestor.procesar_clausula_final(
-                    "cláusula en vuelo",
+                    "corrige la cláusula en vuelo",
                     _LLMQueDetieneEnVuelo(),
                     pantalla,
                     ejecutar_agente_fn=lambda inst: acciones_llamadas.append(inst) or "ok",
@@ -357,6 +362,137 @@ class TestSeguimientoClausulaFinal(unittest.TestCase):
                 ))
                 self.assertEqual(pantalla.transiciones, [])
                 self.assertEqual(acciones_llamadas, [])
+
+    def test_dictado_directo_sin_llm_para_frases_normales(self):
+        gestor = GestorSeguimiento()
+        gestor.iniciar("Dictado en tiempo real", modo="dictado_vivo")
+        pantalla = _PantallaSimulada()
+        llm = _LLMFalso([])  # Si se llamara, fallaría con AssertionError
+
+        self.assertFalse(_requiere_evaluacion_edicion_o_cierre("Estoy probando una IA en tiempo real."))
+        t0 = time.monotonic()
+        r1 = gestor.procesar_clausula_final("Estoy probando una IA en tiempo real.", llm, pantalla)
+        duracion = time.monotonic() - t0
+
+        self.assertEqual(len(llm.llamadas), 0)
+        self.assertLess(duracion, 0.2)
+        self.assertEqual(r1.accion, "continuar")
+        self.assertEqual(r1.texto_pantalla, "Estoy probando una IA en tiempo real.")
+        self.assertEqual(gestor.texto_en_pantalla, "Estoy probando una IA en tiempo real.")
+
+        # Limpieza de muletillas de borde + mayúscula tras punto final
+        r2 = gestor.procesar_clausula_final("eh funciona súper rápido mmm", llm, pantalla)
+        self.assertEqual(len(llm.llamadas), 0)
+        self.assertEqual(r2.texto_pantalla, "Estoy probando una IA en tiempo real. Funciona súper rápido")
+
+    def test_fallback_local_inteligente_ante_caida_503_borra_y_detiene(self):
+        gestor = GestorSeguimiento()
+        gestor.iniciar(
+            "Dictado en Bloc de notas",
+            modo="dictado_vivo",
+            texto_inicial="Estoy probando una IA en tiempo real.",
+        )
+        pantalla = _PantallaSimulada(inicial="Estoy probando una IA en tiempo real.")
+        llm_caido = _LLMFalso([
+            ErrorLLM("503 Service Unavailable"),
+            ErrorLLM("503 Service Unavailable"),
+            ErrorLLM("503 Service Unavailable"),
+            ErrorLLM("503 Service Unavailable"),
+        ])
+
+        # 1) Borrar frase concreta sin volcar la orden al documento
+        r_borra = gestor.procesar_clausula_final("Borra lo que dice en tiempo real.", llm_caido, pantalla)
+        self.assertEqual(r_borra.accion, "continuar")
+        self.assertEqual(r_borra.texto_pantalla, "Estoy probando una IA.")
+        self.assertNotIn("borra", r_borra.texto_pantalla.lower())
+
+        # 2) Reemplazar A por B en modo offline
+        r_cambia = gestor.procesar_clausula_final("Cambia IA por asistente", llm_caido, pantalla)
+        self.assertEqual(r_cambia.accion, "continuar")
+        self.assertEqual(r_cambia.texto_pantalla, "Estoy probando una asistente.")
+
+        # 3) Nueva línea en modo offline
+        r_nl = gestor.procesar_clausula_final("nueva línea", llm_caido, pantalla)
+        self.assertEqual(r_nl.accion, "continuar")
+        self.assertEqual(r_nl.texto_pantalla, "Estoy probando una asistente.\n")
+
+        # 4) Cierre natural con todos los LLMs caídos
+        r_fin = gestor.procesar_clausula_final("deja de escribir", llm_caido, pantalla)
+        self.assertEqual(r_fin.accion, "detener")
+        self.assertFalse(gestor.activo)
+        self.assertEqual(r_fin.respuesta_voz, "Listo.")
+        self.assertNotIn("deja de escribir", pantalla.texto.lower())
+
+    def test_guarda_foco_hwnd_impide_borrar_o_escribir_en_otra_ventana(self):
+        enviados: list = []
+
+        def _fake_send(evs):
+            enviados.extend(evs)
+            return len(evs)
+
+        with patch.object(accion, "ES_WINDOWS", True), patch.object(
+            accion.FRENO, "iniciar"
+        ), patch.object(accion, "_enviar_inputs", side_effect=_fake_send), patch.object(
+            accion.time, "sleep"
+        ):
+            # 1) Directamente en sincronizar_texto_incremental: Alt-Tab (1001 -> 2002) bloquea 0 teclas
+            with patch.object(accion, "ventana_activa_id", return_value=2002):
+                with self.assertRaises(FocoCambiado):
+                    sincronizar_texto_incremental(
+                        "Estoy probando una IA en tiempo real.",
+                        "Estoy probando una IA.",
+                        hwnd_objetivo=1001,
+                    )
+            self.assertEqual(enviados, [])
+
+            # 2) Guarda por antigüedad descarta ediciones tardías sin pulsar teclas
+            with patch.object(accion, "ventana_activa_id", return_value=1001):
+                with self.assertRaises(FocoCambiado):
+                    sincronizar_texto_incremental(
+                        "Hola",
+                        "Hola mundo",
+                        hwnd_objetivo=1001,
+                        marca_origen=time.monotonic() - 10.0,
+                        max_edad_s=3.5,
+                    )
+            self.assertEqual(enviados, [])
+
+            # 3) Integrado con GestorSeguimiento: pausa sin corromper texto ni enviar Backspaces
+            with patch("asistente.voz.seguimiento.titulo_ventana_id", return_value="Sin título: Bloc de notas"):
+                gestor = GestorSeguimiento()
+                gestor.iniciar(
+                    "Dictado en Notepad",
+                    modo="dictado_vivo",
+                    texto_inicial="Estoy probando una IA en tiempo real.",
+                    hwnd_objetivo=1001,
+                )
+
+            llm_caido = _LLMFalso([ErrorLLM("503 Service Unavailable")])
+            with patch.object(accion, "ventana_activa_id", return_value=2002):
+                res_pausa = gestor.procesar_clausula_final(
+                    "Borra lo que dice en tiempo real.",
+                    llm_caido,
+                    sincronizar_texto_incremental,
+                )
+            self.assertEqual(enviados, [])
+            self.assertTrue(res_pausa.foco_pausado)
+            self.assertEqual(res_pausa.accion, "foco_pausado")
+            self.assertTrue(gestor.activo)
+            self.assertEqual(gestor.texto_en_pantalla, "Estoy probando una IA en tiempo real.")
+            self.assertEqual(gestor.texto_confirmado, "Estoy probando una IA en tiempo real.")
+
+            # 4) Al volver a la ventana fijada (1001), la edición procede con normalidad
+            llm_caido2 = _LLMFalso([ErrorLLM("503 Service Unavailable")])
+            with patch.object(accion, "ventana_activa_id", return_value=1001):
+                res_ok = gestor.procesar_clausula_final(
+                    "Borra lo que dice en tiempo real.",
+                    llm_caido2,
+                    sincronizar_texto_incremental,
+                )
+            self.assertEqual(res_ok.accion, "continuar")
+            self.assertFalse(res_ok.foco_pausado)
+            self.assertEqual(res_ok.texto_pantalla, "Estoy probando una IA.")
+            self.assertGreater(len(enviados), 0)
 
 
 class TestHerramientasSeguimiento(unittest.TestCase):

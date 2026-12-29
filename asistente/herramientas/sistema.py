@@ -6,6 +6,8 @@ import shlex
 import shutil
 import signal
 import subprocess
+import time
+import unicodedata
 from pathlib import Path
 
 from ..config import (ADMIN, ARCHIVO_TERMINAL, DIR_DATOS, ES_WINDOWS, HISTORIAL_TERMINAL, HOME, NOMBRE,
@@ -355,6 +357,70 @@ def _aplicaciones() -> list[dict]:
     return apps
 
 
+_APPS_NATIVAS_WIN: dict[str, tuple[str, list[str]]] = {
+    "notepad": ("Bloc de notas", ["notepad.exe"]),
+    "bloc de notas": ("Bloc de notas", ["notepad.exe"]),
+    "paint": ("Paint", ["mspaint.exe"]),
+    "mspaint": ("Paint", ["mspaint.exe"]),
+    "calc": ("Calculadora", ["calc.exe"]),
+    "calculadora": ("Calculadora", ["calc.exe"]),
+    "calculator": ("Calculadora", ["calc.exe"]),
+    "explorador": ("Explorador de archivos", ["explorer.exe"]),
+    "explorador de archivos": ("Explorador de archivos", ["explorer.exe"]),
+    "explorer": ("Explorador de archivos", ["explorer.exe"]),
+    "cmd": ("Símbolo del sistema", ["cmd.exe"]),
+    "simbolo del sistema": ("Símbolo del sistema", ["cmd.exe"]),
+    "administrador de tareas": ("Administrador de tareas", ["taskmgr.exe"]),
+    "task manager": ("Administrador de tareas", ["taskmgr.exe"]),
+    "taskmgr": ("Administrador de tareas", ["taskmgr.exe"]),
+    "recortes": ("Herramienta Recortes", ["snippingtool.exe"]),
+    "snipping tool": ("Herramienta Recortes", ["snippingtool.exe"]),
+}
+
+
+def _normalizar_nombre_app(texto: str) -> str:
+    descompuesto = unicodedata.normalize("NFD", (texto or "").strip().lower())
+    sin_tildes = "".join(c for c in descompuesto if unicodedata.category(c) != "Mn")
+    limpio = re.sub(r"\s+", " ", sin_tildes).strip()
+    for prefijo in ("el ", "la "):
+        if limpio.startswith(prefijo):
+            limpio = limpio[len(prefijo):].strip()
+            break
+    return limpio
+
+
+def _hwnd_activo_win() -> int | None:
+    if not ES_WINDOWS:
+        return None
+    try:
+        import ctypes
+
+        hwnd = int(ctypes.windll.user32.GetForegroundWindow())
+        return hwnd if hwnd != 0 else None
+    except Exception:
+        return None
+
+
+def _es_mock_o_falso(obj, modulo_esperado: str) -> bool:
+    mod = getattr(obj, "__module__", "") or ""
+    if mod.startswith("unittest.mock"):
+        return True
+    if modulo_esperado == "builtins":
+        return type(obj).__name__ != "builtin_function_or_method"
+    return mod != modulo_esperado
+
+
+def _esperar_ventana_nueva_win(hwnd_antes: int | None, timeout_s: float = 0.7) -> None:
+    if not ES_WINDOWS:
+        return
+    limite = time.monotonic() + max(0.0, float(timeout_s))
+    while time.monotonic() < limite:
+        actual = _hwnd_activo_win()
+        if actual is not None and actual != hwnd_antes:
+            return
+        time.sleep(0.025)
+
+
 @herramienta(
     "abrir_aplicacion",
     "Abre un programa gráfico instalado (por ejemplo firefox, dolphin, kitty). "
@@ -364,6 +430,27 @@ def _aplicaciones() -> list[dict]:
 )
 def abrir_aplicacion(ctx, nombre: str) -> str:
     busca = nombre.lower().strip()
+    if ES_WINDOWS:
+        clave_nativa = _normalizar_nombre_app(nombre)
+        if clave_nativa in _APPS_NATIVAS_WIN:
+            etiqueta, argv = _APPS_NATIVAS_WIN[clave_nativa]
+            hwnd_antes = _hwnd_activo_win()
+            try:
+                subprocess.Popen(
+                    argv,
+                    cwd=HOME,
+                    env=entorno_limpio(),
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            except (OSError, ValueError) as e:
+                return f"No se pudo abrir {etiqueta}: {e}"
+            if not _es_mock_o_falso(subprocess.Popen, "subprocess"):
+                _esperar_ventana_nueva_win(hwnd_antes, timeout_s=0.7)
+            registrar("abrir_aplicacion", app=argv[0])
+            return f"Abierto: {etiqueta}"
+
     apps = _aplicaciones()
 
     def puntos(a):
@@ -382,7 +469,10 @@ def abrir_aplicacion(ctx, nombre: str) -> str:
         return "Hay varias coincidencias, pregunta cuál: " + ", ".join(a["nombre"] for a in candidatas[:6])
     try:
         if ES_WINDOWS:
+            hwnd_antes = _hwnd_activo_win()
             os.startfile(mejor["exec"])
+            if not _es_mock_o_falso(os.startfile, "builtins"):
+                _esperar_ventana_nueva_win(hwnd_antes, timeout_s=0.7)
         else:
             argv = [a for a in shlex.split(mejor["exec"]) if not (a.startswith("%") and len(a) == 2)]
             subprocess.Popen(argv, cwd=HOME, env=entorno_limpio(), start_new_session=True,

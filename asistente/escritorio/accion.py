@@ -95,6 +95,44 @@ class AccionAbortada(RuntimeError):
     """Se lanza cuando la persona activa la parada de emergencia (Esc dos veces)."""
 
 
+class FocoCambiado(RuntimeError):
+    """Se lanza cuando cambia la ventana activa o una edición llega fuera de tiempo."""
+
+
+def ventana_activa_id() -> int | None:
+    """Devuelve el HWND de la ventana en primer plano en Windows, o `None` si no está disponible."""
+    if ES_WINDOWS:
+        try:
+            hwnd = int(ctypes.windll.user32.GetForegroundWindow())
+            return hwnd if hwnd != 0 else None
+        except Exception:
+            return None
+    return None
+
+
+def titulo_ventana_id(hwnd: int | None) -> str:
+    """Devuelve el título de la ventana asociada a `hwnd` en Windows, o cadena vacía."""
+    if not hwnd or not ES_WINDOWS:
+        return ""
+    try:
+        buf = ctypes.create_unicode_buffer(256)
+        longitud = int(ctypes.windll.user32.GetWindowTextW(ctypes.c_void_p(int(hwnd)), buf, len(buf)))
+        return buf.value[:longitud].strip() if longitud > 0 else ""
+    except Exception:
+        return ""
+
+
+def _verificar_foco(hwnd_objetivo: int | None) -> None:
+    """Comprueba que la ventana en primer plano siga siendo `hwnd_objetivo`."""
+    if hwnd_objetivo is None:
+        return
+    actual = ventana_activa_id()
+    if actual is not None and actual != hwnd_objetivo:
+        raise FocoCambiado(
+            "Cambiaste de ventana; dictado en pausa para no escribir ni borrar en otra aplicación."
+        )
+
+
 class FrenoEmergencia:
     """Detecta doble pulsación de Esc en < 1.0 s para abortar acciones GUI al instante."""
 
@@ -692,23 +730,35 @@ def calcular_edicion_incremental(anterior: str, nuevo: str) -> tuple[int, str]:
     return len(ant) - k, nvo[k:]
 
 
-def sincronizar_texto_incremental(anterior: str, nuevo: str) -> str:
+def sincronizar_texto_incremental(
+    anterior: str,
+    nuevo: str,
+    hwnd_objetivo: int | None = None,
+    marca_origen: float | None = None,
+    max_edad_s: float | None = None,
+) -> str:
     """Sincroniza el texto en pantalla de `anterior` a `nuevo` con el mínimo de teclas.
 
     Devuelve el texto normalizado que representa el estado exacto en pantalla.
     """
     FRENO.verificar()
+    if marca_origen is not None and max_edad_s is not None and (time.monotonic() - marca_origen) > max_edad_s:
+        raise FocoCambiado("Edición descartada por antigüedad para proteger tu ventana actual.")
+
     nuevo_norm = (nuevo or "").replace("\r\n", "\n").replace("\r", "\n")
     retrocesos, sufijo = calcular_edicion_incremental(anterior, nuevo_norm)
     if retrocesos == 0 and not sufijo:
         return nuevo_norm
 
+    _verificar_foco(hwnd_objetivo)
+
     if ES_WINDOWS:
         FRENO.iniciar()
         if retrocesos > 0:
             for idx in range(retrocesos):
-                if idx % 25 == 0:
+                if idx % 20 == 0:
                     FRENO.verificar()
+                    _verificar_foco(hwnd_objetivo)
                 _enviar_inputs([
                     _evento_tecla(_VK_BACK, arriba=False),
                     _evento_tecla(_VK_BACK, arriba=True),
@@ -720,8 +770,9 @@ def sincronizar_texto_incremental(anterior: str, nuevo: str) -> str:
             bruto = sufijo.encode("utf-16-le")
             unidades = struct.unpack(f"<{len(bruto) // 2}H", bruto)
             for idx, unidad in enumerate(unidades):
-                if idx % 25 == 0:
+                if idx % 20 == 0:
                     FRENO.verificar()
+                    _verificar_foco(hwnd_objetivo)
                 if unidad == 0x000A:
                     _enviar_inputs([
                         _evento_tecla(_VK_RETURN, arriba=False),
@@ -736,9 +787,10 @@ def sincronizar_texto_incremental(anterior: str, nuevo: str) -> str:
                     time.sleep(0.0015)
     else:
         if retrocesos > 0:
-            for inicio in range(0, retrocesos, 25):
+            for inicio in range(0, retrocesos, 20):
                 FRENO.verificar()
-                lote = min(25, retrocesos - inicio)
+                _verificar_foco(hwnd_objetivo)
+                lote = min(20, retrocesos - inicio)
                 if shutil.which("xdotool"):
                     if not _correr_linux(["xdotool", "key", "--clearmodifiers", "--repeat", str(lote), "BackSpace"]):
                         raise RuntimeError("xdotool falló al borrar texto.")
@@ -761,6 +813,7 @@ def sincronizar_texto_incremental(anterior: str, nuevo: str) -> str:
             lineas = sufijo.split("\n")
             for i, linea in enumerate(lineas):
                 FRENO.verificar()
+                _verificar_foco(hwnd_objetivo)
                 if linea:
                     if shutil.which("wtype"):
                         if not _correr_linux(["wtype", "--", linea]):
@@ -775,6 +828,7 @@ def sincronizar_texto_incremental(anterior: str, nuevo: str) -> str:
                         raise RuntimeError("No hay herramienta disponible (wtype/xdotool/ydotool) para escribir.")
                 if i + 1 < len(lineas):
                     FRENO.verificar()
+                    _verificar_foco(hwnd_objetivo)
                     presionar_combinacion("enter")
 
     return nuevo_norm

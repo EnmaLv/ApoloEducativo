@@ -9,13 +9,14 @@ import os
 import time
 from typing import Callable
 
-from openai import APIError, OpenAI
+from openai import APIError, APITimeoutError, OpenAI
 
 from .config import PROVEEDORES, TIEMPO_LLM, obtener_claves
 from .registro import registrar
 
 REPOSO = 120        # segundos que se salta un proveedor tras fallo transitorio
 REPOSO_CUOTA = 900  # segundos (15 min) tras 401/403/429 o cuota agotada
+REPOSO_RAPIDO = 15  # segundos de reposo breve cuando vence un timeout rápido
 
 _MARCADORES_CUOTA = (
     "quota",
@@ -296,18 +297,33 @@ class CadenaLLM:
         ahora = time.time()
         return [c for c in self.clientes if self.en_reposo.get(c[0], 0) < ahora] or self.clientes
 
-    def completar(self, mensajes: list[dict], herramientas: list[dict]) -> dict:
+    def completar(
+        self,
+        mensajes: list[dict],
+        herramientas: list[dict],
+        timeout_max: float | None = None,
+    ) -> dict:
         """Devuelve el mensaje del asistente como dict, con '_proveedor' añadido."""
         if not self.clientes:
             raise ErrorLLM("No hay ninguna clave de API configurada. Copia .env.example a .env y complétalo.")
 
+        fecha_limite = (time.monotonic() + float(timeout_max)) if timeout_max is not None else None
+        es_ruta_rapida = timeout_max is not None and float(timeout_max) <= 5.0
         fallos = []
         for nombre, modelo, cliente in self._candidatos():
             mensajes_intento = mensajes
             reintento_sin_imagen = False
             while True:
+                cliente_llamada = cliente
+                if fecha_limite is not None:
+                    restante = fecha_limite - time.monotonic()
+                    if restante <= 0.15:
+                        raise ErrorLLM("Tiempo límite rápido agotado")
+                    timeout_llamada = min(TIEMPO_LLM, max(0.5, restante))
+                    if hasattr(cliente, "with_options"):
+                        cliente_llamada = cliente.with_options(timeout=timeout_llamada)
                 try:
-                    r = cliente.chat.completions.create(
+                    r = cliente_llamada.chat.completions.create(
                         model=modelo,
                         messages=_limpiar(mensajes_intento, nombre),
                         tools=herramientas or None,
@@ -321,7 +337,7 @@ class CadenaLLM:
                         registrar("proveedor", nombre=nombre, modelo=modelo)
                     self.ultimo = nombre
                     return msg
-                except (APIError, ValueError) as e:
+                except (APIError, ValueError, TimeoutError) as e:
                     codigo = getattr(e, "status_code", None)
                     if (not reintento_sin_imagen and codigo in (400, 422)
                             and _tiene_imagenes(mensajes_intento)):
@@ -335,7 +351,11 @@ class CadenaLLM:
                     )
                     fallos.append(motivo)
                     registrar("fallo_proveedor", detalle=motivo)
-                    self.en_reposo[nombre] = time.time() + _calcular_reposo(e)
+                    if es_ruta_rapida and isinstance(e, (APITimeoutError, TimeoutError)):
+                        reposo = REPOSO_RAPIDO
+                    else:
+                        reposo = _calcular_reposo(e)
+                    self.en_reposo[nombre] = time.time() + reposo
                     break
         raise ErrorLLM("Ningún proveedor respondió:\n  - " + "\n  - ".join(fallos))
 

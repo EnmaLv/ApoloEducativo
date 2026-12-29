@@ -413,6 +413,15 @@ class SesionVoz:
                     self._aviso(str(e), AMARILLO, 4)
                     break
 
+                if res.accion == "foco_pausado" or getattr(res, "foco_pausado", False):
+                    destino = self.seguimiento.titulo_objetivo or "original"
+                    self._aviso(
+                        f"Dictado en pausa: vuelve a la ventana de texto ({destino}) o di terminar",
+                        AMARILLO,
+                        4,
+                    )
+                    continue
+
                 if res.accion == "continuar":
                     vista = res.texto_pantalla[-180:] if res.texto_pantalla else "Actualizado."
                     self.ui.mostrar("respuesta", usuario=clausula, texto=vista)

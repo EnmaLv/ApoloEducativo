@@ -1486,7 +1486,13 @@ class SesionLive:
                 self.imprimir(f"{ROJO}  Error en seguimiento: {exc}{FIN}")
                 return
 
-            if res_seg.accion == "continuar":
+            if res_seg.accion == "foco_pausado" or getattr(res_seg, "foco_pausado", False):
+                destino = self.seguimiento.titulo_objetivo or "original"
+                aviso = f"Dictado en pausa: vuelve a la ventana de texto ({destino}) o di terminar"
+                self.imprimir(f"{AMARILLO}  {aviso}{FIN}")
+                self.ui.mostrar("aviso", texto=aviso)
+                self.ui.ocultar(4)
+            elif res_seg.accion == "continuar":
                 vista = res_seg.texto_pantalla[-180:] if res_seg.texto_pantalla else "Actualizado en vivo."
                 self.ui.mostrar("respuesta", usuario=texto_clausula, texto=vista)
                 if self.vision and self._forzar_fotograma is not None:
