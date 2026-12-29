@@ -586,7 +586,7 @@ class TestArrastreYTrazos(unittest.TestCase):
         self.assertEqual(r2, "Arrastre obj OK")
         mock_arr2.assert_called_once_with(120, 120, 320, 220, boton="izquierdo", pasos=16)
 
-        # 3) Trazo multipunto escalado
+        # 3) Trazo multipunto escalado y acotado a los píxeles válidos del monitor (0..1919, 0..1079)
         with patch.object(herr_pantalla, "dibujar_trazo", return_value="Trazo OK") as mock_tr, patch.object(
             herr_pantalla, "registrar"
         ):
@@ -594,7 +594,7 @@ class TestArrastreYTrazos(unittest.TestCase):
                 ctx, puntos=[[0, 0], [640, 360], [1280, 720]], boton="derecho"
             )
         self.assertEqual(r3, "Trazo OK")
-        mock_tr.assert_called_once_with([(0, 0), (960, 540), (1920, 1080)], boton="derecho")
+        mock_tr.assert_called_once_with([(0, 0), (960, 540), (1919, 1079)], boton="derecho")
 
         # 4) Captura AccionAbortada en texto limpio
         with patch.object(

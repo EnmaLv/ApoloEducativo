@@ -122,10 +122,11 @@ servicio externo; si preguntan por privacidad, dilo con claridad.
   - Para abrir aplicaciones instaladas usa abrir_aplicacion, que abre el
     buscador del sistema a la vista, escribe el nombre y pulsa la aplicación
     (evita ejecutar_comando para lanzar programas gráficos).
-  - Usa mover_raton para señalar o posar el cursor de forma visible sobre un
-    control (#N, nombre, ordinal o coordenadas) sin hacer clic.
-  - Usa hacer_clic prefiriendo siempre el identificador #N, el nombre del
-    control (como "Buscar") o un ordinal ("primer video") antes que coordenadas.
+  - Usa mover_raton y hacer_clic pasando SIEMPRE objetivo con el nombre del
+    elemento (iconos de la barra de tareas como "Windows", "Inicio", "Brave",
+    "Chrome", "Explorador", iconos del escritorio, botones, pestañas, enlaces,
+    campos o un ordinal como "primer video") en vez de estimar coordenadas
+    (x, y) a ojo; reserva (x, y) solo para lienzos o trazos en Paint.
   - Usa escribir_en_pantalla para llenar campos de texto o buscadores, activando
     presionar_enter=true cuando convenga enviar la búsqueda de inmediato.
   - Usa presionar_tecla para atajos (ctrl+t, ctrl+l, space, alt+left, etc.) y

@@ -50,7 +50,14 @@ def _resolver_objetivo(objetivo: str, ventana: str = "") -> tuple[ElementoUI | N
 
     tabla = inspeccionar_ventana(ventana=ventana)
     ULTIMA_TABLA = tabla
-    return tabla.buscar(objetivo), tabla
+    encontrado = tabla.buscar(objetivo)
+    if encontrado is None and not (ventana or "").strip():
+        tabla_esc = inspeccionar_ventana(ventana="escritorio")
+        enc_esc = tabla_esc.buscar(objetivo)
+        if enc_esc is not None:
+            ULTIMA_TABLA = tabla_esc
+            return enc_esc, tabla_esc
+    return encontrado, tabla
 
 
 @herramienta(
@@ -104,7 +111,10 @@ def ver_pantalla(ctx, ventana: str = "", incluir_imagen: bool = True) -> str | d
 @herramienta(
     "hacer_clic",
     "Hace clic sobre un elemento de la interfaz por su número '#N', nombre o título "
-    "(p. ej. '#5', 'Buscar', 'primer video'), o por coordenadas (x, y) de la última captura.",
+    "(p. ej. '#5', 'Buscar', 'primer video'), o por coordenadas (x, y) de la última captura. "
+    "IMPORTANTE: Para iconos de la barra de tareas (ej. 'Brave', 'Windows', 'Inicio', 'Chrome', 'Explorador'), "
+    "iconos del escritorio, botones, pestañas, enlaces o campos, pasa SIEMPRE `objetivo` con su nombre "
+    "en lugar de estimar coordenadas (x, y).",
     {
         "objetivo": {
             "type": "string",
@@ -144,10 +154,7 @@ def hacer_clic(
             return res
 
         if x is not None and y is not None:
-            if ULTIMO_FOTOGRAMA is not None:
-                px, py = ULTIMO_FOTOGRAMA.a_pantalla(x, y)
-            else:
-                px, py = int(round(x)), int(round(y))
+            px, py = _a_pantalla(x, y)
             res = clic_punto(px, py, boton=boton, doble=doble)
             registrar("pantalla_clic", x=px, y=py, boton=boton, doble=doble)
             return res
@@ -282,9 +289,31 @@ def desplazar_pantalla(
 
 
 def _a_pantalla(x: int | float, y: int | float) -> tuple[int, int]:
+    acotar = getattr(_accion_mod, "acotar_a_pantalla", None)
     if ULTIMO_FOTOGRAMA is not None:
-        return ULTIMO_FOTOGRAMA.a_pantalla(x, y)
-    return int(round(x)), int(round(y))
+        f = ULTIMO_FOTOGRAMA
+        fx, fy = float(x), float(y)
+        # Guarda para coordenadas ya expresadas en píxeles nativos de pantalla
+        if (
+            f.ancho > 0
+            and f.alto > 0
+            and (fx > f.ancho * 1.05 or fy > f.alto * 1.05)
+            and (0 <= fx <= f.ancho_real * 1.02 and 0 <= fy <= f.alto_real * 1.02)
+        ):
+            px = f.origen_x + round(fx)
+            py = f.origen_y + round(fy)
+        else:
+            px, py = f.a_pantalla(fx, fy)
+        # Acotado estricto a los bordes del monitor físico
+        if f.ancho_real > 0 and f.alto_real > 0:
+            px = max(f.origen_x, min(f.origen_x + f.ancho_real - 1, int(px)))
+            py = max(f.origen_y, min(f.origen_y + f.alto_real - 1, int(py)))
+        elif callable(acotar):
+            px, py = acotar(px, py)
+        return int(px), int(py)
+
+    px, py = int(round(float(x))), int(round(float(y)))
+    return acotar(px, py) if callable(acotar) else (px, py)
 
 
 @herramienta(
@@ -406,7 +435,10 @@ def _deslizar_o_mover(px: int, py: int) -> None:
 @herramienta(
     "mover_raton",
     "Desliza visiblemente el puntero del ratón hasta un elemento por su ID '#N', nombre u ordinal "
-    "('primer video', 'Buscar'), o hasta las coordenadas (x, y) de la última captura, sin hacer clic.",
+    "('primer video', 'Buscar'), o hasta las coordenadas (x, y) de la última captura, sin hacer clic. "
+    "IMPORTANTE: Para iconos de la barra de tareas (ej. 'Brave', 'Windows', 'Inicio', 'Chrome', 'Explorador'), "
+    "iconos del escritorio, botones, pestañas, enlaces o campos, pasa SIEMPRE `objetivo` con su nombre "
+    "en lugar de estimar coordenadas (x, y).",
     {
         "objetivo": {
             "type": "string",

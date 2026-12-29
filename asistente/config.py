@@ -97,7 +97,7 @@ LIVE_VISION = os.getenv("LIVE_VISION", "1") != "0"
 LIVE_FPS = float(os.getenv("LIVE_FPS") or "1.0")
 PANTALLA_MAX_LADO = int(os.getenv("PANTALLA_MAX_LADO") or "1280")
 GUI_MODO = (os.getenv("GUI_MODO") or "visible").strip().lower()          # visible | auto | background
-GUI_CURSOR_DURACION_MS = int(os.getenv("GUI_CURSOR_DURACION_MS") or "140")
+GUI_CURSOR_DURACION_MS = int(os.getenv("GUI_CURSOR_DURACION_MS") or "240")
 ABRIR_MODO = (os.getenv("ABRIR_MODO") or "buscador").strip().lower()     # buscador | directo
 ARCHIVO_PID = DIR_DATOS / "pid"                              # para el atajo de teclado global
 

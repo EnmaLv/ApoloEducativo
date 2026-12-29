@@ -6,7 +6,7 @@ Conecta directamente por WebSocket bidireccional a
   - Audio de entrada PCM 16 kHz mono en tiempo real desde el micrófono.
   - Audio de salida PCM 24 kHz mono en tiempo real con vaciado instantáneo (< 1 ms)
     al detectar interrupción (*barge-in*) del usuario o del atajo global.
-  - Visión de pantalla *change-gated* (<= 1 FPS, JPEG compacto <= 46 KB) que solo
+  - Visión de pantalla *change-gated* (<= 1 FPS, JPEG compacto <= 180 KB) que solo
     transmite fotogramas cuando la pantalla cambia o tras una acción GUI.
   - Ejecución en vivo de las herramientas registradas en Apolo (`REGISTRO`), con
     integración con `Burbuja`, `Chat`, `Historial`, `registrar` y `FRENO` (`Esc x2`).
@@ -66,7 +66,7 @@ FRECUENCIA_ENTRADA = 16_000
 FRECUENCIA_SALIDA = 24_000
 KEEPALIVE_S = 0.10
 MAX_RECONEXIONES_SEGUIDAS = 3
-MAX_JPEG_LIVE = 46_000
+MAX_JPEG_LIVE = 180_000
 UMBRAL_CAMBIO_FRAME = 0.012
 
 _NIVELES_PENSAMIENTO = frozenset({"minimal", "low", "medium", "high"})
@@ -130,7 +130,14 @@ _INSTRUCCION_LIVE = """
   de abrir URLs de búsqueda a ciegas con abrir: mueve el ratón a la barra de
   búsqueda, escribe a la vista y ya te devuelve la tabla #1..#N actualizada sin
   capturas lentas para que puedas encadenar hacer_clic(objetivo="primer video")
-  de inmediato."""
+  de inmediato.
+- Para posicionar el cursor (mover_raton) o hacer clic (hacer_clic) sobre iconos
+  de la barra de tareas (Windows, Inicio, Brave, Chrome, Explorador, Terminal,
+  VS Code), iconos del escritorio, botones, enlaces o campos, pasa SIEMPRE el
+  parámetro objetivo con el nombre (por ejemplo objetivo="Brave" u
+  objetivo="Windows") y NUNCA calcules coordenadas (x, y) a ojo: objetivo obtiene
+  el píxel exacto del sistema operativo. Reserva (x, y) solo para trazos de
+  dibujo en Paint o lienzos sin nombre."""
 
 
 def ws_url(base_url: str | None = None) -> str:
@@ -977,6 +984,12 @@ class SesionLive:
 
     def _construir_prompt_live(self) -> str:
         prompt = instrucciones(modo_voz=True) + _INSTRUCCION_LIVE
+        fotograma_ref = self._ultimo_fotograma_enviado or _herr_pantalla.ULTIMO_FOTOGRAMA
+        if fotograma_ref is not None and fotograma_ref.ancho > 0 and fotograma_ref.alto > 0:
+            prompt += (
+                f"\n- Resolución exacta del fotograma de visión actual: "
+                f"{fotograma_ref.ancho}x{fotograma_ref.alto} px."
+            )
         mensajes: list[dict] = []
         if self.historial is not None:
             try:

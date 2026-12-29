@@ -501,6 +501,112 @@ class TestFlujosVisiblesSkydive(unittest.TestCase):
         self.assertEqual(red["sitio"], "youtube")
         self.assertNotIn("secreto", str(red))
 
+    def test_barra_tareas_windows_brave_y_windows_inicio_exactos(self) -> None:
+        tabla = TablaElementos(
+            ventana_titulo="YouTube - Brave",
+            proceso="brave.exe",
+            rect_ventana=(0, 0, 1920, 1080),
+            elementos={
+                1: ElementoUI(1, "Enlace", "Tutorial de Windows 11 en Brave", "", (300, 240, 420, 40)),
+                2: ElementoUI(
+                    2,
+                    "Botón",
+                    accesibilidad._formatear_nombre_barra_tareas("Start"),
+                    "",
+                    (628, 1032, 45, 48),
+                ),
+                3: ElementoUI(
+                    3,
+                    "Botón",
+                    accesibilidad._formatear_nombre_barra_tareas("Brave - 2 running windows pinned"),
+                    "",
+                    (897, 1032, 44, 48),
+                ),
+                4: ElementoUI(
+                    4,
+                    "Botón",
+                    accesibilidad._formatear_nombre_barra_tareas("Terminal - 1 running window pinned"),
+                    "",
+                    (985, 1032, 44, 48),
+                ),
+            },
+        )
+
+        self.assertEqual(tabla.elementos[2].nombre, "Inicio / Windows (barra de tareas)")
+        self.assertEqual(tabla.elementos[3].nombre, "Brave (barra de tareas)")
+        self.assertEqual(tabla.elementos[4].nombre, "Terminal (barra de tareas)")
+
+        brave = tabla.buscar("icono de Brave")
+        self.assertIsNotNone(brave)
+        self.assertEqual(brave.id, 3)
+        self.assertEqual(brave.centro(), (919, 1056))
+
+        win = tabla.buscar("icono de Windows")
+        self.assertIsNotNone(win)
+        self.assertEqual(win.id, 2)
+        self.assertEqual(win.centro(), (650, 1056))
+
+        inicio = tabla.buscar("botón de inicio")
+        self.assertIsNotNone(inicio)
+        self.assertEqual(inicio.id, 2)
+        self.assertEqual(inicio.centro(), (650, 1056))
+
+    def test_a_pantalla_acota_bordes_y_detecta_pixeles_nativos(self) -> None:
+        herr_pantalla.ULTIMO_FOTOGRAMA = Fotograma(
+            jpeg=b"\xff\xd8FAKE",
+            ancho=1280,
+            alto=720,
+            origen_x=0,
+            origen_y=0,
+            ancho_real=1920,
+            alto_real=1080,
+            marca=1.0,
+            miniatura=bytes(1024),
+        )
+        self.assertEqual(herr_pantalla._a_pantalla(640, 360), (960, 540))
+        self.assertEqual(herr_pantalla._a_pantalla(1500, 500), (1500, 500))
+        self.assertEqual(herr_pantalla._a_pantalla(3000, 2000), (1919, 1079))
+        self.assertEqual(herr_pantalla._a_pantalla(-100, -50), (0, 0))
+
+    def test_resolver_objetivo_fallback_iconos_escritorio(self) -> None:
+        tabla_activa = TablaElementos(
+            ventana_titulo="Bloc de notas",
+            proceso="notepad.exe",
+            rect_ventana=(100, 100, 800, 600),
+            elementos={
+                1: ElementoUI(1, "Botón", "Inicio / Windows (barra de tareas)", "", (628, 1032, 45, 48)),
+            },
+        )
+        tabla_escritorio = TablaElementos(
+            ventana_titulo="Escritorio",
+            proceso="explorer.exe",
+            rect_ventana=(0, 0, 1920, 1080),
+            elementos={
+                1: ElementoUI(
+                    1,
+                    "Elemento",
+                    "Papelera de reciclaje / Recycle Bin (escritorio)",
+                    "",
+                    (20, 20, 74, 86),
+                ),
+            },
+        )
+        llamadas: list[str] = []
+
+        def _fake_inspeccionar(ventana: str = "", **_kwargs):
+            llamadas.append(ventana)
+            return tabla_escritorio if ventana == "escritorio" else tabla_activa
+
+        with patch.object(herr_pantalla, "inspeccionar_ventana", side_effect=_fake_inspeccionar):
+            el, tabla = herr_pantalla._resolver_objetivo("icono de papelera de reciclaje")
+
+        self.assertEqual(llamadas, ["", "escritorio"])
+        self.assertIsNotNone(el)
+        self.assertEqual(el.id, 1)
+        self.assertEqual(el.nombre, "Papelera de reciclaje / Recycle Bin (escritorio)")
+        self.assertIs(tabla, tabla_escritorio)
+        self.assertIs(herr_pantalla.ULTIMA_TABLA, tabla_escritorio)
+
 
 if __name__ == "__main__":
     unittest.main()

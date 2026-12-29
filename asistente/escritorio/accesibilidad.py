@@ -17,6 +17,7 @@ from .captura import asegurar_dpi
 
 _ROLES_UIA: dict[str, str] = {
     "ButtonControl": "Botón",
+    "ToggleButtonControl": "Botón",
     "HyperlinkControl": "Enlace",
     "EditControl": "Campo de texto",
     "ComboBoxControl": "Lista desplegable",
@@ -42,7 +43,32 @@ _ORDINALES: dict[str, int] = {
 }
 
 _ARTICULOS = {"el", "la", "los", "las", "al", "del", "un", "una", "en", "de"}
-_STOPWORDS = _ARTICULOS | {"por", "para", "con", "clic", "click", "pulsar", "abrir"}
+_STOPWORDS = _ARTICULOS | {
+    "por",
+    "para",
+    "con",
+    "clic",
+    "click",
+    "pulsar",
+    "abrir",
+    "icono",
+    "icon",
+    "logo",
+    "boton",
+    "acceso",
+    "directo",
+    "barra",
+    "tareas",
+    "taskbar",
+    "encima",
+    "sobre",
+    "cursor",
+    "raton",
+    "mouse",
+    "menu",
+    "aplicacion",
+    "app",
+}
 
 _ALIAS_ROLES_ESTRICTO: dict[str, set[str]] = {
     "boton": {"boton"},
@@ -281,18 +307,32 @@ class TablaElementos:
         q_tokens = [t for t in tokens_crudos if t not in _STOPWORDS] or tokens_crudos
         if not q_tokens:
             return None
+        q_clave = " ".join(q_tokens)
 
         mejor: ElementoUI | None = None
         mejor_puntaje = 0.0
 
         for el in self.elementos.values():
             n_norm = _normalizar(el.nombre)
+            n_limpio = re.sub(r"\s*\((?:barra de tareas|escritorio)\)\s*$", "", n_norm).strip()
+            variantes = [p.strip() for p in n_limpio.split("/") if p.strip()] if n_limpio else []
+            variantes_clave = [
+                " ".join(t for t in re.findall(r"[a-z0-9]+", v) if t not in _ARTICULOS)
+                for v in variantes
+            ]
             r_norm = _normalizar(el.rol)
             comb = f"{r_norm} {n_norm}".strip()
             puntaje = 0.0
 
             if n_norm and n_norm == q_norm:
                 puntaje = 100.0
+            elif n_limpio and (
+                n_limpio == q_norm
+                or n_limpio == q_clave
+                or any(v == q_norm or v == q_clave for v in variantes)
+                or any(vc and vc == q_clave for vc in variantes_clave)
+            ):
+                puntaje = 98.0
             elif comb == q_norm:
                 puntaje = 95.0
             elif n_norm and n_norm.startswith(q_norm):
@@ -454,8 +494,300 @@ def _buscar_hwnd_win(ventana: str) -> int:
     return 0
 
 
+_CONTROLES_BARRA_TAREAS = (
+    "ButtonControl",
+    "ToggleButtonControl",
+    "EditControl",
+    "MenuItemControl",
+    "ListItemControl",
+)
+
+
+def _formatear_nombre_barra_tareas(nombre_crudo: str) -> str:
+    """Normaliza etiquetas de barra de tareas de Windows 11 y añade sinónimos ES/EN."""
+    lineas = [ln.strip() for ln in (nombre_crudo or "").splitlines() if ln.strip()]
+    if not lineas:
+        return ""
+    s = lineas[0]
+    s = re.sub(r"\s*-\s*\d+\s+running\s+windows?(?:\s+pinned)?$", "", s, flags=re.IGNORECASE).strip()
+    s = re.sub(r"\s*-\s*\d+\s+ventanas?\s+en\s+ejecuci[oó]n(?:\s+ancladas?)?$", "", s, flags=re.IGNORECASE).strip()
+    s = re.sub(r"\s+(?:pinned|anclado|anclada)$", "", s, flags=re.IGNORECASE).strip()
+    if not s:
+        return ""
+
+    s_norm = _normalizar(s)
+    if s_norm in ("start", "inicio"):
+        return "Inicio / Windows (barra de tareas)"
+    if s_norm in ("search", "buscar", "escribir aqui para buscar", "type here to search"):
+        return "Buscar / Search (barra de tareas)"
+    if s_norm in ("file explorer", "explorador de archivos"):
+        return "Explorador de archivos / File Explorer (barra de tareas)"
+    if s_norm in ("show desktop", "mostrar escritorio"):
+        return "Mostrar escritorio / Show Desktop (barra de tareas)"
+    if s_norm in ("task view", "vista de tareas"):
+        return "Vista de tareas / Task View (barra de tareas)"
+    if s_norm.startswith("volume "):
+        return f"Volumen / {s} (barra de tareas)"
+    if s_norm.startswith("clock "):
+        return f"Reloj / {s} (barra de tareas)"
+    if s_norm.startswith("network "):
+        return f"Red / {s} (barra de tareas)"
+    return f"{s} (barra de tareas)"
+
+
+def _obtener_hwnd_barra_tareas_win() -> int:
+    if not ES_WINDOWS:
+        return 0
+    try:
+        user32 = ctypes.windll.user32
+        fn = user32.FindWindowW
+        if getattr(fn, "restype", None) is not ctypes.c_void_p:
+            try:
+                fn.restype = ctypes.c_void_p
+            except Exception:
+                pass
+        return _normalizar_handle(fn("Shell_TrayWnd", None))
+    except Exception:
+        return 0
+
+
+def _obtener_hwnd_escritorio_win() -> int:
+    """Devuelve el HWND del SysListView32 que aloja los iconos del escritorio en Windows."""
+    if not ES_WINDOWS:
+        return 0
+    try:
+        user32 = ctypes.windll.user32
+        find_w = user32.FindWindowW
+        find_ex = user32.FindWindowExW
+        for fn in (find_w, find_ex):
+            if getattr(fn, "restype", None) is not ctypes.c_void_p:
+                try:
+                    fn.restype = ctypes.c_void_p
+                except Exception:
+                    pass
+
+        def_view = 0
+        progman = _normalizar_handle(find_w("Progman", None))
+        if progman:
+            def_view = _normalizar_handle(find_ex(_hwnd_void_p(progman), None, "SHELLDLL_DefView", None))
+
+        if not def_view:
+            worker = 0
+            for _ in range(64):
+                worker = _normalizar_handle(
+                    find_ex(None, _hwnd_void_p(worker) if worker else None, "WorkerW", None)
+                )
+                if not worker:
+                    break
+                def_view = _normalizar_handle(find_ex(_hwnd_void_p(worker), None, "SHELLDLL_DefView", None))
+                if def_view:
+                    break
+
+        if not def_view:
+            return 0
+        return _normalizar_handle(find_ex(_hwnd_void_p(def_view), None, "SysListView32", None))
+    except Exception:
+        return 0
+
+
+def _anexar_barra_tareas_windows(
+    auto,
+    elementos: dict[int, ElementoUI],
+    siguiente_id: int,
+    hwnd_excluir: int = 0,
+    max_extra: int = 26,
+) -> int:
+    """Añade controles visibles de la barra de tareas (`Shell_TrayWnd`) a `elementos`."""
+    hwnd_tb = _obtener_hwnd_barra_tareas_win()
+    if not hwnd_tb or hwnd_tb == hwnd_excluir:
+        return siguiente_id
+
+    try:
+        raiz_tb = auto.ControlFromHandle(ctypes.c_void_p(int(hwnd_tb)))
+    except Exception:
+        return siguiente_id
+    if raiz_tb is None:
+        return siguiente_id
+
+    limite_tiempo = time.monotonic() + 0.35
+    cola = collections.deque([(raiz_tb, 0)])
+    agregados = 0
+    vistos: set[tuple[str, int, int]] = set()
+
+    while cola and agregados < max_extra:
+        if time.monotonic() >= limite_tiempo:
+            break
+        ctrl, profundidad = cola.popleft()
+
+        if profundidad > 0:
+            try:
+                tipo = ctrl.ControlTypeName
+            except Exception:
+                tipo = ""
+
+            if tipo in _CONTROLES_BARRA_TAREAS:
+                try:
+                    offscreen = bool(ctrl.IsOffscreen)
+                except Exception:
+                    offscreen = False
+
+                if not offscreen:
+                    try:
+                        r = ctrl.BoundingRectangle
+                        rx, ry = int(r.left), int(r.top)
+                        w = int(r.right - r.left)
+                        h = int(r.bottom - r.top)
+                    except Exception:
+                        rx = ry = w = h = 0
+
+                    if w > 4 and h > 4:
+                        try:
+                            nombre_crudo = (ctrl.Name or "").strip()
+                        except Exception:
+                            nombre_crudo = ""
+                        nombre_fmt = _formatear_nombre_barra_tareas(nombre_crudo)
+                        clave_dup = (nombre_fmt, rx, ry)
+                        if nombre_fmt and clave_dup not in vistos:
+                            vistos.add(clave_dup)
+                            try:
+                                habilitado = bool(ctrl.IsEnabled)
+                            except Exception:
+                                habilitado = True
+                            elementos[siguiente_id] = ElementoUI(
+                                id=siguiente_id,
+                                rol=_ROLES_UIA.get(tipo, "Botón"),
+                                nombre=nombre_fmt[:160],
+                                valor="",
+                                rect=(rx, ry, w, h),
+                                habilitado=habilitado,
+                                es_password=False,
+                                _nativo=ctrl,
+                            )
+                            siguiente_id += 1
+                            agregados += 1
+
+        if profundidad < 5:
+            try:
+                hijos = ctrl.GetChildren()
+            except Exception:
+                hijos = []
+            for hijo in hijos:
+                cola.append((hijo, profundidad + 1))
+
+    return siguiente_id
+
+
 def _inspeccionar_windows(ventana: str, max_elementos: int) -> TablaElementos:
     asegurar_dpi()
+    v_norm = _normalizar(ventana)
+
+    # Caso A: inspección directa de la barra de tareas
+    if v_norm in ("barra de tareas", "taskbar"):
+        hwnd_tb = _obtener_hwnd_barra_tareas_win()
+        if not hwnd_tb:
+            return TablaElementos("Barra de tareas", "explorer.exe", None, {})
+        _tit_tb, proc_tb, rect_tb = _info_hwnd_win(hwnd_tb)
+        try:
+            import uiautomation as auto
+        except ImportError:
+            return TablaElementos("Barra de tareas", proc_tb or "explorer.exe", rect_tb, {})
+        elementos_tb: dict[int, ElementoUI] = {}
+        try:
+            with auto.UIAutomationInitializerInThread():
+                _anexar_barra_tareas_windows(
+                    auto,
+                    elementos_tb,
+                    1,
+                    hwnd_excluir=0,
+                    max_extra=max(26, max_elementos),
+                )
+        except Exception:
+            pass
+        return TablaElementos("Barra de tareas", proc_tb or "explorer.exe", rect_tb, elementos_tb)
+
+    # Caso B: inspección de iconos del escritorio + barra de tareas
+    if v_norm in ("escritorio", "desktop"):
+        hwnd_esc = _obtener_hwnd_escritorio_win()
+        rect_esc = _info_hwnd_win(hwnd_esc)[2] if hwnd_esc else None
+        try:
+            import uiautomation as auto
+        except ImportError:
+            return TablaElementos("Escritorio", "explorer.exe", rect_esc, {})
+        elementos_esc: dict[int, ElementoUI] = {}
+        truncada_esc = False
+        siguiente_id = 1
+        try:
+            with auto.UIAutomationInitializerInThread():
+                if hwnd_esc:
+                    raiz_esc = auto.ControlFromHandle(ctypes.c_void_p(int(hwnd_esc)))
+                    if raiz_esc is not None:
+                        limite_esc = time.monotonic() + 1.5
+                        try:
+                            hijos_esc = raiz_esc.GetChildren()
+                        except Exception:
+                            hijos_esc = []
+                        for ctrl in hijos_esc:
+                            if time.monotonic() >= limite_esc or len(elementos_esc) >= max_elementos:
+                                truncada_esc = True
+                                break
+                            try:
+                                tipo = ctrl.ControlTypeName
+                            except Exception:
+                                tipo = ""
+                            if tipo != "ListItemControl":
+                                continue
+                            try:
+                                offscreen = bool(ctrl.IsOffscreen)
+                            except Exception:
+                                offscreen = False
+                            if offscreen:
+                                continue
+                            try:
+                                r = ctrl.BoundingRectangle
+                                rx, ry = int(r.left), int(r.top)
+                                w = int(r.right - r.left)
+                                h = int(r.bottom - r.top)
+                            except Exception:
+                                rx = ry = w = h = 0
+                            if w <= 4 or h <= 4:
+                                continue
+                            try:
+                                nombre = (ctrl.Name or "").strip()
+                            except Exception:
+                                nombre = ""
+                            if not nombre:
+                                continue
+                            n_norm_esc = _normalizar(nombre)
+                            if n_norm_esc in ("recycle bin", "papelera de reciclaje"):
+                                nombre_fmt = "Papelera de reciclaje / Recycle Bin (escritorio)"
+                            else:
+                                nombre_fmt = f"{nombre} (escritorio)"
+                            try:
+                                habilitado = bool(ctrl.IsEnabled)
+                            except Exception:
+                                habilitado = True
+                            elementos_esc[siguiente_id] = ElementoUI(
+                                id=siguiente_id,
+                                rol=_ROLES_UIA.get(tipo, "Elemento"),
+                                nombre=nombre_fmt[:160],
+                                valor="",
+                                rect=(rx, ry, w, h),
+                                habilitado=habilitado,
+                                es_password=False,
+                                _nativo=ctrl,
+                            )
+                            siguiente_id += 1
+                _anexar_barra_tareas_windows(auto, elementos_esc, siguiente_id, hwnd_excluir=hwnd_esc)
+        except Exception:
+            pass
+        return TablaElementos(
+            ventana_titulo="Escritorio",
+            proceso="explorer.exe",
+            rect_ventana=rect_esc,
+            elementos=elementos_esc,
+            truncada=truncada_esc,
+        )
+
     hwnd = _buscar_hwnd_win(ventana)
     if not hwnd:
         return TablaElementos(ventana_titulo="", proceso="", rect_ventana=None, elementos={})
@@ -481,98 +813,100 @@ def _inspeccionar_windows(ventana: str, max_elementos: int) -> TablaElementos:
     try:
         with auto.UIAutomationInitializerInThread():
             raiz = auto.ControlFromHandle(hwnd)
-            if raiz is None:
-                return TablaElementos(titulo, proceso, rect_ventana, {})
+            if raiz is not None:
+                # BFS garantiza capturar primero barra superior/pestañas/buscador antes de DOM profundos
+                cola = collections.deque([(raiz, 0)])
+                visitados = 0
+                max_nodos_visitar = max(max_elementos * 12, 800)
 
-            # BFS garantiza capturar primero barra superior/pestañas/buscador antes de DOM profundos
-            cola = collections.deque([(raiz, 0)])
-            visitados = 0
-            max_nodos_visitar = max(max_elementos * 12, 800)
+                while cola:
+                    if time.monotonic() >= limite_tiempo or visitados >= max_nodos_visitar:
+                        truncada = True
+                        break
+                    if len(elementos) >= max_elementos:
+                        truncada = True
+                        break
 
-            while cola:
-                if time.monotonic() >= limite_tiempo or visitados >= max_nodos_visitar:
-                    truncada = True
-                    break
-                if len(elementos) >= max_elementos:
-                    truncada = True
-                    break
+                    ctrl, profundidad = cola.popleft()
+                    visitados += 1
 
-                ctrl, profundidad = cola.popleft()
-                visitados += 1
-
-                if profundidad > 0:
-                    try:
-                        tipo = ctrl.ControlTypeName
-                    except Exception:
-                        tipo = ""
-
-                    if tipo in _ROLES_UIA:
+                    if profundidad > 0:
                         try:
-                            offscreen = bool(ctrl.IsOffscreen)
+                            tipo = ctrl.ControlTypeName
                         except Exception:
-                            offscreen = False
+                            tipo = ""
 
-                        if not offscreen:
+                        if tipo in _ROLES_UIA:
                             try:
-                                r = ctrl.BoundingRectangle
-                                w = int(r.right - r.left)
-                                h = int(r.bottom - r.top)
-                                rx, ry = int(r.left), int(r.top)
+                                offscreen = bool(ctrl.IsOffscreen)
                             except Exception:
-                                rx = ry = w = h = 0
+                                offscreen = False
 
-                            if w > 2 and h > 2:
+                            if not offscreen:
                                 try:
-                                    nombre = (ctrl.Name or "").strip()
+                                    r = ctrl.BoundingRectangle
+                                    w = int(r.right - r.left)
+                                    h = int(r.bottom - r.top)
+                                    rx, ry = int(r.left), int(r.top)
                                 except Exception:
-                                    nombre = ""
+                                    rx = ry = w = h = 0
 
-                                try:
-                                    es_password = bool(ctrl.IsPassword)
-                                except Exception:
-                                    # Fail-closed en EditControl: ante error, nunca leer ValuePattern
-                                    es_password = tipo == "EditControl"
-
-                                if not nombre and tipo in _CONTROLES_CAMPO_TEXTO:
-                                    nombre = "(campo de texto)" if tipo == "EditControl" else "(lista desplegable)"
-
-                                if nombre:
+                                if w > 2 and h > 2:
                                     try:
-                                        habilitado = bool(ctrl.IsEnabled)
+                                        nombre = (ctrl.Name or "").strip()
                                     except Exception:
-                                        habilitado = True
+                                        nombre = ""
 
-                                    valor = ""
-                                    # NUNCA leer ValuePattern si el control es contraseña
-                                    if (not es_password) and (tipo in _CONTROLES_CON_VALOR):
+                                    try:
+                                        es_password = bool(ctrl.IsPassword)
+                                    except Exception:
+                                        # Fail-closed en EditControl: ante error, nunca leer ValuePattern
+                                        es_password = tipo == "EditControl"
+
+                                    if not nombre and tipo in _CONTROLES_CAMPO_TEXTO:
+                                        nombre = "(campo de texto)" if tipo == "EditControl" else "(lista desplegable)"
+
+                                    if nombre:
                                         try:
-                                            vp = ctrl.GetPattern(auto.PatternId.ValuePattern)
-                                            if vp is not None:
-                                                v = vp.Value
-                                                if v:
-                                                    valor = str(v)[:120]
+                                            habilitado = bool(ctrl.IsEnabled)
                                         except Exception:
-                                            valor = ""
+                                            habilitado = True
 
-                                    elementos[siguiente_id] = ElementoUI(
-                                        id=siguiente_id,
-                                        rol=_ROLES_UIA[tipo],
-                                        nombre=nombre[:160],
-                                        valor=valor,
-                                        rect=(rx, ry, w, h),
-                                        habilitado=habilitado,
-                                        es_password=es_password,
-                                        _nativo=ctrl,
-                                    )
-                                    siguiente_id += 1
+                                        valor = ""
+                                        # NUNCA leer ValuePattern si el control es contraseña
+                                        if (not es_password) and (tipo in _CONTROLES_CON_VALOR):
+                                            try:
+                                                vp = ctrl.GetPattern(auto.PatternId.ValuePattern)
+                                                if vp is not None:
+                                                    v = vp.Value
+                                                    if v:
+                                                        valor = str(v)[:120]
+                                            except Exception:
+                                                valor = ""
 
-                if profundidad < max_profundidad:
-                    try:
-                        hijos = ctrl.GetChildren()
-                    except Exception:
-                        hijos = []
-                    for hijo in hijos:
-                        cola.append((hijo, profundidad + 1))
+                                        elementos[siguiente_id] = ElementoUI(
+                                            id=siguiente_id,
+                                            rol=_ROLES_UIA[tipo],
+                                            nombre=nombre[:160],
+                                            valor=valor,
+                                            rect=(rx, ry, w, h),
+                                            habilitado=habilitado,
+                                            es_password=es_password,
+                                            _nativo=ctrl,
+                                        )
+                                        siguiente_id += 1
+
+                    if profundidad < max_profundidad:
+                        try:
+                            hijos = ctrl.GetChildren()
+                        except Exception:
+                            hijos = []
+                        for hijo in hijos:
+                            cola.append((hijo, profundidad + 1))
+
+            # Caso C: adjuntar siempre los iconos de la barra de tareas cuando se inspecciona la ventana activa
+            if not v_norm and getattr(_buscar_hwnd_win, "__module__", "") == __name__:
+                _anexar_barra_tareas_windows(auto, elementos, siguiente_id, hwnd_excluir=hwnd)
     except Exception:
         pass
 
@@ -848,6 +1182,8 @@ def buscar_campo_busqueda(
             continue
 
         n_norm = _normalizar(el.nombre)
+        if n_norm.endswith("(barra de tareas)") or n_norm.endswith("(escritorio)"):
+            continue
         y_rel = ry - top_ventana
 
         # 1) Marcador explícito de barra de direcciones (prioridad máxima en navegador)

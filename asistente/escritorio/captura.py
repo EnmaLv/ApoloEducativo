@@ -89,7 +89,11 @@ class Fotograma:
 def _codificar_jpeg(imagen, calidad: int) -> bytes:
     buf = io.BytesIO()
     q = max(15, min(95, int(calidad)))
-    imagen.save(buf, format="JPEG", quality=q, optimize=True)
+    try:
+        imagen.save(buf, format="JPEG", quality=q, subsampling=2, optimize=True)
+    except TypeError:
+        buf = io.BytesIO()
+        imagen.save(buf, format="JPEG", quality=q, optimize=True)
     return buf.getvalue()
 
 

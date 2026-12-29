@@ -12,6 +12,7 @@ from asistente.escritorio import (
     ElementoUI,
     FRENO,
     accion,
+    acotar_a_pantalla,
     clic_elemento,
     clic_punto,
     deslizar_cursor,
@@ -49,7 +50,7 @@ class TestDriveVisibleCursor(unittest.TestCase):
         self.assertEqual(xs, sorted(xs))
         self.assertEqual(ys, sorted(ys))
 
-        # Curva ease-out cúbica: el salto inicial es mayor que el aterrizaje final.
+        # Curva ease-out cuadrática: el salto inicial es mayor que el aterrizaje final.
         salto_inicial = movimientos[0][0] - 100
         salto_final = movimientos[-1][0] - movimientos[-2][0]
         self.assertGreater(salto_inicial, salto_final)
@@ -252,6 +253,38 @@ class TestDriveVisibleCursor(unittest.TestCase):
             patch.object(accion.subprocess, "run", return_value=fake_xdo),
         ):
             self.assertEqual(posicion_cursor(), (120, 240))
+
+    def test_acotar_a_pantalla_impide_salir_del_monitor(self):
+        movimientos: list[tuple[int, int]] = []
+        with (
+            patch.object(config, "GUI_CURSOR_DURACION_MS", 240),
+            patch.object(accion, "limites_pantalla", return_value=(0, 0, 1919, 1079)),
+            patch.object(accion, "posicion_cursor", return_value=(500, 400)),
+            patch.object(accion, "mover_cursor", side_effect=lambda x, y: movimientos.append((x, y))),
+            patch.object(accion.time, "sleep"),
+        ):
+            self.assertEqual(acotar_a_pantalla(2886, 1355), (1919, 1079))
+            self.assertEqual(acotar_a_pantalla(-120, -40), (0, 0))
+            deslizar_cursor(2886, 1355)
+
+        self.assertGreaterEqual(len(movimientos), 4)
+        self.assertTrue(all(0 <= x <= 1919 and 0 <= y <= 1079 for x, y in movimientos))
+        self.assertEqual(movimientos[-1], (1919, 1079))
+
+    def test_clic_punto_acota_coordenadas_fuera_de_pantalla(self):
+        with (
+            patch.object(config, "GUI_MODO", "visible"),
+            patch.object(accion, "ES_WINDOWS", True),
+            patch.object(accion, "limites_pantalla", return_value=(0, 0, 1919, 1079)),
+            patch.object(FRENO, "iniciar"),
+            patch.object(accion, "_enviar_inputs", return_value=2),
+            patch.object(accion, "deslizar_cursor") as mock_deslizar,
+            patch.object(accion.time, "sleep"),
+        ):
+            res = clic_punto(2886, 1355)
+
+        mock_deslizar.assert_called_once_with(1919, 1079)
+        self.assertIn("(1919, 1079)", res)
 
 
 if __name__ == "__main__":

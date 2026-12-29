@@ -519,15 +519,63 @@ def posicion_cursor() -> tuple[int, int] | None:
     return None
 
 
+def limites_pantalla() -> tuple[int, int, int, int] | None:
+    """Devuelve `(min_x, min_y, max_x, max_y)` físicos válidos del escritorio virtual, o `None`."""
+    if ES_WINDOWS:
+        try:
+            asegurar_dpi()
+            user32 = ctypes.windll.user32
+            vx = int(user32.GetSystemMetrics(_SM_XVIRTUALSCREEN))
+            vy = int(user32.GetSystemMetrics(_SM_YVIRTUALSCREEN))
+            vw = int(user32.GetSystemMetrics(_SM_CXVIRTUALSCREEN))
+            vh = int(user32.GetSystemMetrics(_SM_CYVIRTUALSCREEN))
+            if vw <= 1 or vh <= 1:
+                sw = int(user32.GetSystemMetrics(0))
+                sh = int(user32.GetSystemMetrics(1))
+                if sw > 1 and sh > 1:
+                    return (0, 0, sw - 1, sh - 1)
+                return None
+            return (vx, vy, vx + vw - 1, vy + vh - 1)
+        except Exception:
+            return None
+
+    try:
+        from . import captura as _cap
+
+        if _cap.mss is not None:
+            fab = getattr(_cap.mss, "MSS", None) or _cap.mss.mss
+            with fab() as sct:
+                m = sct.monitors[0]
+                if m["width"] > 1 and m["height"] > 1:
+                    left = int(m["left"])
+                    top = int(m["top"])
+                    return (left, top, left + int(m["width"]) - 1, top + int(m["height"]) - 1)
+    except Exception:
+        return None
+    return None
+
+
+def acotar_a_pantalla(x: int | float, y: int | float) -> tuple[int, int]:
+    """Acota `(x, y)` a los límites físicos válidos de pantalla para no salir del monitor."""
+    px, py = int(round(float(x))), int(round(float(y)))
+    lim = limites_pantalla()
+    if lim is None:
+        return (px, py)
+    min_x, min_y, max_x, max_y = lim
+    if max_x < min_x or max_y < min_y:
+        return (px, py)
+    return (max(min_x, min(max_x, px)), max(min_y, min(max_y, py)))
+
+
 def deslizar_cursor(
     x: int,
     y: int,
     duracion: float | None = None,
-    pasos: int = 14,
+    pasos: int = 20,
 ) -> None:
-    """Desliza el cursor con suavizado cúbico (ease-out) hasta píxeles físicos `(x, y)`."""
+    """Desliza el cursor con suavizado cuadrático (ease-out) hasta píxeles físicos `(x, y)`."""
     FRENO.verificar()
-    tx, ty = int(x), int(y)
+    tx, ty = acotar_a_pantalla(x, y)
     dur = (
         max(0.0, _config.GUI_CURSOR_DURACION_MS / 1000.0)
         if duracion is None
@@ -542,20 +590,20 @@ def deslizar_cursor(
         mover_cursor(tx, ty)
         return
 
-    ox, oy = origen
+    ox, oy = acotar_a_pantalla(*origen)
     dist = math.hypot(tx - ox, ty - oy)
     if dist < 10.0:
         mover_cursor(tx, ty)
         return
 
-    n_pasos = max(3, min(max(3, int(pasos)), int(dist // 30) + 2))
-    dur_ef = dur * min(1.0, max(0.35, dist / 500.0))
+    n_pasos = max(4, min(max(4, int(pasos)), int(dist // 22) + 3))
+    dur_ef = dur * min(1.0, max(0.45, dist / 600.0))
     pausa = dur_ef / n_pasos
 
     for s in range(1, n_pasos + 1):
         FRENO.verificar()
         t = s / n_pasos
-        e = 1.0 - (1.0 - t) ** 3
+        e = 1.0 - (1.0 - t) ** 2
         ix = round(ox + (tx - ox) * e)
         iy = round(oy + (ty - oy) * e)
         mover_cursor(ix, iy)
@@ -566,6 +614,7 @@ def deslizar_cursor(
 def mover_cursor(x: int, y: int) -> None:
     """Mueve el cursor a píxeles físicos `(x, y)`."""
     FRENO.verificar()
+    x, y = acotar_a_pantalla(x, y)
     if ES_WINDOWS:
         FRENO.iniciar()
         nx, ny = _normalizar_coord_win(x, y)
@@ -610,10 +659,11 @@ def clic_punto(
     b = _normalizar_boton(boton)
 
     if x is not None and y is not None:
+        x, y = acotar_a_pantalla(x, y)
         if _usa_deslizar(deslizar):
-            deslizar_cursor(int(x), int(y))
+            deslizar_cursor(x, y)
         else:
-            mover_cursor(int(x), int(y))
+            mover_cursor(x, y)
         time.sleep(0.015)
 
     FRENO.verificar()
@@ -1099,10 +1149,11 @@ def desplazar(
     """Desplaza la rueda del ratón (`dy_lineas` > 0 sube, < 0 baja; `dx_lineas` horizontal)."""
     FRENO.verificar()
     if x is not None and y is not None:
+        x, y = acotar_a_pantalla(x, y)
         if _usa_deslizar(deslizar):
-            deslizar_cursor(int(x), int(y))
+            deslizar_cursor(x, y)
         else:
-            mover_cursor(int(x), int(y))
+            mover_cursor(x, y)
         time.sleep(0.015)
 
     FRENO.verificar()
