@@ -1,7 +1,10 @@
 """Pruebas unitarias de flujos visibles tipo Skydive (buscador Windows, navegador y puntero)."""
 from __future__ import annotations
 
+import asyncio
 import ctypes
+import sys
+import time
 import types
 import unittest
 from unittest.mock import patch
@@ -15,8 +18,9 @@ from asistente.escritorio.accesibilidad import (
     es_ventana_navegador,
 )
 from asistente.escritorio.captura import Fotograma
-from asistente.herramientas import Contexto
+from asistente.herramientas import Contexto, REGISTRO, herramienta
 from asistente.herramientas import pantalla as herr_pantalla
+from asistente.herramientas import seguimiento as herr_seguimiento
 from asistente.herramientas import sistema
 
 
@@ -108,7 +112,7 @@ class TestFlujosVisiblesSkydive(unittest.TestCase):
                 "inspeccionar_ventana",
                 side_effect=[tabla_desktop, tabla_yt, tabla_resultados],
             ),
-            patch.object(herr_pantalla, "enfocar_ventana", return_value=True) as mock_enfocar,
+            patch.object(herr_pantalla, "_enfocar_ventana_so", return_value=True) as mock_enfocar,
             patch.object(herr_pantalla, "escribir_texto", return_value="Escrito") as mock_escribir,
             patch.object(herr_pantalla, "capturar_pantalla") as mock_captura,
             patch.object(sistema, "abrir") as mock_abrir,
@@ -617,7 +621,7 @@ class TestFlujosVisiblesSkydive(unittest.TestCase):
             patch.object(herr_pantalla, "ventana_activa_es_propia", return_value=True),
             patch.object(
                 herr_pantalla,
-                "enfocar_ventana",
+                "_enfocar_ventana_so",
                 side_effect=lambda v="": (orden.append(("enfocar", v)), True)[1],
             ),
             patch.object(
@@ -666,7 +670,7 @@ class TestFlujosVisiblesSkydive(unittest.TestCase):
             patch.object(herr_pantalla, "inspeccionar_ventana", return_value=tabla_brave),
             patch.object(
                 herr_pantalla,
-                "enfocar_ventana",
+                "_enfocar_ventana_so",
                 side_effect=lambda v="": (orden.append(("enfocar", v)), True)[1],
             ),
             patch.object(
@@ -716,7 +720,7 @@ class TestFlujosVisiblesSkydive(unittest.TestCase):
         abiertos: list[str] = []
         with (
             patch.object(herr_pantalla, "inspeccionar_ventana", return_value=tabla_ajena),
-            patch.object(herr_pantalla, "enfocar_ventana", return_value=False),
+            patch.object(herr_pantalla, "_enfocar_ventana_so", return_value=False),
             patch.object(
                 sistema,
                 "abrir",
@@ -832,6 +836,326 @@ class TestFlujosVisiblesSkydive(unittest.TestCase):
         salida = tabla.formatear(limite=10)
         self.assertIn('#108 [Campo de texto] "Buscar"', salida)
         self.assertIn('#120 [Botón] "Brave (barra de tareas)"', salida)
+
+    def test_enfocar_ventana_multi_brave_y_pestana_por_x_y_nombre_limpio(self) -> None:
+        # 1) Limpieza de sufijo "- Memory usage - 68.2 MB" en TabItemControl al inspeccionar
+        class _Rect:
+            def __init__(self, left, top, right, bottom):
+                self.left, self.top, self.right, self.bottom = left, top, right, bottom
+
+        class _TabCtrl:
+            ControlTypeName = "TabItemControl"
+            IsOffscreen = False
+            IsEnabled = True
+            IsPassword = False
+
+            def __init__(self, name, x):
+                self.Name = name
+                self.BoundingRectangle = _Rect(x, 8, x + 180, 38)
+
+            def GetChildren(self):
+                return []
+
+        class _Raiz:
+            def __init__(self, hijos):
+                self._hijos = hijos
+
+            def GetChildren(self):
+                return self._hijos
+
+        class _InitCtx:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        raiz_dev = _Raiz([
+            _TabCtrl("Desarrollo de Software - Memory usage - 68.2 MB", 60),
+            _TabCtrl("Trello - Uso de memoria - 110 MB", 260),
+        ])
+        auto_falso = types.SimpleNamespace(
+            UIAutomationInitializerInThread=_InitCtx,
+            ControlFromHandle=lambda _hwnd: raiz_dev,
+            PatternId=types.SimpleNamespace(ValuePattern=10002),
+        )
+        with (
+            patch.object(accesibilidad, "_info_hwnd_win", return_value=("Desarrollo de Software - Brave", "brave.exe", (0, 0, 1920, 1080))),
+            patch.dict(sys.modules, {"uiautomation": auto_falso}),
+        ):
+            tabla_limpia = accesibilidad._inspeccionar_hwnd_win(2002, max_elementos=20)
+        self.assertEqual(tabla_limpia.elementos[1].rol, "Pestaña")
+        self.assertEqual(tabla_limpia.elementos[1].nombre, "Desarrollo de Software")
+        self.assertEqual(tabla_limpia.elementos[2].nombre, "Trello")
+
+        # 2) TablaElementos.formatear prioriza controles "Pestaña" aunque haya muchos botones
+        muchos = {i: ElementoUI(i, "Botón", f"Btn {i}", "", (i * 15, 100, 15, 15)) for i in range(1, 20)}
+        muchos[55] = ElementoUI(55, "Pestaña", "Desarrollo de Software", "", (60, 8, 180, 30))
+        tabla_prio = TablaElementos("Brave", "brave.exe", (0, 0, 1920, 1080), muchos)
+        self.assertIn('#55 [Pestaña] "Desarrollo de Software"', tabla_prio.formatear(limite=6))
+
+        # 3) Primera pestaña ordenada izquierda->derecha por X (NO por ID UIA)
+        tabla_desordenada = TablaElementos(
+            ventana_titulo="Trello - Brave",
+            proceso="brave.exe",
+            rect_ventana=(0, 0, 1920, 1080),
+            elementos={
+                10: ElementoUI(10, "Pestaña", "Docs", "", (520, 8, 180, 30)),
+                11: ElementoUI(11, "Pestaña", "Inicio", "", (80, 8, 180, 30)),
+                12: ElementoUI(12, "Pestaña", "Trello", "", (300, 8, 180, 30)),
+            },
+        )
+        enfocados_1: list[int] = []
+        clicados_1: list[ElementoUI] = []
+        with (
+            patch.object(accesibilidad, "ES_WINDOWS", True),
+            patch.object(accesibilidad, "_enumerar_ventanas_win", return_value=[(1001, "Trello - Brave", "brave.exe")]),
+            patch.object(accesibilidad, "_enfocar_hwnd_win", side_effect=lambda h: (enfocados_1.append(h), True)[1]),
+            patch.object(accesibilidad, "_inspeccionar_hwnd_win", return_value=tabla_desordenada),
+            patch.object(accesibilidad.time, "sleep"),
+            patch.object(herr_pantalla, "clic_elemento", side_effect=lambda el: (clicados_1.append(el), "Clic OK")[1]),
+            patch.object(herr_pantalla, "inspeccionar_ventana", return_value=tabla_desordenada),
+            patch.object(herr_pantalla.time, "sleep"),
+            patch.object(herr_pantalla, "registrar"),
+        ):
+            res_1 = herr_pantalla.enfocar_ventana(self.ctx, ventana="Brave", pestana="primera pestaña")
+
+        self.assertEqual(enfocados_1, [1001])
+        self.assertEqual(len(clicados_1), 1)
+        self.assertEqual(clicados_1[0].id, 11)
+        self.assertEqual(clicados_1[0].nombre, "Inicio")
+        self.assertIn("Inicio", res_1)
+
+        # 4) Dos ventanas de Brave: "(3) WhatsApp - Brave" al frente y "Desarrollo de Software - Brave" atrás
+        tabla_whatsapp = TablaElementos(
+            ventana_titulo="(3) WhatsApp - Brave",
+            proceso="brave.exe",
+            rect_ventana=(0, 0, 1920, 1080),
+            elementos={1: ElementoUI(1, "Pestaña", "(3) WhatsApp", "", (80, 8, 180, 30))},
+        )
+        enfocados_2: list[int] = []
+        clicados_2: list[ElementoUI] = []
+        with (
+            patch.object(accesibilidad, "ES_WINDOWS", True),
+            patch.object(
+                accesibilidad,
+                "_enumerar_ventanas_win",
+                return_value=[
+                    (1001, "(3) WhatsApp - Brave", "brave.exe"),
+                    (2002, "Desarrollo de Software - Brave", "brave.exe"),
+                ],
+            ),
+            patch.object(accesibilidad, "_enfocar_hwnd_win", side_effect=lambda h: (enfocados_2.append(h), True)[1]),
+            patch.object(
+                accesibilidad,
+                "_inspeccionar_hwnd_win",
+                side_effect=lambda h, **_kw: tabla_whatsapp if h == 1001 else tabla_limpia,
+            ),
+            patch.object(accesibilidad.time, "sleep"),
+            patch.object(herr_pantalla, "clic_elemento", side_effect=lambda el: (clicados_2.append(el), "Clic OK")[1]),
+            patch.object(herr_pantalla, "inspeccionar_ventana", return_value=tabla_limpia),
+            patch.object(herr_pantalla.time, "sleep"),
+            patch.object(herr_pantalla, "registrar"),
+        ):
+            res_2 = herr_pantalla.enfocar_ventana(self.ctx, ventana="Brave", pestana="Desarrollo de Software")
+
+        self.assertEqual(enfocados_2, [2002])
+        self.assertEqual(len(clicados_2), 1)
+        self.assertEqual(clicados_2[0].nombre, "Desarrollo de Software")
+        self.assertIn("Desarrollo de Software", res_2)
+        self.assertIs(herr_pantalla.ULTIMA_TABLA, tabla_limpia)
+
+    def test_arrastrar_en_pantalla_trazos_multiples_escala_y_separa_trazos(self) -> None:
+        herr_pantalla.ULTIMO_FOTOGRAMA = Fotograma(
+            jpeg=b"\xff\xd8FAKE",
+            ancho=1280,
+            alto=720,
+            origen_x=0,
+            origen_y=0,
+            ancho_real=1920,
+            alto_real=1080,
+            marca=1.0,
+            miniatura=bytes(1024),
+        )
+        trazos_entrada = [[[100, 100], [200, 200]], [[300, 300], [400, 400]]]
+        esperado_fisico = [[(150, 150), (300, 300)], [(450, 450), (600, 600)]]
+
+        # A) Cuando accion.dibujar_trazos existe
+        recibido_lote: list = []
+
+        def _fake_dibujar_trazos(trazos_fis, boton="izquierdo"):
+            recibido_lote.append((trazos_fis, boton))
+            return f"Lote OK ({len(trazos_fis)} trazos)"
+
+        with (
+            patch.object(herr_pantalla._accion_mod, "dibujar_trazos", _fake_dibujar_trazos, create=True),
+            patch.object(herr_pantalla, "ventana_activa_es_propia", return_value=False),
+            patch.object(herr_pantalla, "registrar"),
+        ):
+            res_lote = herr_pantalla.arrastrar_en_pantalla(self.ctx, trazos=trazos_entrada)
+
+        self.assertEqual(res_lote, "Lote OK (2 trazos)")
+        self.assertEqual(recibido_lote, [(esperado_fisico, "izquierdo")])
+
+        # B) Fallback limpio sobre dibujar_trazo si dibujar_trazos no está disponible
+        trazos_ind: list = []
+        with (
+            patch.object(herr_pantalla._accion_mod, "dibujar_trazos", None, create=True),
+            patch.object(
+                herr_pantalla,
+                "dibujar_trazo",
+                side_effect=lambda pts, boton="izquierdo": (trazos_ind.append((pts, boton)), "ok")[1],
+            ),
+            patch.object(herr_pantalla, "ventana_activa_es_propia", return_value=False),
+            patch.object(herr_pantalla, "registrar"),
+        ):
+            res_fb = herr_pantalla.arrastrar_en_pantalla(self.ctx, trazos=trazos_entrada)
+
+        self.assertIn("2 trazos", res_fb)
+        self.assertEqual(trazos_ind, [(esperado_fisico[0], "izquierdo"), (esperado_fisico[1], "izquierdo")])
+
+    def test_iniciar_seguimiento_en_vivo_enfoca_ventana_antes_de_fijar_destino(self) -> None:
+        orden: list[tuple] = []
+        with (
+            patch.object(
+                accesibilidad,
+                "enfocar_ventana",
+                side_effect=lambda v="": (orden.append(("enfocar", v)), True)[1],
+            ),
+            patch.object(
+                herr_seguimiento.SEGUIMIENTO,
+                "iniciar",
+                side_effect=lambda objetivo, modo="dictado_vivo": (
+                    orden.append(("iniciar", objetivo, modo)),
+                    "Seguimiento iniciado.",
+                )[1],
+            ),
+            patch.object(herr_seguimiento.time, "sleep"),
+            patch.object(herr_seguimiento, "registrar"),
+        ):
+            res = herr_seguimiento.iniciar_seguimiento_en_vivo(
+                self.ctx,
+                objetivo="dictar",
+                modo="dictado_vivo",
+                ventana="Notepad",
+            )
+
+        self.assertEqual(res, "Seguimiento iniciado.")
+        self.assertEqual(orden, [("enfocar", "Notepad"), ("iniciar", "dictar", "dictado_vivo")])
+
+
+class TestWave11BSerializacionLive(unittest.IsolatedAsyncioTestCase):
+    async def test_sesion_live_serializa_herramientas_y_aborta_lote_con_freno(self) -> None:
+        from asistente.voz.live import EventoLive, SesionLive
+        from asistente.voz.sesion import Eventos
+        from test_live import CapturadorFalso, ClienteLiveFalso, ReproductorFalso
+
+        # --- Subtest A: dos herramientas simultáneas se ejecutan estrictamente en serie ---
+        estado = {"activos": 0, "max_activos": 0, "traza": []}
+        orig_clic = REGISTRO.get("hacer_clic")
+        orig_arr = REGISTRO.get("arrastrar_en_pantalla")
+        try:
+            @herramienta("hacer_clic", "Clic lento prueba serialización")
+            def _clic_lento(ctx) -> str:
+                estado["activos"] += 1
+                estado["max_activos"] = max(estado["max_activos"], estado["activos"])
+                estado["traza"].append("clic_in")
+                time.sleep(0.05)
+                estado["traza"].append("clic_out")
+                estado["activos"] -= 1
+                return "clic_ok"
+
+            @herramienta("arrastrar_en_pantalla", "Arrastre lento prueba serialización")
+            def _arr_lento(ctx) -> str:
+                estado["activos"] += 1
+                estado["max_activos"] = max(estado["max_activos"], estado["activos"])
+                estado["traza"].append("arr_in")
+                time.sleep(0.05)
+                estado["traza"].append("arr_out")
+                estado["activos"] -= 1
+                return "arr_ok"
+
+            cli = ClienteLiveFalso()
+            eventos = Eventos()
+            sesion = SesionLive(
+                agente=types.SimpleNamespace(avisar=lambda *a: None, turno=lambda t: "ok"),
+                eventos=eventos,
+                api_key="clave-test",
+                vision=False,
+                imprimir=lambda *_: None,
+                cliente_factory=lambda: cli,
+                reproductor_factory=ReproductorFalso,
+                capturador_factory=CapturadorFalso,
+            )
+
+            async def guion_serie():
+                await asyncio.sleep(0.02)
+                cli.inyectar(EventoLive(tipo="herramienta", call_id="c1", nombre="hacer_clic", args={}))
+                cli.inyectar(EventoLive(tipo="herramienta", call_id="c2", nombre="arrastrar_en_pantalla", args={}))
+                await asyncio.sleep(0.18)
+                eventos.poner("salir")
+
+            with patch.object(accion.FRENO, "iniciar"):
+                t = asyncio.create_task(guion_serie())
+                rc = await sesion.ejecutar_async()
+                await t
+
+            self.assertEqual(rc, 0)
+            self.assertEqual(estado["max_activos"], 1)
+            self.assertEqual(estado["traza"], ["clic_in", "clic_out", "arr_in", "arr_out"])
+
+            # --- Subtest B: si herramienta #1 dispara FRENO, herramienta #2 se aborta sin ejecutarse ---
+            llamada_segunda = {"n": 0}
+
+            @herramienta("hacer_clic", "Clic que dispara freno")
+            def _clic_freno(ctx) -> str:
+                time.sleep(0.03)
+                accion.FRENO.disparar()
+                raise accion.AccionAbortada("Detenido por emergencia (Esc dos veces).")
+
+            @herramienta("arrastrar_en_pantalla", "Arrastre que no debe ejecutarse tras freno")
+            def _arr_no_corre(ctx) -> str:
+                llamada_segunda["n"] += 1
+                return "no_debio_correr"
+
+            cli2 = ClienteLiveFalso()
+            eventos2 = Eventos()
+            sesion2 = SesionLive(
+                agente=types.SimpleNamespace(avisar=lambda *a: None, turno=lambda t: "ok"),
+                eventos=eventos2,
+                api_key="clave-test",
+                vision=False,
+                imprimir=lambda *_: None,
+                cliente_factory=lambda: cli2,
+                reproductor_factory=ReproductorFalso,
+                capturador_factory=CapturadorFalso,
+            )
+
+            async def guion_freno():
+                await asyncio.sleep(0.02)
+                cli2.inyectar(EventoLive(tipo="herramienta", call_id="f1", nombre="hacer_clic", args={}))
+                cli2.inyectar(EventoLive(tipo="herramienta", call_id="f2", nombre="arrastrar_en_pantalla", args={}))
+                await asyncio.sleep(0.12)
+                eventos2.poner("salir")
+
+            with patch.object(accion.FRENO, "iniciar"):
+                t2 = asyncio.create_task(guion_freno())
+                rc2 = await sesion2.ejecutar_async()
+                await t2
+
+            self.assertEqual(rc2, 0)
+            self.assertEqual(llamada_segunda["n"], 0)
+            por_id = {cid: (res, err) for cid, _n, res, err in cli2.resultados_herramientas}
+            self.assertTrue(por_id["f1"][1])
+            self.assertTrue(por_id["f2"][1])
+            self.assertIn("emergencia", por_id["f2"][0].lower())
+        finally:
+            if orig_clic is not None:
+                REGISTRO["hacer_clic"] = orig_clic
+            if orig_arr is not None:
+                REGISTRO["arrastrar_en_pantalla"] = orig_arr
+            with patch.object(accion.FRENO, "iniciar"):
+                accion.FRENO.armar()
 
 
 if __name__ == "__main__":

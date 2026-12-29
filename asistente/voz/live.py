@@ -81,6 +81,7 @@ _HERRAMIENTAS_GUI = frozenset({
     "buscar_en_navegador",
     "abrir_aplicacion",
     "ver_pantalla",
+    "enfocar_ventana",
 })
 _HERRAMIENTAS_REFRESCO_VISION = frozenset({
     "hacer_clic",
@@ -92,6 +93,7 @@ _HERRAMIENTAS_REFRESCO_VISION = frozenset({
     "buscar_en_navegador",
     "abrir",
     "abrir_aplicacion",
+    "enfocar_ventana",
 })
 _MARCADORES_CUOTA_O_CLAVE = (
     "429",
@@ -119,10 +121,26 @@ _INSTRUCCION_LIVE = """
 ## Modo Skydive Live activo
 - Estás en una conversación de voz bidireccional en tiempo real y puedes ver
   fotogramas recientes de la pantalla cuando la visión está activa.
-- Responde siempre en español natural y ultra conciso (una frase breve directa al
-  grano), sin formato Markdown, sin listas ni símbolos.
-- Cuando necesites actuar en el equipo o en la pantalla, invoca las herramientas
-  directamente y confirma brevemente lo que hiciste.
+- FLUJO EN TIEMPO REAL SIN PAUSAS: PROHIBIDO narrar lo que vas a hacer antes o
+  entre herramientas. NUNCA digas 'Entendido, voy a...', 'Claro, abro...',
+  'Un momento...', 'Sigo trazando...' ni pidas esperar. Ejecuta las herramientas
+  EN SILENCIO de inmediato y, al terminar, confirma con 1 a 4 palabras máximo
+  ('Listo.', 'Hecho.', 'Ya está.'), sin formato Markdown, listas ni símbolos.
+- Para cambiar a otra ventana o pestaña abierta del navegador (por ejemplo
+  'abre la primera pestaña de Brave' o 'pon la pestaña de desarrollo de
+  software'), usa SIEMPRE `enfocar_ventana(ventana='Brave', pestana='...')`
+  (nunca uses solo `ver_pantalla` creyendo que eso enfoca la ventana, ni hagas
+  clic en el botón de menú interno llamado "Brave" o "Chrome" de la esquina
+  superior derecha).
+- En Paint: verifica primero en la captura dónde está el recuadro BLANCO del
+  lienzo (no dibujes sobre el fondo oscuro exterior), selecciona
+  herramienta/color si hace falta y usa `arrastrar_en_pantalla` con
+  `trazos=[[[x1,y1],[x2,y2],...], [[x3,y3],[x4,y4],...]]` para levantar el lápiz
+  entre cada parte separada del dibujo (por ejemplo punta, cuerpo, ventana,
+  aleta izquierda, aleta derecha y llamas) en orden limpio.
+- Al activar `iniciar_seguimiento_en_vivo` para dictado o resumen, pásale
+  `ventana` (ej. `ventana='Notepad'`), di solo 'Adelante.' y guarda SILENCIO
+  ABSOLUTO mientras la persona dicta.
 - Modo Drive Visible (abrir apps): para abrir programas instalados usa
   abrir_aplicacion (nunca ejecutar_comando con start), que abre el buscador de
   Windows a la vista, escribe el nombre y pulsa la aplicación.
@@ -142,10 +160,7 @@ _INSTRUCCION_LIVE = """
 - Si la persona pide abrir varias páginas o buscar tendencias en distintos sitios
   (ej. GitHub Trending, Hacker News, Dev.to), usa buscar_en_navegador o abrir con
   cada URL https://... directamente; NUNCA envíes ctrl+t ni escribir_en_pantalla
-  al aire sin verificar la ventana activa.
-- Para enfocar o interactuar con un navegador ya abierto (como Brave o Chrome),
-  pasa ventana="Brave" o usa buscar_en_navegador; NUNCA hagas clic en el botón
-  de menú interno llamado "Brave" o "Chrome" de la esquina superior derecha."""
+  al aire sin verificar la ventana activa."""
 
 
 def ws_url(base_url: str | None = None) -> str:
@@ -590,7 +605,17 @@ class ClienteGeminiLive:
             ttype = str(ev.get("transcription_type") or "final").lower()
             if delta:
                 if ttype == "interim":
-                    self._texto_interim[tid] = delta
+                    prev = self._texto_interim.get(tid, "")
+                    prev_limpio = prev.strip().lower()
+                    prefijo = prev_limpio[:min(len(prev_limpio), 5)]
+                    if not prev:
+                        self._texto_interim[tid] = delta
+                    elif prefijo and delta.lstrip().lower().startswith(prefijo):
+                        self._texto_interim[tid] = delta
+                    elif delta.startswith(" ") or prev.endswith(" "):
+                        self._texto_interim[tid] = prev + delta
+                    else:
+                        self._texto_interim[tid] = delta
                 else:
                     self._texto_transcripcion[tid] = self._texto_transcripcion.get(tid, "") + delta
                     self._texto_interim[tid] = ""
@@ -952,6 +977,7 @@ class SesionLive:
         self._permiso_futuro: asyncio.Future | None = None
         self._tareas_aux: set[asyncio.Task] = set()
         self._agente_lock: asyncio.Lock = asyncio.Lock()
+        self._herramienta_lock: asyncio.Lock = asyncio.Lock()
         self._seguimiento_lock: asyncio.Lock = asyncio.Lock()
         self._gracia_voz_seguimiento: float = 0.0
         self._turnos_recientes: list[dict] = []
@@ -1117,152 +1143,157 @@ class SesionLive:
             return
 
     async def _ejecutar_herramienta(self, call_id: str, nombre: str, args: dict) -> None:
-        cliente_origen = self._cliente
-        if cliente_origen is None:
-            return
-        self._marca_ultima_herramienta = time.monotonic()
+        async with self._herramienta_lock:
+            cliente_origen = self._cliente
+            if cliente_origen is None:
+                return
+            self._marca_ultima_herramienta = time.monotonic()
 
-        if self.seguimiento.activo and nombre != "iniciar_seguimiento_en_vivo":
+            if self.seguimiento.activo and nombre != "iniciar_seguimiento_en_vivo":
+                if self._cliente is cliente_origen:
+                    try:
+                        await cliente_origen.enviar_resultado_herramienta(
+                            call_id,
+                            nombre,
+                            "En modo seguimiento continuo: el copiloto local ya procesa la voz del usuario en silencio; no llames herramientas por tu cuenta.",
+                            es_error=False,
+                        )
+                    except (ConnectionClosed, OSError, ErrorVoz):
+                        pass
+                return
+
+            h = REGISTRO.get(nombre)
+            if not h:
+                err = f"La herramienta «{nombre}» no existe. Disponibles: {', '.join(REGISTRO)}"
+                if self._cliente is cliente_origen:
+                    try:
+                        await cliente_origen.enviar_resultado_herramienta(call_id, nombre, err, es_error=True)
+                    except (ConnectionClosed, OSError, ErrorVoz):
+                        pass
+                return
+
+            args_dict = args or {}
+            args_log = _sanitizar_args_log(nombre, args_dict)
+            resumen_args = ", ".join(f"{k}={str(v)[:70]!r}" for k, v in args_log.items())
+            if hasattr(self.agente, "avisar") and callable(self.agente.avisar):
+                try:
+                    self.agente.avisar(nombre, resumen_args)
+                except Exception:
+                    pass
+            self.ui.mostrar("pensando", texto=f"Ejecutando {nombre}…")
+
+            if nombre == "iniciar_seguimiento_en_vivo":
+                if not self.seguimiento.activo:
+                    FRENO.armar()
+                self._gracia_voz_seguimiento = time.monotonic() + 1.0
+                if self._utterance_usuario_en_curso:
+                    if self._tid_usuario_actual:
+                        self._ignorar_tids_seguimiento.add(self._tid_usuario_actual)
+                    else:
+                        self._ignorar_proximo_final_sin_tid = True
+
+            ctx_live = Contexto(confirmar=self._confirmar_desde_hilo)
+            es_error = False
+            if nombre in _HERRAMIENTAS_GUI and FRENO.abortado():
+                es_error = True
+                res: str | dict = "Detenido por emergencia (Esc dos veces)."
+            else:
+                try:
+                    res = await asyncio.to_thread(h.funcion, ctx_live, **args_dict)
+                except AccionAbortada as exc:
+                    es_error = True
+                    res = str(exc)
+                    if self._reproductor is not None:
+                        self._reproductor.vaciar()
+                except TypeError as exc:
+                    es_error = True
+                    res = f"Argumentos incorrectos para {nombre}: {exc}"
+                except Exception as exc:
+                    es_error = True
+                    res = f"Error interno en {nombre}: {type(exc).__name__}: {exc}"
+
+            if nombre in _HERRAMIENTAS_GUI and FRENO.abortado():
+                if self._reproductor is not None:
+                    self._reproductor.vaciar()
+
+            if isinstance(res, dict) and ("_imagen_jpeg" in res or "_fotograma" in res):
+                fotograma_res = res.get("_fotograma")
+                if not isinstance(fotograma_res, Fotograma):
+                    fotograma_res = None
+                raw_img = res.get("_imagen_jpeg")
+                if isinstance(raw_img, (bytes, bytearray)) and raw_img:
+                    img_bytes = bytes(raw_img)
+                elif fotograma_res is not None:
+                    img_bytes = fotograma_res.jpeg
+                else:
+                    img_bytes = b""
+
+                salida = str(res.get("texto", ""))
+                fotograma_live: Fotograma | None = None
+
+                if fotograma_res is not None:
+                    fotograma_live = ajustar_fotograma_live(fotograma_res, max_bytes=MAX_JPEG_LIVE)
+                    img_bytes = fotograma_live.jpeg
+                    if (fotograma_live.ancho, fotograma_live.alto) != (fotograma_res.ancho, fotograma_res.alto):
+                        salida = salida.replace(
+                            f"{fotograma_res.ancho}x{fotograma_res.alto} px",
+                            f"{fotograma_live.ancho}x{fotograma_live.alto} px",
+                        )
+                elif img_bytes:
+                    base = _herr_pantalla.ULTIMO_FOTOGRAMA
+                    if base is not None and base.jpeg == img_bytes:
+                        fotograma_live = ajustar_fotograma_live(base, max_bytes=MAX_JPEG_LIVE)
+                        img_bytes = fotograma_live.jpeg
+                    elif len(img_bytes) > MAX_JPEG_LIVE:
+                        tmp_foto = Fotograma(
+                            jpeg=img_bytes,
+                            ancho=0,
+                            alto=0,
+                            origen_x=0,
+                            origen_y=0,
+                            ancho_real=0,
+                            alto_real=0,
+                            marca=time.monotonic(),
+                            miniatura=b"",
+                        )
+                        fotograma_ajustado = ajustar_fotograma_live(tmp_foto, max_bytes=MAX_JPEG_LIVE)
+                        img_bytes = fotograma_ajustado.jpeg
+
+                if img_bytes and self._cliente is cliente_origen:
+                    try:
+                        await cliente_origen.enviar_fotograma(img_bytes)
+                    except (ConnectionClosed, OSError, ErrorVoz):
+                        pass
+                    else:
+                        self._marca_ultimo_envio_vision = time.monotonic()
+                        if fotograma_live is not None:
+                            _herr_pantalla.ULTIMO_FOTOGRAMA = fotograma_live
+                            self._ultimo_fotograma_enviado = fotograma_live
+            else:
+                salida = str(res)
+
+            registrar("herramienta", nombre=nombre, args=args_log, resultado=salida[:300], via="live")
+            if nombre == "iniciar_seguimiento_en_vivo":
+                if es_error:
+                    self._gracia_voz_seguimiento = 0.0
+                else:
+                    self._gracia_voz_seguimiento = time.monotonic() + 1.0
+            elif nombre == "detener_seguimiento_en_vivo":
+                self._gracia_voz_seguimiento = 0.0
             if self._cliente is cliente_origen:
                 try:
                     await cliente_origen.enviar_resultado_herramienta(
                         call_id,
                         nombre,
-                        "En modo seguimiento continuo: el copiloto local ya procesa la voz del usuario en silencio; no llames herramientas por tu cuenta.",
-                        es_error=False,
+                        _recortar(salida),
+                        es_error=es_error,
                     )
                 except (ConnectionClosed, OSError, ErrorVoz):
                     pass
-            return
+            self._marca_ultima_herramienta = time.monotonic()
 
-        h = REGISTRO.get(nombre)
-        if not h:
-            err = f"La herramienta «{nombre}» no existe. Disponibles: {', '.join(REGISTRO)}"
-            if self._cliente is cliente_origen:
-                try:
-                    await cliente_origen.enviar_resultado_herramienta(call_id, nombre, err, es_error=True)
-                except (ConnectionClosed, OSError, ErrorVoz):
-                    pass
-            return
-
-        args_dict = args or {}
-        args_log = _sanitizar_args_log(nombre, args_dict)
-        resumen_args = ", ".join(f"{k}={str(v)[:70]!r}" for k, v in args_log.items())
-        if hasattr(self.agente, "avisar") and callable(self.agente.avisar):
-            try:
-                self.agente.avisar(nombre, resumen_args)
-            except Exception:
-                pass
-        self.ui.mostrar("pensando", texto=f"Ejecutando {nombre}…")
-
-        if nombre == "iniciar_seguimiento_en_vivo":
-            if not self.seguimiento.activo:
-                FRENO.armar()
-            self._gracia_voz_seguimiento = time.monotonic() + 2.5
-            if self._utterance_usuario_en_curso:
-                if self._tid_usuario_actual:
-                    self._ignorar_tids_seguimiento.add(self._tid_usuario_actual)
-                else:
-                    self._ignorar_proximo_final_sin_tid = True
-
-        ctx_live = Contexto(confirmar=self._confirmar_desde_hilo)
-        es_error = False
-        try:
-            res = await asyncio.to_thread(h.funcion, ctx_live, **args_dict)
-        except AccionAbortada as exc:
-            es_error = True
-            res = str(exc)
-            if self._reproductor is not None:
-                self._reproductor.vaciar()
-        except TypeError as exc:
-            es_error = True
-            res = f"Argumentos incorrectos para {nombre}: {exc}"
-        except Exception as exc:
-            es_error = True
-            res = f"Error interno en {nombre}: {type(exc).__name__}: {exc}"
-
-        if nombre in _HERRAMIENTAS_GUI and FRENO.abortado():
-            if self._reproductor is not None:
-                self._reproductor.vaciar()
-
-        if isinstance(res, dict) and ("_imagen_jpeg" in res or "_fotograma" in res):
-            fotograma_res = res.get("_fotograma")
-            if not isinstance(fotograma_res, Fotograma):
-                fotograma_res = None
-            raw_img = res.get("_imagen_jpeg")
-            if isinstance(raw_img, (bytes, bytearray)) and raw_img:
-                img_bytes = bytes(raw_img)
-            elif fotograma_res is not None:
-                img_bytes = fotograma_res.jpeg
-            else:
-                img_bytes = b""
-
-            salida = str(res.get("texto", ""))
-            fotograma_live: Fotograma | None = None
-
-            if fotograma_res is not None:
-                fotograma_live = ajustar_fotograma_live(fotograma_res, max_bytes=MAX_JPEG_LIVE)
-                img_bytes = fotograma_live.jpeg
-                if (fotograma_live.ancho, fotograma_live.alto) != (fotograma_res.ancho, fotograma_res.alto):
-                    salida = salida.replace(
-                        f"{fotograma_res.ancho}x{fotograma_res.alto} px",
-                        f"{fotograma_live.ancho}x{fotograma_live.alto} px",
-                    )
-            elif img_bytes:
-                base = _herr_pantalla.ULTIMO_FOTOGRAMA
-                if base is not None and base.jpeg == img_bytes:
-                    fotograma_live = ajustar_fotograma_live(base, max_bytes=MAX_JPEG_LIVE)
-                    img_bytes = fotograma_live.jpeg
-                elif len(img_bytes) > MAX_JPEG_LIVE:
-                    tmp_foto = Fotograma(
-                        jpeg=img_bytes,
-                        ancho=0,
-                        alto=0,
-                        origen_x=0,
-                        origen_y=0,
-                        ancho_real=0,
-                        alto_real=0,
-                        marca=time.monotonic(),
-                        miniatura=b"",
-                    )
-                    fotograma_ajustado = ajustar_fotograma_live(tmp_foto, max_bytes=MAX_JPEG_LIVE)
-                    img_bytes = fotograma_ajustado.jpeg
-
-            if img_bytes and self._cliente is cliente_origen:
-                try:
-                    await cliente_origen.enviar_fotograma(img_bytes)
-                except (ConnectionClosed, OSError, ErrorVoz):
-                    pass
-                else:
-                    self._marca_ultimo_envio_vision = time.monotonic()
-                    if fotograma_live is not None:
-                        _herr_pantalla.ULTIMO_FOTOGRAMA = fotograma_live
-                        self._ultimo_fotograma_enviado = fotograma_live
-        else:
-            salida = str(res)
-
-        registrar("herramienta", nombre=nombre, args=args_log, resultado=salida[:300], via="live")
-        if nombre == "iniciar_seguimiento_en_vivo":
-            if es_error:
-                self._gracia_voz_seguimiento = 0.0
-            else:
-                self._gracia_voz_seguimiento = time.monotonic() + 2.5
-        elif nombre == "detener_seguimiento_en_vivo":
-            self._gracia_voz_seguimiento = 0.0
-        if self._cliente is cliente_origen:
-            try:
-                await cliente_origen.enviar_resultado_herramienta(
-                    call_id,
-                    nombre,
-                    _recortar(salida),
-                    es_error=es_error,
-                )
-            except (ConnectionClosed, OSError, ErrorVoz):
-                pass
-        self._marca_ultima_herramienta = time.monotonic()
-
-        if nombre in _HERRAMIENTAS_REFRESCO_VISION and self.vision:
-            self._registrar_tarea(asyncio.create_task(self._programar_refresco_vision(self._retardo_refresco_vision)))
+            if nombre in _HERRAMIENTAS_REFRESCO_VISION and self.vision:
+                self._registrar_tarea(asyncio.create_task(self._programar_refresco_vision(self._retardo_refresco_vision)))
 
     async def _atender_por_agente(self, texto: str, via: str) -> None:
         async with self._agente_lock:
@@ -1584,6 +1615,9 @@ class SesionLive:
                             (bool(tid) and tid in self._ignorar_tids_seguimiento)
                             or (not tid and self._ignorar_proximo_final_sin_tid)
                         )
+                        if self.seguimiento.activo and not ignorar_seguimiento:
+                            self._gracia_voz_seguimiento = 0.0
+                            self._reproductor.vaciar()
 
                         if ev.final:
                             if tid:
@@ -1677,6 +1711,7 @@ class SesionLive:
         self._salir = asyncio.Event()
         self._forzar_fotograma = asyncio.Event()
         self._agente_lock = asyncio.Lock()
+        self._herramienta_lock = asyncio.Lock()
         self._seguimiento_lock = asyncio.Lock()
         self._gracia_voz_seguimiento = 0.0
         self._tid_usuario_actual = ""

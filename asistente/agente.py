@@ -32,6 +32,7 @@ _HERRAMIENTAS_GUI = frozenset({
     "arrastrar_en_pantalla",
     "mover_raton",
     "buscar_en_navegador",
+    "enfocar_ventana",
     "ver_pantalla",
 })
 

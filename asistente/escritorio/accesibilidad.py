@@ -11,6 +11,7 @@ import subprocess
 import time
 import unicodedata
 from dataclasses import dataclass, field
+from typing import NamedTuple
 
 from ..config import ES_WINDOWS, NOMBRE, entorno_limpio
 from .captura import asegurar_dpi
@@ -197,7 +198,7 @@ class TablaElementos:
         else:
             prioritarios = [
                 el for el in ordenados
-                if el.rol in ("Campo de texto", "Lista desplegable")
+                if el.rol in ("Campo de texto", "Lista desplegable", "Pestaña")
                 or el.nombre.endswith(" (barra de tareas)")
             ]
             if len(prioritarios) >= cap:
@@ -440,6 +441,78 @@ def _clase_hwnd_win(user32, hwnd: int) -> str:
     except Exception:
         pass
     return ""
+
+
+def ventana_esta_en_frente(ventana: str) -> bool:
+    """Devuelve True si la ventana que coincide con `ventana` está actualmente en primer plano."""
+    if not ES_WINDOWS:
+        return True
+    try:
+        hwnd = _normalizar_handle(_buscar_hwnd_win(ventana))
+        fg = _get_fg_hwnd(ctypes.windll.user32)
+        return bool(hwnd and fg and hwnd == fg)
+    except Exception:
+        return False
+
+
+def _limpiar_nombre_pestana(nombre: str) -> str:
+    """Quita sufijos de ahorro de memoria de Chromium/Brave en nombres de pestañas UIA."""
+    if not nombre:
+        return ""
+    return re.sub(
+        r"\s*[-–—]\s*(?:Memory usage|Uso de memoria)\s*[-–—].*$",
+        "",
+        nombre,
+        flags=re.IGNORECASE,
+    ).strip()
+
+
+def _enumerar_ventanas_win(ventana: str = "") -> list[tuple[int, str, str]]:
+    """Lista todas las ventanas visibles (no propias de Apolo) que coinciden con `ventana`, en Z-order."""
+    user32 = ctypes.windll.user32
+    hwnd_tb = _obtener_hwnd_barra_tareas_win()
+    busqueda = _normalizar(ventana)
+    objetivos = _ALIAS_VENTANAS.get(busqueda, (busqueda,)) if busqueda else ()
+
+    visibles: list[tuple[int, str, str]] = []
+    minimizadas: list[tuple[int, str, str]] = []
+    WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+
+    def _cb(hwnd, _lparam):
+        hwnd_int = _normalizar_handle(hwnd)
+        if not hwnd_int or (hwnd_tb and hwnd_int == hwnd_tb):
+            return True
+        h = ctypes.c_void_p(hwnd_int)
+        if not user32.IsWindowVisible(h):
+            return True
+        titulo, proceso, _ = _info_hwnd_win(hwnd_int)
+        if not titulo and not proceso:
+            return True
+        if titulo.strip().lower() == "program manager":
+            return True
+        clase = _clase_hwnd_win(user32, hwnd_int)
+        if clase in ("Shell_TrayWnd", "Shell_SecondaryTrayWnd", "Progman", "WorkerW"):
+            return True
+        pid_w = _pid_hwnd_win(user32, hwnd_int)
+        if es_ventana_propia_info(titulo, proceso, pid_w):
+            return True
+        if objetivos:
+            t_norm = _normalizar(titulo)
+            p_norm = _normalizar(proceso)
+            p_base = p_norm[:-4] if p_norm.endswith(".exe") else p_norm
+            if not any(obj in t_norm or obj in p_norm or obj == p_base for obj in objetivos):
+                return True
+        elif not (titulo or "").strip():
+            return True
+        entrada = (hwnd_int, titulo, proceso)
+        if user32.IsIconic(h):
+            minimizadas.append(entrada)
+        else:
+            visibles.append(entrada)
+        return True
+
+    user32.EnumWindows(WNDENUMPROC(_cb), 0)
+    return visibles + minimizadas
 
 
 def ventana_activa_es_propia() -> bool:
@@ -913,6 +986,19 @@ def _inspeccionar_windows(ventana: str, max_elementos: int) -> TablaElementos:
     if not hwnd:
         return TablaElementos(ventana_titulo="", proceso="", rect_ventana=None, elementos={})
 
+    incluir_tb = (not v_norm) and (getattr(_buscar_hwnd_win, "__module__", "") == __name__)
+    return _inspeccionar_hwnd_win(hwnd, max_elementos=max_elementos, incluir_barra_tareas=incluir_tb)
+
+
+def _inspeccionar_hwnd_win(
+    hwnd: int,
+    max_elementos: int = 140,
+    incluir_barra_tareas: bool = False,
+) -> TablaElementos:
+    """Inspecciona los controles UIA de un HWND concreto en Windows."""
+    if not hwnd:
+        return TablaElementos(ventana_titulo="", proceso="", rect_ventana=None, elementos={})
+
     titulo, proceso, rect_ventana = _info_hwnd_win(hwnd)
 
     try:
@@ -994,6 +1080,9 @@ def _inspeccionar_windows(ventana: str, max_elementos: int) -> TablaElementos:
                                     except Exception:
                                         nombre = ""
 
+                                    if tipo == "TabItemControl" and nombre:
+                                        nombre = _limpiar_nombre_pestana(nombre)
+
                                     try:
                                         es_password = bool(ctrl.IsPassword)
                                     except Exception:
@@ -1042,7 +1131,7 @@ def _inspeccionar_windows(ventana: str, max_elementos: int) -> TablaElementos:
                             cola.append((hijo, profundidad + 1))
 
             # Caso C: adjuntar siempre los iconos de la barra de tareas cuando se inspecciona la ventana activa
-            if not v_norm and getattr(_buscar_hwnd_win, "__module__", "") == __name__:
+            if incluir_barra_tareas:
                 _anexar_barra_tareas_windows(auto, elementos, siguiente_id, hwnd_excluir=hwnd)
     except Exception:
         pass
@@ -1221,85 +1310,93 @@ def inspeccionar_ventana(ventana: str = "", max_elementos: int = 140) -> TablaEl
     return _inspeccionar_linux(ventana=ventana, max_elementos=max_elementos)
 
 
+def _enfocar_hwnd_win(hwnd: int) -> bool:
+    """Trae al frente un HWND concreto en Windows 10/11 sorteando el Foreground Lock."""
+    hwnd = _normalizar_handle(hwnd)
+    if not hwnd:
+        return False
+    user32 = ctypes.windll.user32
+    hwnd_p = ctypes.c_void_p(int(hwnd))
+    try:
+        fg = _get_fg_hwnd(user32)
+        if fg == hwnd:
+            return True
+
+        # Cerrar panel flotante de Búsqueda/Inicio de Windows si bloquea el primer plano
+        if fg and fg != hwnd:
+            try:
+                _, proc_fg, _ = _info_hwnd_win(fg)
+            except Exception:
+                proc_fg = ""
+            proc_fg_norm = _normalizar(proc_fg)
+            if any(k in proc_fg_norm for k in ("searchhost", "searchapp", "startmenuexperiencehost")):
+                keybd_ev = getattr(user32, "keybd_event", None)
+                if callable(keybd_ev):
+                    keybd_ev(0x1B, 0, 0, 0)
+                    keybd_ev(0x1B, 0, 2, 0)
+                    time.sleep(0.05)
+
+        if user32.IsIconic(hwnd_p):
+            user32.ShowWindow(hwnd_p, 9)  # SW_RESTORE
+        ok_sf = bool(user32.SetForegroundWindow(hwnd_p))
+        fg_post = _get_fg_hwnd(user32)
+        if fg_post != 0 and fg_post != hwnd:
+            fg_tid = int(user32.GetWindowThreadProcessId(ctypes.c_void_p(fg_post), None))
+            target_tid = int(user32.GetWindowThreadProcessId(hwnd_p, None))
+            cur_tid = int(ctypes.windll.kernel32.GetCurrentThreadId())
+            adjuntos: list[tuple[int, int]] = []
+            alt_pulsado = False
+            keybd_ev = getattr(user32, "keybd_event", None)
+            try:
+                # Desbloqueo de Foreground Lock en Windows 10/11 mediante VK_MENU (Alt) extendido
+                if callable(keybd_ev):
+                    keybd_ev(0x12, 0, 1, 0)
+                    alt_pulsado = True
+                if fg_tid and target_tid and fg_tid != target_tid:
+                    if user32.AttachThreadInput(ctypes.c_uint32(fg_tid), ctypes.c_uint32(target_tid), True):
+                        adjuntos.append((fg_tid, target_tid))
+                if (
+                    fg_tid
+                    and cur_tid
+                    and cur_tid != fg_tid
+                    and (cur_tid, fg_tid) not in adjuntos
+                    and (fg_tid, cur_tid) not in adjuntos
+                ):
+                    if user32.AttachThreadInput(ctypes.c_uint32(cur_tid), ctypes.c_uint32(fg_tid), True):
+                        adjuntos.append((cur_tid, fg_tid))
+                user32.BringWindowToTop(hwnd_p)
+                ok_sf = bool(user32.SetForegroundWindow(hwnd_p))
+            finally:
+                for t1, t2 in reversed(adjuntos):
+                    try:
+                        user32.AttachThreadInput(ctypes.c_uint32(t1), ctypes.c_uint32(t2), False)
+                    except Exception:
+                        pass
+                if alt_pulsado and callable(keybd_ev):
+                    try:
+                        keybd_ev(0x12, 0, 1 | 2, 0)
+                    except Exception:
+                        pass
+
+            sf_mod = getattr(user32.SetForegroundWindow, "__module__", "") or ""
+            if not sf_mod.startswith("unittest.mock"):
+                limite_fg = time.monotonic() + 0.20
+                while _get_fg_hwnd(user32) != hwnd and time.monotonic() < limite_fg:
+                    time.sleep(0.025)
+
+        fg_final = _get_fg_hwnd(user32)
+        return (fg_final == hwnd) if fg_final != 0 else ok_sf
+    except Exception:
+        return False
+
+
 def enfocar_ventana(ventana: str = "") -> bool:
     """Trae al frente una ventana abierta que coincida con `ventana` (vacío = ventana de usuario detrás de Apolo)."""
     if ES_WINDOWS:
         hwnd = _normalizar_handle(_buscar_hwnd_win(ventana))
         if not hwnd:
             return False
-        user32 = ctypes.windll.user32
-        hwnd_p = ctypes.c_void_p(int(hwnd))
-        try:
-            fg = _get_fg_hwnd(user32)
-            if fg == hwnd:
-                return True
-
-            # Cerrar panel flotante de Búsqueda/Inicio de Windows si bloquea el primer plano
-            if fg and fg != hwnd:
-                try:
-                    _, proc_fg, _ = _info_hwnd_win(fg)
-                except Exception:
-                    proc_fg = ""
-                proc_fg_norm = _normalizar(proc_fg)
-                if any(k in proc_fg_norm for k in ("searchhost", "searchapp", "startmenuexperiencehost")):
-                    keybd_ev = getattr(user32, "keybd_event", None)
-                    if callable(keybd_ev):
-                        keybd_ev(0x1B, 0, 0, 0)
-                        keybd_ev(0x1B, 0, 2, 0)
-                        time.sleep(0.05)
-
-            if user32.IsIconic(hwnd_p):
-                user32.ShowWindow(hwnd_p, 9)  # SW_RESTORE
-            ok_sf = bool(user32.SetForegroundWindow(hwnd_p))
-            fg_post = _get_fg_hwnd(user32)
-            if fg_post != 0 and fg_post != hwnd:
-                fg_tid = int(user32.GetWindowThreadProcessId(ctypes.c_void_p(fg_post), None))
-                target_tid = int(user32.GetWindowThreadProcessId(hwnd_p, None))
-                cur_tid = int(ctypes.windll.kernel32.GetCurrentThreadId())
-                adjuntos: list[tuple[int, int]] = []
-                alt_pulsado = False
-                keybd_ev = getattr(user32, "keybd_event", None)
-                try:
-                    # Desbloqueo de Foreground Lock en Windows 10/11 mediante VK_MENU (Alt) extendido
-                    if callable(keybd_ev):
-                        keybd_ev(0x12, 0, 1, 0)
-                        alt_pulsado = True
-                    if fg_tid and target_tid and fg_tid != target_tid:
-                        if user32.AttachThreadInput(ctypes.c_uint32(fg_tid), ctypes.c_uint32(target_tid), True):
-                            adjuntos.append((fg_tid, target_tid))
-                    if (
-                        fg_tid
-                        and cur_tid
-                        and cur_tid != fg_tid
-                        and (cur_tid, fg_tid) not in adjuntos
-                        and (fg_tid, cur_tid) not in adjuntos
-                    ):
-                        if user32.AttachThreadInput(ctypes.c_uint32(cur_tid), ctypes.c_uint32(fg_tid), True):
-                            adjuntos.append((cur_tid, fg_tid))
-                    user32.BringWindowToTop(hwnd_p)
-                    ok_sf = bool(user32.SetForegroundWindow(hwnd_p))
-                finally:
-                    for t1, t2 in reversed(adjuntos):
-                        try:
-                            user32.AttachThreadInput(ctypes.c_uint32(t1), ctypes.c_uint32(t2), False)
-                        except Exception:
-                            pass
-                    if alt_pulsado and callable(keybd_ev):
-                        try:
-                            keybd_ev(0x12, 0, 1 | 2, 0)
-                        except Exception:
-                            pass
-
-                sf_mod = getattr(user32.SetForegroundWindow, "__module__", "") or ""
-                if not sf_mod.startswith("unittest.mock"):
-                    limite_fg = time.monotonic() + 0.20
-                    while _get_fg_hwnd(user32) != hwnd and time.monotonic() < limite_fg:
-                        time.sleep(0.025)
-
-            fg_final = _get_fg_hwnd(user32)
-            return (fg_final == hwnd) if fg_final != 0 else ok_sf
-        except Exception:
-            return False
+        return _enfocar_hwnd_win(hwnd)
 
     busqueda = _normalizar(ventana)
     objetivos = _ALIAS_VENTANAS.get(busqueda, (busqueda,)) if busqueda else ()
@@ -1351,6 +1448,301 @@ def enfocar_ventana(ventana: str = "") -> bool:
                 if cod == 0:
                     return True
     return False
+
+
+class ResultadoEnfoque(NamedTuple):
+    """Resultado de `enfocar_ventana_y_pestana`: estado, mensaje, tabla y pestaña/atajo a activar."""
+
+    ok: bool
+    mensaje: str
+    tabla: TablaElementos | None = None
+    pestana_el: ElementoUI | None = None
+    atajo: str = ""
+
+
+_STOPWORDS_PESTANA = _ARTICULOS | {
+    "pestana",
+    "pestanas",
+    "tab",
+    "tabs",
+    "que",
+    "es",
+    "esta",
+    "tiene",
+    "pagina",
+    "sitio",
+    "ventana",
+    "abierta",
+    "abierto",
+    "con",
+    "por",
+    "para",
+    "numero",
+    "num",
+    "nro",
+}
+_ORDINALES_ULTIMA = frozenset({"ultimo", "ultima", "last"})
+
+
+def _parsear_consulta_pestana(pestana: str) -> tuple[int | None, list[str]]:
+    """Extrae `(ordinal_0_based_o_neg1, palabras_clave)` desde una descripción natural de pestaña."""
+    p_norm = _normalizar(pestana)
+    if not p_norm:
+        return None, []
+    tokens = re.findall(r"[a-z0-9]+", p_norm)
+    hay_marcador_tab = any(t in ("pestana", "pestanas", "tab", "tabs", "numero", "num", "nro") for t in tokens)
+    ordinal: int | None = None
+    palabras: list[str] = []
+    for tok in tokens:
+        if ordinal is None and tok in _ORDINALES:
+            ordinal = _ORDINALES[tok]
+            continue
+        if ordinal is None and tok in _ORDINALES_ULTIMA:
+            ordinal = -1
+            continue
+        if ordinal is None and tok.isdigit() and 1 <= int(tok) <= 9 and (len(tokens) == 1 or hay_marcador_tab):
+            ordinal = int(tok) - 1
+            continue
+        if tok not in _STOPWORDS_PESTANA:
+            palabras.append(tok)
+    return ordinal, palabras
+
+
+def _coincide_palabras(texto: str, palabras: list[str]) -> bool:
+    if not palabras:
+        return False
+    norm = _normalizar(texto)
+    return all(p in norm for p in palabras)
+
+
+def _pestanas_ordenadas(tabla: TablaElementos | None) -> list[ElementoUI]:
+    """Devuelve las pestañas UIA ordenadas de izquierda a derecha por coordenada X."""
+    if tabla is None or not tabla.elementos:
+        return []
+    tabs = [el for el in tabla.elementos.values() if el.rol == "Pestaña"]
+    tabs.sort(key=lambda el: (el.rect[0], el.rect[1], el.id))
+    return tabs
+
+
+def _elegir_pestana_en_tabla(
+    tabla: TablaElementos,
+    pestana_raw: str,
+    ordinal: int | None,
+    palabras: list[str],
+) -> tuple[ElementoUI | None, str]:
+    """Busca una pestaña coincidente en `tabla` o devuelve atajo `ctrl+1..9` si UIA no expone pestañas."""
+    tabs = _pestanas_ordenadas(tabla)
+    if palabras:
+        coincidencias = [t for t in tabs if _coincide_palabras(t.nombre, palabras)]
+        if coincidencias:
+            if ordinal is not None:
+                if ordinal == -1:
+                    return coincidencias[-1], ""
+                if 0 <= ordinal < len(tabs) and tabs[ordinal] in coincidencias:
+                    return tabs[ordinal], ""
+                if 0 <= ordinal < len(coincidencias):
+                    return coincidencias[ordinal], ""
+            return coincidencias[0], ""
+        busq = tabla.buscar(" ".join(palabras))
+        if busq is not None and busq.rol == "Pestaña":
+            return busq, ""
+        busq_raw = tabla.buscar(pestana_raw)
+        if busq_raw is not None and busq_raw.rol == "Pestaña":
+            return busq_raw, ""
+        return None, ""
+
+    if ordinal is not None:
+        if tabs:
+            if ordinal == -1:
+                return tabs[-1], ""
+            if 0 <= ordinal < len(tabs):
+                return tabs[ordinal], ""
+            return None, ""
+        if ordinal == -1:
+            return None, "ctrl+9"
+        if 0 <= ordinal <= 7:
+            return None, f"ctrl+{ordinal + 1}"
+        if ordinal == 8:
+            return None, "ctrl+9"
+    return None, ""
+
+
+def enfocar_ventana_y_pestana(ventana: str = "", pestana: str = "") -> ResultadoEnfoque:
+    """Enfoca una ventana (buscando entre múltiples ventanas del mismo navegador/app) y localiza su pestaña."""
+    v_limpia = (ventana or "").strip()
+    p_limpia = (pestana or "").strip()
+    ordinal, palabras = _parsear_consulta_pestana(p_limpia)
+
+    if ES_WINDOWS:
+        candidatas = _enumerar_ventanas_win(v_limpia)
+        if not candidatas and p_limpia:
+            candidatas = _enumerar_ventanas_win(p_limpia)
+            if not candidatas and palabras:
+                candidatas = [
+                    c for c in _enumerar_ventanas_win("")
+                    if _coincide_palabras(c[1], palabras)
+                ]
+        if not candidatas:
+            return ResultadoEnfoque(
+                False,
+                f'No encontré ninguna ventana abierta que coincida con "{v_limpia or p_limpia}".',
+                None,
+                None,
+                "",
+            )
+
+        if not p_limpia:
+            hwnd, titulo, _proc = candidatas[0]
+            ok = _enfocar_hwnd_win(hwnd)
+            if ok:
+                time.sleep(0.05)
+            tabla = _inspeccionar_hwnd_win(hwnd)
+            msg = f'Ventana enfocada: "{titulo}".' if ok else f'No se pudo traer al frente "{titulo}".'
+            return ResultadoEnfoque(ok, msg, tabla, None, "")
+
+        # 1) Si hay palabras clave (ej. "Desarrollo de Software", "Trello"), recorrer TODAS las ventanas candidatas
+        inspeccionadas: list[tuple[int, str, TablaElementos]] = []
+        match_titulo: tuple[int, str, TablaElementos] | None = None
+        if palabras:
+            for hwnd, titulo, _proc in candidatas:
+                tabla_w = _inspeccionar_hwnd_win(hwnd)
+                inspeccionadas.append((hwnd, titulo, tabla_w))
+                tab_el, _ = _elegir_pestana_en_tabla(tabla_w, p_limpia, ordinal, palabras)
+                if tab_el is not None:
+                    ok = _enfocar_hwnd_win(hwnd)
+                    if ok:
+                        time.sleep(0.05)
+                    return ResultadoEnfoque(
+                        ok,
+                        f'Ventana "{titulo}" enfocada; pestaña "{tab_el.nombre}".',
+                        tabla_w,
+                        tab_el,
+                        "",
+                    )
+                if match_titulo is None and _coincide_palabras(titulo, palabras):
+                    match_titulo = (hwnd, titulo, tabla_w)
+
+            if match_titulo is not None:
+                hwnd_t, titulo_t, tabla_t = match_titulo
+                ok = _enfocar_hwnd_win(hwnd_t)
+                if ok:
+                    time.sleep(0.05)
+                tabla_post = _inspeccionar_hwnd_win(hwnd_t)
+                if not tabla_post.elementos and tabla_t.elementos:
+                    tabla_post = tabla_t
+                tab_el, _ = _elegir_pestana_en_tabla(tabla_post, p_limpia, ordinal, palabras)
+                if tab_el is not None:
+                    return ResultadoEnfoque(
+                        ok,
+                        f'Ventana "{titulo_t}" enfocada; pestaña "{tab_el.nombre}".',
+                        tabla_post,
+                        tab_el,
+                        "",
+                    )
+                return ResultadoEnfoque(
+                    ok,
+                    f'Ventana enfocada: "{titulo_t}".',
+                    tabla_post,
+                    None,
+                    "",
+                )
+
+        # 2) Si se indicó ordinal (ej. "primera pestaña", "2", "última pestaña"), usar la ventana principal
+        if ordinal is not None:
+            hwnd0, titulo0, _proc0 = candidatas[0]
+            ok = _enfocar_hwnd_win(hwnd0)
+            if ok:
+                time.sleep(0.05)
+            tabla0 = _inspeccionar_hwnd_win(hwnd0)
+            tab_el, atajo = _elegir_pestana_en_tabla(tabla0, p_limpia, ordinal, [])
+            if tab_el is not None:
+                return ResultadoEnfoque(
+                    ok,
+                    f'Ventana "{titulo0}" enfocada; pestaña "{tab_el.nombre}".',
+                    tabla0,
+                    tab_el,
+                    "",
+                )
+            if atajo:
+                return ResultadoEnfoque(
+                    ok,
+                    f'Ventana "{titulo0}" enfocada; cambiando a la pestaña con {atajo}.',
+                    tabla0,
+                    None,
+                    atajo,
+                )
+            tabs0 = _pestanas_ordenadas(tabla0)
+            return ResultadoEnfoque(
+                False,
+                f'No encontré esa pestaña en "{titulo0}" (detectadas: {len(tabs0)}).',
+                tabla0,
+                None,
+                "",
+            )
+
+        tabla_ref = inspeccionadas[0][2] if inspeccionadas else _inspeccionar_hwnd_win(candidatas[0][0])
+        return ResultadoEnfoque(
+            False,
+            f'No encontré ninguna pestaña que coincida con "{p_limpia}" en "{candidatas[0][1]}".',
+            tabla_ref,
+            None,
+            "",
+        )
+
+    # Backend Linux
+    objetivo_win = v_limpia or p_limpia
+    ok = enfocar_ventana(objetivo_win)
+    if ok:
+        time.sleep(0.05)
+    tabla_lin = inspeccionar_ventana(ventana=v_limpia)
+    if not ok and not tabla_lin.ventana_titulo:
+        return ResultadoEnfoque(
+            False,
+            f'No encontré ninguna ventana abierta que coincida con "{objetivo_win}".',
+            None,
+            None,
+            "",
+        )
+    if not p_limpia:
+        return ResultadoEnfoque(
+            ok,
+            f'Ventana enfocada: "{tabla_lin.ventana_titulo}".',
+            tabla_lin,
+            None,
+            "",
+        )
+    tab_el, atajo = _elegir_pestana_en_tabla(tabla_lin, p_limpia, ordinal, palabras)
+    if tab_el is not None:
+        return ResultadoEnfoque(
+            ok,
+            f'Ventana "{tabla_lin.ventana_titulo}" enfocada; pestaña "{tab_el.nombre}".',
+            tabla_lin,
+            tab_el,
+            "",
+        )
+    if atajo:
+        return ResultadoEnfoque(
+            ok,
+            f'Ventana "{tabla_lin.ventana_titulo}" enfocada; cambiando a la pestaña con {atajo}.',
+            tabla_lin,
+            None,
+            atajo,
+        )
+    if palabras and _coincide_palabras(tabla_lin.ventana_titulo, palabras):
+        return ResultadoEnfoque(
+            ok,
+            f'Ventana enfocada: "{tabla_lin.ventana_titulo}".',
+            tabla_lin,
+            None,
+            "",
+        )
+    return ResultadoEnfoque(
+        False,
+        f'No encontré ninguna pestaña que coincida con "{p_limpia}" en "{tabla_lin.ventana_titulo}".',
+        tabla_lin,
+        None,
+        "",
+    )
 
 
 def es_ventana_navegador(tabla: TablaElementos) -> bool:

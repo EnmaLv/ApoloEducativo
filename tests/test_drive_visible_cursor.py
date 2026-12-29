@@ -18,6 +18,7 @@ from asistente.escritorio import (
     clic_punto,
     deslizar_cursor,
     desplazar,
+    dibujar_trazos,
     escribir_texto,
     posicion_cursor,
     sincronizar_texto_incremental,
@@ -331,6 +332,52 @@ class TestDriveVisibleCursor(unittest.TestCase):
         ):
             self.assertEqual(ventana_activa_id(), 41943045)
             self.assertEqual(titulo_ventana_id(41943045), "Terminal")
+
+    def test_dibujar_trazos_multiples_levanta_boton_entre_figuras(self):
+        flags_raton: list[int] = []
+        pausas: list[float] = []
+
+        def _fake_send(evs):
+            for ev in evs:
+                if ev.type == 0:
+                    flags_raton.append(ev.u.mi.dwFlags)
+            return len(evs)
+
+        with (
+            patch.object(accion, "ES_WINDOWS", True),
+            patch.object(accion, "asegurar_dpi"),
+            patch.object(FRENO, "iniciar"),
+            patch.object(accion, "_enviar_inputs", side_effect=_fake_send),
+            patch.object(accion, "mover_cursor"),
+            patch.object(accion.time, "sleep", side_effect=lambda s: pausas.append(s)),
+        ):
+            res = dibujar_trazos(
+                [
+                    [(100, 100), (150, 50), (200, 100)],   # nariz del cohete
+                    [(100, 100), (100, 220), (200, 220)],  # cuerpo
+                    [(100, 220)],                          # inválido -> ignorado
+                ],
+                boton="izquierdo",
+                duracion_segmento=0.02,
+            )
+
+        self.assertEqual(res, "Dibujo izquierdo completado (2 trazos).")
+        # Cada trazo ejecuta LEFTDOWN seguido de LEFTUP antes de iniciar el siguiente
+        self.assertEqual(
+            flags_raton,
+            [
+                accion._MOUSEEVENTF_LEFTDOWN,
+                accion._MOUSEEVENTF_LEFTUP,
+                accion._MOUSEEVENTF_LEFTDOWN,
+                accion._MOUSEEVENTF_LEFTUP,
+            ],
+        )
+        # Verifica las pausas de asentamiento (0.02) y separación entre trazos (0.03)
+        self.assertIn(0.02, pausas)
+        self.assertIn(0.03, pausas)
+
+        with self.assertRaises(ValueError):
+            dibujar_trazos([[(10, 10)], []])
 
 
 if __name__ == "__main__":

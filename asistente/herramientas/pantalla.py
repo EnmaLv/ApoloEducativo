@@ -10,10 +10,12 @@ from ..escritorio.accesibilidad import (
     TablaElementos,
     _normalizar,
     buscar_campo_busqueda,
-    enfocar_ventana,
+    enfocar_ventana as _enfocar_ventana_so,
+    enfocar_ventana_y_pestana,
     es_ventana_navegador,
     inspeccionar_ventana,
     ventana_activa_es_propia,
+    ventana_esta_en_frente,
 )
 from ..escritorio.accion import (
     AccionAbortada,
@@ -40,11 +42,11 @@ def _preparar_foco_accion(ventana: str = "", es_barra_o_escritorio: bool = False
     v = (ventana or "").strip()
     if v and _normalizar(v) not in ("barra de tareas", "taskbar", "escritorio", "desktop"):
         _accion_mod.FRENO.verificar()
-        if enfocar_ventana(v):
+        if _enfocar_ventana_so(v):
             time.sleep(0.05)
     elif not v and ventana_activa_es_propia():
         _accion_mod.FRENO.verificar()
-        if enfocar_ventana(""):
+        if _enfocar_ventana_so(""):
             time.sleep(0.05)
 
 
@@ -97,6 +99,16 @@ def ver_pantalla(ctx, ventana: str = "", incluir_imagen: bool = True) -> str | d
     tabla = inspeccionar_ventana(ventana=ventana)
     ULTIMA_TABLA = tabla
     resumen = tabla.formatear()
+    if (
+        ventana
+        and ventana.strip()
+        and getattr(inspeccionar_ventana, "__module__", "").endswith("accesibilidad")
+        and not ventana_esta_en_frente(ventana)
+    ):
+        resumen += (
+            "\n[NOTA: Esta ventana está en segundo plano; "
+            "usa enfocar_ventana o hacer_clic para traerla al frente.]"
+        )
 
     if incluir_imagen:
         try:
@@ -122,6 +134,63 @@ def ver_pantalla(ctx, ventana: str = "", incluir_imagen: bool = True) -> str | d
 
     registrar("pantalla_ver", ventana=tabla.ventana_titulo[:80], elementos=len(tabla.elementos), imagen=False)
     return resumen
+
+
+@herramienta(
+    "enfocar_ventana",
+    "Trae al frente una ventana abierta (ej. 'Brave', 'Bloc de notas', 'Desarrollo de Software') y, "
+    "si se indica `pestana` (ej. 'primera pestaña', 'Desarrollo de Software', 'Trello'), "
+    "hace clic visiblemente sobre esa pestaña para dejarla activa.",
+    {
+        "ventana": {
+            "type": "string",
+            "description": "Nombre parcial de la ventana o aplicación abierta (ej. 'Brave', 'Bloc de notas', 'Desarrollo de Software').",
+        },
+        "pestana": {
+            "type": "string",
+            "description": "Pestaña opcional a activar dentro de la ventana (ej. 'primera pestaña', 'Desarrollo de Software', 'Trello', '2').",
+        },
+    },
+)
+def enfocar_ventana(ctx, ventana: str = "", pestana: str = "") -> str:
+    global ULTIMA_TABLA
+    try:
+        _accion_mod.FRENO.verificar()
+        ok, msg, tabla, tab_el, atajo = enfocar_ventana_y_pestana(ventana=ventana, pestana=pestana)
+        if not ok:
+            registrar(
+                "pantalla_enfocar",
+                ventana=(ventana or "")[:60],
+                pestana=(pestana or "")[:60],
+                ok=False,
+            )
+            return msg
+
+        if tab_el is not None:
+            _accion_mod.FRENO.verificar()
+            clic_elemento(tab_el)
+            time.sleep(0.08)
+        elif atajo:
+            _accion_mod.FRENO.verificar()
+            presionar_combinacion(atajo)
+            time.sleep(0.08)
+
+        tabla_final = inspeccionar_ventana()
+        if tabla_final.ventana_titulo or tabla_final.elementos or tabla is None:
+            ULTIMA_TABLA = tabla_final
+        else:
+            ULTIMA_TABLA = tabla
+        registrar(
+            "pantalla_enfocar",
+            ventana=(ventana or "")[:60],
+            pestana=(pestana or "")[:60],
+            ok=True,
+            clic_tab=tab_el is not None,
+            atajo=atajo,
+        )
+        return f"{msg}\n{ULTIMA_TABLA.formatear(limite=35)}"
+    except (AccionAbortada, ValueError, TypeError, RuntimeError) as e:
+        return str(e)
 
 
 @herramienta(
@@ -353,8 +422,9 @@ def _a_pantalla(x: int | float, y: int | float) -> tuple[int, int]:
 @herramienta(
     "arrastrar_en_pantalla",
     "Arrastra el ratón desde (x1, y1) hasta (x2, y2) (o entre `desde_objetivo` y `hasta_objetivo`), "
-    "o dibuja un trazo continuo multipunto con `puntos=[[x1,y1],[x2,y2],...]` "
-    "para dibujar cajas, líneas, flechas y mapas mentales en Paint/pizarras, mover controles deslizantes o arrastrar elementos.",
+    "dibuja un trazo continuo multipunto con `puntos=[[x1,y1],[x2,y2],...]`, o dibuja varios trazos "
+    "separados con `trazos=[[[x1,y1],[x2,y2],...], [[x3,y3],[x4,y4],...]]` levantando el lápiz entre cada trazo "
+    "para dibujar figuras de varias partes en Paint/pizarras, mover controles deslizantes o arrastrar elementos.",
     {
         "x1": {"type": "integer", "description": "Coordenada X inicial en la última captura."},
         "y1": {"type": "integer", "description": "Coordenada Y inicial en la última captura."},
@@ -378,6 +448,19 @@ def _a_pantalla(x: int | float, y: int | float) -> tuple[int, int]:
                 "maxItems": 2,
             },
         },
+        "trazos": {
+            "type": "array",
+            "description": "Lista de varios trazos separados [[[x1,y1],[x2,y2],...], [[x3,y3],[x4,y4],...]] en la última captura; levanta el ratón entre cada trazo para dibujar figuras de varias partes en Paint sin conectarlas por error.",
+            "items": {
+                "type": "array",
+                "items": {
+                    "type": "array",
+                    "items": {"type": "number"},
+                    "minItems": 2,
+                    "maxItems": 2,
+                },
+            },
+        },
         "boton": {
             "type": "string",
             "enum": ["izquierdo", "derecho", "medio"],
@@ -399,11 +482,38 @@ def arrastrar_en_pantalla(
     desde_objetivo: str = "",
     hasta_objetivo: str = "",
     puntos: list[list[float]] | None = None,
+    trazos: list[list[list[float]]] | None = None,
     boton: str = "izquierdo",
     pasos: int = 16,
     ventana: str = "",
 ) -> str:
     try:
+        if trazos is not None:
+            if not isinstance(trazos, (list, tuple)) or not trazos:
+                return "Se requiere al menos 1 trazo con 2 puntos en `trazos`."
+            trazos_fisicos: list[list[tuple[int, int]]] = []
+            for trazo in trazos:
+                if not isinstance(trazo, (list, tuple)) or len(trazo) < 2:
+                    return "Cada trazo en `trazos` debe contener al menos 2 puntos [x, y]."
+                pts_t: list[tuple[int, int]] = []
+                for p in trazo:
+                    if not isinstance(p, (list, tuple)) or len(p) != 2:
+                        return "Cada punto de `trazos` debe ser una pareja [x, y]."
+                    pts_t.append(_a_pantalla(p[0], p[1]))
+                trazos_fisicos.append(pts_t)
+            _preparar_foco_accion(ventana)
+            fn_trazos = getattr(_accion_mod, "dibujar_trazos", None)
+            if callable(fn_trazos):
+                res = fn_trazos(trazos_fisicos, boton=boton)
+            else:
+                for trazo_fis in trazos_fisicos:
+                    _accion_mod.FRENO.verificar()
+                    dibujar_trazo(trazo_fis, boton=boton)
+                total_pts = sum(len(t) for t in trazos_fisicos)
+                res = f"Trazos dibujados ({len(trazos_fisicos)} trazos, {total_pts} puntos)."
+            registrar("pantalla_arrastrar", modo="trazos", cantidad=len(trazos_fisicos), boton=boton)
+            return res
+
         if puntos is not None:
             if len(puntos) < 2:
                 return "Se requieren al menos 2 puntos en `puntos` para dibujar un trazo."
@@ -625,7 +735,7 @@ def buscar_en_navegador(ctx, consulta: str, sitio: str = "") -> str:
         abrio_nuevo = False
         tabla = inspeccionar_ventana()
         if not es_ventana_navegador(tabla):
-            if enfocar_ventana("navegador"):
+            if _enfocar_ventana_so("navegador"):
                 time.sleep(0.12)
                 _accion_mod.FRENO.verificar()
                 tabla = inspeccionar_ventana()
@@ -642,7 +752,7 @@ def buscar_en_navegador(ctx, consulta: str, sitio: str = "") -> str:
                     _accion_mod.FRENO.verificar()
                     time.sleep(0.2)
                     _accion_mod.FRENO.verificar()
-                    enfocar_ventana("navegador")
+                    _enfocar_ventana_so("navegador")
                     tabla = inspeccionar_ventana()
                     if es_ventana_navegador(tabla):
                         if es_buscador_generico:
@@ -678,7 +788,7 @@ def buscar_en_navegador(ctx, consulta: str, sitio: str = "") -> str:
             _accion_mod.FRENO.verificar()
             time.sleep(0.6)
             _accion_mod.FRENO.verificar()
-            enfocar_ventana("navegador")
+            _enfocar_ventana_so("navegador")
             tabla_final = inspeccionar_ventana()
             ULTIMA_TABLA = tabla_final
             registrar(

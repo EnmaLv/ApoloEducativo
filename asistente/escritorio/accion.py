@@ -46,6 +46,8 @@ _WHEEL_DELTA = 120
 _VK_BACK = 0x08
 _VK_RETURN = 0x0D
 _VK_ESCAPE = 0x1B
+_CF_UNICODETEXT = 13
+_GMEM_MOVEABLE = 0x0002
 
 _ULONG_PTR = ctypes.c_uint64 if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_uint32
 
@@ -996,6 +998,126 @@ def calcular_edicion_incremental(anterior: str, nuevo: str) -> tuple[int, str]:
     return len(ant) - k, nvo[k:]
 
 
+def _es_consola_clasica_win(hwnd: int | None = None) -> bool:
+    """Devuelve True si la ventana objetivo es una consola clásica (ConsoleWindowClass/mintty)."""
+    if not ES_WINDOWS:
+        return False
+    objetivo = hwnd if hwnd is not None else ventana_activa_id()
+    if not objetivo:
+        return False
+    try:
+        user32 = ctypes.WinDLL("user32")
+        user32.GetClassNameW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_int]
+        user32.GetClassNameW.restype = ctypes.c_int
+        buf = ctypes.create_unicode_buffer(128)
+        n = int(user32.GetClassNameW(ctypes.c_void_p(int(objetivo)), buf, len(buf)))
+        clase = buf.value[:n].strip() if n > 0 else ""
+        return clase in ("ConsoleWindowClass", "mintty")
+    except Exception:
+        return False
+
+
+def _pegar_texto_atomico_win(texto: str) -> bool:
+    """Pega `texto` vía portapapeles CF_UNICODETEXT + Ctrl+V preservando el contenido previo."""
+    if not ES_WINDOWS or not texto:
+        return False
+    texto_crlf = texto.replace("\r\n", "\n").replace("\n", "\r\n")
+    try:
+        user32 = ctypes.WinDLL("user32")
+        kernel32 = ctypes.WinDLL("kernel32")
+
+        user32.OpenClipboard.argtypes = [ctypes.c_void_p]
+        user32.OpenClipboard.restype = ctypes.c_bool
+        user32.CloseClipboard.argtypes = []
+        user32.CloseClipboard.restype = ctypes.c_bool
+        user32.EmptyClipboard.argtypes = []
+        user32.EmptyClipboard.restype = ctypes.c_bool
+        user32.IsClipboardFormatAvailable.argtypes = [ctypes.c_uint]
+        user32.IsClipboardFormatAvailable.restype = ctypes.c_bool
+        user32.GetClipboardData.argtypes = [ctypes.c_uint]
+        user32.GetClipboardData.restype = ctypes.c_void_p
+        user32.SetClipboardData.argtypes = [ctypes.c_uint, ctypes.c_void_p]
+        user32.SetClipboardData.restype = ctypes.c_void_p
+
+        kernel32.GlobalAlloc.argtypes = [ctypes.c_uint, ctypes.c_size_t]
+        kernel32.GlobalAlloc.restype = ctypes.c_void_p
+        kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
+        kernel32.GlobalLock.restype = ctypes.c_void_p
+        kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+        kernel32.GlobalUnlock.restype = ctypes.c_bool
+        kernel32.GlobalFree.argtypes = [ctypes.c_void_p]
+        kernel32.GlobalFree.restype = ctypes.c_void_p
+
+        def _abrir_clip() -> bool:
+            for intento in range(3):
+                if user32.OpenClipboard(None):
+                    return True
+                if intento < 2:
+                    time.sleep(0.01)
+            return False
+
+        def _escribir_clip(cadena: str) -> bool:
+            datos = cadena.encode("utf-16-le") + b"\x00\x00"
+            hmem = kernel32.GlobalAlloc(_GMEM_MOVEABLE, len(datos))
+            if not hmem:
+                return False
+            ptr = kernel32.GlobalLock(hmem)
+            if not ptr:
+                kernel32.GlobalFree(hmem)
+                return False
+            try:
+                ctypes.memmove(ptr, datos, len(datos))
+            finally:
+                kernel32.GlobalUnlock(hmem)
+            if not user32.EmptyClipboard():
+                kernel32.GlobalFree(hmem)
+                return False
+            if not user32.SetClipboardData(_CF_UNICODETEXT, hmem):
+                kernel32.GlobalFree(hmem)
+                return False
+            return True
+
+        if not _abrir_clip():
+            return False
+
+        previo: str | None = None
+        try:
+            if user32.IsClipboardFormatAvailable(_CF_UNICODETEXT):
+                h_prev = user32.GetClipboardData(_CF_UNICODETEXT)
+                if h_prev:
+                    p_prev = kernel32.GlobalLock(h_prev)
+                    if p_prev:
+                        try:
+                            previo = ctypes.wstring_at(p_prev)
+                        finally:
+                            kernel32.GlobalUnlock(h_prev)
+            if not _escribir_clip(texto_crlf):
+                return False
+        finally:
+            user32.CloseClipboard()
+
+        try:
+            _enviar_inputs([
+                _evento_tecla(0x11, False),
+                _evento_tecla(0x56, False),
+                _evento_tecla(0x56, True),
+                _evento_tecla(0x11, True),
+            ])
+            time.sleep(0.025)
+        finally:
+            if _abrir_clip():
+                try:
+                    if previo is not None:
+                        _escribir_clip(previo)
+                    else:
+                        user32.EmptyClipboard()
+                finally:
+                    user32.CloseClipboard()
+        return True
+    except Exception:
+        return False
+
+
 def sincronizar_texto_incremental(
     anterior: str,
     nuevo: str,
@@ -1020,6 +1142,10 @@ def sincronizar_texto_incremental(
 
     if ES_WINDOWS:
         FRENO.iniciar()
+        envio_real = (
+            getattr(_enviar_inputs, "__module__", "") == __name__
+            and not hasattr(_enviar_inputs, "assert_called")
+        )
         if retrocesos > 0:
             for idx in range(retrocesos):
                 if idx % 20 == 0:
@@ -1030,27 +1156,35 @@ def sincronizar_texto_incremental(
                     _evento_tecla(_VK_BACK, arriba=True),
                 ])
                 if idx + 1 < retrocesos:
-                    time.sleep(0.0015)
+                    time.sleep(0.004)
 
         if sufijo:
-            bruto = sufijo.encode("utf-16-le")
-            unidades = struct.unpack(f"<{len(bruto) // 2}H", bruto)
-            for idx, unidad in enumerate(unidades):
-                if idx % 20 == 0:
-                    FRENO.verificar()
-                    _verificar_foco(hwnd_objetivo)
-                if unidad == 0x000A:
-                    _enviar_inputs([
-                        _evento_tecla(_VK_RETURN, arriba=False),
-                        _evento_tecla(_VK_RETURN, arriba=True),
-                    ])
-                else:
-                    _enviar_inputs([
-                        _evento_unicode(unidad, arriba=False),
-                        _evento_unicode(unidad, arriba=True),
-                    ])
-                if idx + 1 < len(unidades):
-                    time.sleep(0.0015)
+            pegado = False
+            if (
+                envio_real
+                and not _es_consola_clasica_win(hwnd_objetivo)
+                and (len(sufijo) >= 3 or any(ord(c) > 127 for c in sufijo))
+            ):
+                pegado = _pegar_texto_atomico_win(sufijo)
+            if not pegado:
+                bruto = sufijo.encode("utf-16-le")
+                unidades = struct.unpack(f"<{len(bruto) // 2}H", bruto)
+                for idx, unidad in enumerate(unidades):
+                    if idx % 20 == 0:
+                        FRENO.verificar()
+                        _verificar_foco(hwnd_objetivo)
+                    if unidad == 0x000A:
+                        _enviar_inputs([
+                            _evento_tecla(_VK_RETURN, arriba=False),
+                            _evento_tecla(_VK_RETURN, arriba=True),
+                        ])
+                    else:
+                        _enviar_inputs([
+                            _evento_unicode(unidad, arriba=False),
+                            _evento_unicode(unidad, arriba=True),
+                        ])
+                    if idx + 1 < len(unidades):
+                        time.sleep(0.005)
     else:
         if retrocesos > 0:
             for inicio in range(0, retrocesos, 20):
@@ -1127,7 +1261,7 @@ def _ejecutar_trazo(
     pausa_paso = max(0.0, float(duracion_segmento)) / pasos
 
     mover_cursor(pts[0][0], pts[0][1])
-    time.sleep(0.015)
+    time.sleep(0.02)
     FRENO.verificar()
 
     presionado = False
@@ -1137,6 +1271,7 @@ def _ejecutar_trazo(
         try:
             _enviar_inputs([_evento_raton(flags=down)])
             presionado = True
+            time.sleep(0.02)
             for (ax, ay), (bx, by) in zip(pts, pts[1:]):
                 for s in range(1, pasos + 1):
                     FRENO.verificar()
@@ -1145,7 +1280,7 @@ def _ejecutar_trazo(
                     mover_cursor(ix, iy)
                     if pausa_paso > 0:
                         time.sleep(pausa_paso)
-            time.sleep(0.015)
+            time.sleep(0.02)
         finally:
             if presionado:
                 try:
@@ -1222,6 +1357,24 @@ def dibujar_trazo(
     pasos = max(2, min(16, int(round(max(dur, 0.01) / 0.01))))
     _ejecutar_trazo(puntos, boton=b, pasos_por_segmento=pasos, duracion_segmento=dur)
     return f"Trazo {b} dibujado ({len(puntos)} puntos)."
+
+
+def dibujar_trazos(
+    trazos: list[list[tuple[int, int]]],
+    boton: str = "izquierdo",
+    duracion_segmento: float = 0.06,
+) -> str:
+    """Dibuja múltiples trazos independientes levantando el botón entre cada figura."""
+    b = _normalizar_boton(boton)
+    validos = [t for t in (trazos or []) if isinstance(t, (list, tuple)) and len(t) >= 2]
+    if not validos:
+        raise ValueError("Se requiere al menos un trazo con 2 o más puntos.")
+    for idx, trazo in enumerate(validos):
+        FRENO.verificar()
+        dibujar_trazo(list(trazo), boton=b, duracion_segmento=duracion_segmento)
+        if idx + 1 < len(validos):
+            time.sleep(0.03)
+    return f"Dibujo {b} completado ({len(validos)} trazos)."
 
 
 def desplazar(

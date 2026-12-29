@@ -1,5 +1,5 @@
 """Pruebas de integración de la Fase 2 (Wave 6-8):
-- Registro completo de 22 herramientas (incluidas arrastre, seguimiento continuo y Modo Drive Visible).
+- Registro completo de 23 herramientas (incluidas arrastre, enfoque de ventana/pestaña, seguimiento continuo y Modo Drive Visible).
 - Flujo Skydive visible de extremo a extremo en YouTube sin capturas lentas.
 - Rotación multi-clave en SesionLive (al inicio y en vivo) con preservación de contexto y seguimiento.
 - Copiloto continuo en tiempo real en SesionLive (dictado parcial inmediato, autocorrección y parada natural).
@@ -51,7 +51,7 @@ HOME = Path(TMP)
 
 
 class RegistroHerramientasFase2Tests(unittest.TestCase):
-    def test_22_herramientas_registradas_incluyendo_drive_visible(self):
+    def test_23_herramientas_registradas_incluyendo_drive_visible(self):
         herramientas.cargar()
         esperadas = {
             # archivos (5)
@@ -68,8 +68,9 @@ class RegistroHerramientasFase2Tests(unittest.TestCase):
             "info_sistema",
             "abrir_aplicacion",
             "abrir",
-            # pantalla (8)
+            # pantalla (9)
             "ver_pantalla",
+            "enfocar_ventana",
             "hacer_clic",
             "escribir_en_pantalla",
             "presionar_tecla",
@@ -81,10 +82,10 @@ class RegistroHerramientasFase2Tests(unittest.TestCase):
             "iniciar_seguimiento_en_vivo",
             "detener_seguimiento_en_vivo",
         }
-        self.assertEqual(len(esperadas), 22)
+        self.assertEqual(len(esperadas), 23)
         self.assertTrue(esperadas.issubset(set(REGISTRO.keys())))
         if not hyprland.en_hyprland():
-            self.assertEqual(len(REGISTRO), 22)
+            self.assertEqual(len(REGISTRO), 23)
 
     def test_flujo_skydive_youtube_visible_sin_capturas(self):
         from asistente import config

@@ -34,7 +34,7 @@ _PATRON_CIERRE_O_EDICION = re.compile(
     r"\b(?:"
     r"deja de|deja eso|"
     r"para de|para ahora|para ya|"
-    r"ya termine|ya acabe|ya esta|ya no escribas|"
+    r"ya termine|ya acabe|ya no escribas|"
     r"deten(?:te|er|lo|la)?\b|"
     r"listo ya|listo hasta|listo gracias|"
     r"hasta ahi|eso es todo|corta\b|termina de|terminamos|no escribas|basta\b|"
@@ -49,7 +49,7 @@ _PATRON_EVALUACION_CLAVE = re.compile(
     r"(?:"
     # Cierre / pausa natural
     r"\b(?:deja de|deja eso|para de|para ahora|para ya|"
-    r"ya termine|ya acabe|ya esta|ya no\b|"
+    r"ya termine|ya acabe|ya no\b|"
     r"deten(?:te|er|lo|la)?\b|"
     r"hasta ahi|eso es todo|corta\b|termina\b|terminamos\b|"
     r"no escribas|no copies|no anotes|basta\b|salir\b|"
@@ -68,9 +68,15 @@ _PATRON_EVALUACION_CLAVE = re.compile(
     r")"
 )
 
+_PATRON_YA_ESTA_ACENTUADO = re.compile(r"\bya\s+est[á]\b")
+_PATRON_YA_ESTA_FINAL = re.compile(r"\bya\s+esta\s*(?:listo|todo|bien|gracias|por\s+ahora)?$")
+
 _PATRON_DETENER_LOCAL = re.compile(
     r"(?:"
     r"\bdeja de (?:escribir|copiar|anotar|dictar)\b|"
+    r"\bdeja de dictar\b|"
+    r"\bno estes en modo dictado\b|"
+    r"\bsal del modo dictado\b|"
     r"\bdeja eso\b|"
     r"\bpara (?:ahora|ya|de escribir|de dictar|de copiar|de anotar)\b|"
     r"\bya (?:termine|acabe)\b|"
@@ -158,11 +164,20 @@ def _es_ruido_o_vacio(fragmento: str) -> bool:
     return norm in _RUIDO_PURO
 
 
+def _es_ya_esta_cierre(texto: str, norm: str) -> bool:
+    """Detecta 'ya está' acentuado o al final de la frase sin confundirlo con 'ya, esta ...'."""
+    if _PATRON_YA_ESTA_ACENTUADO.search((texto or "").lower()):
+        return True
+    return _PATRON_YA_ESTA_FINAL.search(norm) is not None
+
+
 def _parece_cierre_tentativo(parcial: str) -> bool:
     """Heurística rápida para retener el tecleo parcial ante posibles órdenes de cierre o edición."""
     norm = _normalizar(parcial)
     if not norm:
         return False
+    if _es_ya_esta_cierre(parcial, norm):
+        return True
     return _PATRON_CIERRE_O_EDICION.search(norm) is not None
 
 
@@ -171,6 +186,8 @@ def _requiere_evaluacion_edicion_o_cierre(texto: str) -> bool:
     norm = _normalizar(texto)
     if not norm:
         return False
+    if _es_ya_esta_cierre(texto, norm):
+        return True
     return _PATRON_EVALUACION_CLAVE.search(norm) is not None
 
 
@@ -290,9 +307,11 @@ def _extraer_prefijo_estable(texto_parcial: str) -> str:
     if termina_en_espacio:
         return " ".join(palabras)
     if len(palabras) >= 2:
+        if len(palabras[-1]) >= 4 or palabras[-1][-1] in ".,;:!?":
+            return " ".join(palabras)
         return " ".join(palabras[:-1])
     unica = palabras[0]
-    return unica if len(unica) >= 6 else ""
+    return unica if (len(unica) >= 4 or unica[-1] in ".,;:!?") else ""
 
 
 def _parsear_json_decision(contenido: str) -> dict | None:
@@ -335,7 +354,7 @@ class ResultadoSeguimiento:
 class GestorSeguimiento:
     """Gestor thread-safe del copiloto continuo en vivo (dictado, síntesis y acciones)."""
 
-    def __init__(self, intervalo_parcial: float = 0.16) -> None:
+    def __init__(self, intervalo_parcial: float = 0.05) -> None:
         self._lock = threading.RLock()
         self.activo: bool = False
         self.objetivo: str = ""
@@ -421,13 +440,14 @@ class GestorSeguimiento:
         marca_origen: float | None = None,
     ) -> str:
         """Invoca `sincronizar_fn` con guarda de foco/antigüedad si la firma los admite."""
-        if self.hwnd_objetivo is None and self.modo in ("dictado_vivo", "sintesis_viva"):
-            candidato = ventana_activa_id()
-            if candidato is not None:
-                tit = titulo_ventana_id(candidato)
-                if not _es_ventana_apolo(tit):
-                    self.hwnd_objetivo = candidato
-                    self.titulo_objetivo = tit
+        if self.modo in ("dictado_vivo", "sintesis_viva"):
+            if self.hwnd_objetivo is None or (not self.texto_confirmado and not self.texto_en_pantalla):
+                candidato = ventana_activa_id()
+                if candidato is not None and candidato != self.hwnd_objetivo:
+                    tit = titulo_ventana_id(candidato)
+                    if not _es_ventana_apolo(tit):
+                        self.hwnd_objetivo = candidato
+                        self.titulo_objetivo = tit
 
         acepta_kwargs = False
         try:
@@ -471,8 +491,9 @@ class GestorSeguimiento:
             estable = _extraer_prefijo_estable(texto_parcial)
             if not estable:
                 return None
-            sep = " " if (self.texto_confirmado and not self.texto_confirmado.endswith((" ", "\n"))) else ""
-            borrador = f"{self.texto_confirmado}{sep}{estable}"
+            borrador = _limpiar_y_unir_dictado_directo(self.texto_confirmado, estable)
+            if not borrador.startswith(self.texto_en_pantalla):
+                return None
             self._ultimo_parcial_t = t_actual
             self._hubo_parcial = True
             if borrador != self.texto_en_pantalla:
@@ -713,7 +734,7 @@ class GestorSeguimiento:
         norm = _normalizar(texto_limpio)
 
         # 1. Cierre natural (aplica en todos los modos; nunca escribe la orden en el documento)
-        if _PATRON_DETENER_LOCAL.search(norm):
+        if _PATRON_DETENER_LOCAL.search(norm) or _es_ya_esta_cierre(texto_limpio, norm):
             return {
                 "decision": "detener",
                 "texto_actualizado": doc_actual,

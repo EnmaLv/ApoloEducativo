@@ -55,14 +55,18 @@ class TestPrefijoYHoldback(unittest.TestCase):
     def test_extraer_prefijo_estable(self):
         self.assertEqual(_extraer_prefijo_estable(""), "")
         self.assertEqual(_extraer_prefijo_estable("   "), "")
-        # Palabra corta incompleta sin espacio final -> retenida para evitar parpadeo
-        self.assertEqual(_extraer_prefijo_estable("Hola"), "")
+        # Palabra muy corta incompleta (< 4 chars) sin espacio ni puntuación -> retenida
+        self.assertEqual(_extraer_prefijo_estable("Hol"), "")
+        # Palabra >= 4 chars o con puntuación -> emitida de inmediato en tiempo real
+        self.assertEqual(_extraer_prefijo_estable("Hola"), "Hola")
+        self.assertEqual(_extraer_prefijo_estable("No,"), "No,")
         # Con espacio final -> todas las palabras son estables
         self.assertEqual(_extraer_prefijo_estable("Hola "), "Hola")
-        # Dos o más palabras sin espacio final -> descarta la última todavía en formación
+        # Dos o más palabras sin espacio final -> descarta la última solo si es muy corta (< 4 chars)
         self.assertEqual(_extraer_prefijo_estable("Nos vemos el mar"), "Nos vemos el")
+        self.assertEqual(_extraer_prefijo_estable("Nos vemos el mart"), "Nos vemos el mart")
         self.assertEqual(_extraer_prefijo_estable("Nos vemos el martes "), "Nos vemos el martes")
-        # Una sola palabra larga (>= 6 caracteres) se conserva
+        # Una sola palabra larga se conserva
         self.assertEqual(_extraer_prefijo_estable("extraordinario"), "extraordinario")
 
     def test_holdback_cierre_y_edicion_sin_falsos_positivos(self):
@@ -123,6 +127,65 @@ class TestSeguimientoParcial(unittest.TestCase):
             gestor.iniciar("Objetivo continuo", modo=modo)
             self.assertIsNone(gestor.procesar_parcial("Hola mundo en vivo ", pantalla, ahora=1.0))
         self.assertEqual(pantalla.transiciones, [])
+
+    def test_parcial_monotonico_sin_backspaces_y_reconciliacion_final(self):
+        gestor = GestorSeguimiento()  # default 0.05 s
+        self.assertEqual(gestor.intervalo_parcial, 0.05)
+        gestor.iniciar("Dictado fluido", modo="dictado_vivo")
+        pantalla = _PantallaSimulada()
+        llm = _LLMFalso([])
+
+        # 1) Avance inicial palabra a palabra
+        self.assertEqual(gestor.procesar_parcial("hola mi nombre ", pantalla, ahora=1.00), "Hola mi nombre")
+        # 2) Hipótesis intermedia se encoge momentáneamente -> 0 retrocesos, se ignora
+        self.assertIsNone(gestor.procesar_parcial("hola mi ", pantalla, ahora=1.10))
+        self.assertEqual(pantalla.texto, "Hola mi nombre")
+        # 3) Vuelve a crecer -> avanza solo hacia adelante
+        self.assertEqual(
+            gestor.procesar_parcial("hola mi nombre es ", pantalla, ahora=1.20),
+            "Hola mi nombre es",
+        )
+        # Todas las transiciones parciales fueron append-only (monotónicas)
+        for ant, nvo in pantalla.transiciones:
+            self.assertTrue(nvo.startswith(ant), f"No debía retroceder: {ant!r} -> {nvo!r}")
+
+        # 4) La cláusula final reconcilia cualquier ajuste limpiamente en 0 ms (0 llamadas LLM)
+        res = gestor.procesar_clausula_final("hola mi nombre es Apolo.", llm, pantalla)
+        self.assertEqual(len(llm.llamadas), 0)
+        self.assertEqual(res.accion, "continuar")
+        self.assertEqual(res.texto_pantalla, "Hola mi nombre es Apolo.")
+        self.assertEqual(pantalla.texto, "Hola mi nombre es Apolo.")
+
+    def test_ya_esta_falso_positivo_vs_cierres_naturales(self):
+        gestor = GestorSeguimiento()
+        gestor.iniciar("Dictado continuo", modo="dictado_vivo")
+        pantalla = _PantallaSimulada()
+        llm = _LLMFalso([])  # No debe llamarse en la ruta directa 0 ms
+
+        # "No, ya, esta computadora es rápida" -> NO es cierre, ruta directa 0 ms
+        self.assertFalse(_parece_cierre_tentativo("No, ya, esta computadora es rápida"))
+        self.assertFalse(_requiere_evaluacion_edicion_o_cierre("No, ya, esta computadora es rápida"))
+        r1 = gestor.procesar_clausula_final("No, ya, esta computadora es rápida", llm, pantalla)
+        self.assertEqual(len(llm.llamadas), 0)
+        self.assertEqual(r1.accion, "continuar")
+        self.assertEqual(r1.texto_pantalla, "No, ya, esta computadora es rápida")
+
+        # "Ya está." -> sí detiene limpiamente (incluso sin LLM)
+        self.assertTrue(_requiere_evaluacion_edicion_o_cierre("Ya está."))
+        r_fin1 = gestor.procesar_clausula_final("Ya está.", None, pantalla)
+        self.assertEqual(r_fin1.accion, "detener")
+        self.assertFalse(gestor.activo)
+        self.assertEqual(r_fin1.texto_pantalla, "No, ya, esta computadora es rápida")
+
+        # "ya no estés en modo dictado" -> detiene localmente en 0 ms sin LLM
+        gestor2 = GestorSeguimiento()
+        gestor2.iniciar("Dictado continuo", modo="dictado_vivo", texto_inicial="Hola.")
+        pantalla2 = _PantallaSimulada(inicial="Hola.")
+        self.assertTrue(_requiere_evaluacion_edicion_o_cierre("ya no estés en modo dictado"))
+        r_fin2 = gestor2.procesar_clausula_final("ya no estés en modo dictado", None, pantalla2)
+        self.assertEqual(r_fin2.accion, "detener")
+        self.assertFalse(gestor2.activo)
+        self.assertEqual(r_fin2.texto_pantalla, "Hola.")
 
 
 class TestSeguimientoClausulaFinal(unittest.TestCase):
@@ -493,6 +556,51 @@ class TestSeguimientoClausulaFinal(unittest.TestCase):
             self.assertFalse(res_ok.foco_pausado)
             self.assertEqual(res_ok.texto_pantalla, "Estoy probando una IA.")
             self.assertGreater(len(enviados), 0)
+
+    def test_autoadopcion_hwnd_en_primera_palabra_y_bloqueo_despues(self):
+        enviados: list = []
+
+        def _fake_send(evs):
+            enviados.extend(evs)
+            return len(evs)
+
+        titulos = {1001: "Sin título - Terminal", 2002: "Sin título: Bloc de notas", 3003: "Navegador"}
+
+        with patch.object(accion, "ES_WINDOWS", True), patch.object(
+            accion.FRENO, "iniciar"
+        ), patch.object(accion, "_enviar_inputs", side_effect=_fake_send), patch.object(
+            accion.time, "sleep"
+        ), patch(
+            "asistente.voz.seguimiento.titulo_ventana_id",
+            side_effect=lambda h: titulos.get(h, ""),
+        ):
+            with patch("asistente.voz.seguimiento.ventana_activa_id", return_value=1001):
+                gestor = GestorSeguimiento()
+                gestor.iniciar("Dictado", modo="dictado_vivo")
+                self.assertEqual(gestor.hwnd_objetivo, 1001)
+
+            # Antes de la primera palabra (texto_en_pantalla == ""), el foco pasó a Notepad (2002) -> auto-adopta
+            with patch("asistente.voz.seguimiento.ventana_activa_id", return_value=2002), patch.object(
+                accion, "ventana_activa_id", return_value=2002
+            ):
+                r1 = gestor.procesar_clausula_final("Hola mundo", None, sincronizar_texto_incremental)
+
+            self.assertEqual(r1.accion, "continuar")
+            self.assertEqual(gestor.hwnd_objetivo, 2002)
+            self.assertEqual(gestor.texto_en_pantalla, "Hola mundo")
+            self.assertGreater(len(enviados), 0)
+
+            # Una vez que ya hay texto en pantalla, cambiar a 3003 DEBE bloquear con FocoCambiado
+            enviados.clear()
+            with patch("asistente.voz.seguimiento.ventana_activa_id", return_value=3003), patch.object(
+                accion, "ventana_activa_id", return_value=3003
+            ):
+                r2 = gestor.procesar_clausula_final("Segunda frase", None, sincronizar_texto_incremental)
+
+            self.assertEqual(r2.accion, "foco_pausado")
+            self.assertTrue(r2.foco_pausado)
+            self.assertEqual(gestor.hwnd_objetivo, 2002)
+            self.assertEqual(enviados, [])
 
 
 class TestHerramientasSeguimiento(unittest.TestCase):
