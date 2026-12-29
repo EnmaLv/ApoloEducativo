@@ -34,6 +34,7 @@ _HERRAMIENTAS_GUI = frozenset({
     "buscar_en_navegador",
     "enfocar_ventana",
     "crear_mapa_mental_paint",
+    "dibujar_figura_paint",
     "ver_pantalla",
 })
 

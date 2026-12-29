@@ -3,6 +3,7 @@
 Todo cambio en un archivo existente guarda antes una copia en
 ~/.local/share/apolo/respaldos y se puede revertir con `deshacer_ultimo_cambio`.
 """
+import ctypes
 import difflib
 import fnmatch
 import json
@@ -14,7 +15,7 @@ import unicodedata
 from pathlib import Path
 
 from .. import seguridad
-from ..config import DIR_RESPALDOS, HOME
+from ..config import DIR_RESPALDOS, ES_WINDOWS, HOME
 from ..registro import registrar
 from ..seguridad import evaluar_ruta
 from . import herramienta
@@ -105,6 +106,84 @@ def resolver_ruta_especial(ruta: str) -> str:
         base = HOME / candidatos[0]
     resto = (m.group(2) or "").lstrip("/\\")
     return str(base / resto) if resto else str(base)
+
+
+def refrescar_escritorio_so(ruta_tocada: Path | None = None) -> bool:
+    """Notifica al Explorer de Windows para refrescar los iconos del Escritorio sin robar el foco."""
+    candidatos_esc = (
+        HOME / "Desktop",
+        HOME / "Escritorio",
+        HOME / "OneDrive" / "Desktop",
+        HOME / "OneDrive" / "Escritorio",
+    )
+    escritorios: list[Path] = []
+    for c in candidatos_esc:
+        try:
+            escritorios.append(c.resolve())
+        except OSError:
+            escritorios.append(c)
+
+    if ruta_tocada is not None:
+        try:
+            objetivo = Path(ruta_tocada).resolve()
+        except OSError:
+            objetivo = Path(ruta_tocada)
+        coincidencias = [d for d in escritorios if d == objetivo or d in objetivo.parents]
+        if not coincidencias:
+            return False
+        dir_escritorio = coincidencias[0]
+    else:
+        dir_escritorio = next((d for d in escritorios if d.is_dir()), escritorios[0])
+
+    if not ES_WINDOWS:
+        return False
+
+    try:
+        shell32 = ctypes.windll.shell32
+        user32 = ctypes.windll.user32
+        # SHCNE_UPDATEDIR = 0x00001000; SHCNF_PATHW | SHCNF_FLUSH | SHCNF_FLUSHNOWAIT = 0x3005
+        shell32.SHChangeNotify(
+            0x00001000,
+            0x3005,
+            ctypes.c_wchar_p(str(dir_escritorio)),
+            None,
+        )
+
+        find_w = user32.FindWindowW
+        find_ex = user32.FindWindowExW
+        for fn in (find_w, find_ex):
+            if getattr(fn, "restype", None) is not ctypes.c_void_p:
+                try:
+                    fn.restype = ctypes.c_void_p
+                except Exception:
+                    pass
+
+        def _norm_h(val) -> int:
+            if not val:
+                return 0
+            n = int(val)
+            return (n & 0xFFFFFFFFFFFFFFFF) if n < 0 else n
+
+        hwnd_defview = 0
+        progman = _norm_h(find_w("Progman", None))
+        if progman:
+            hwnd_defview = _norm_h(find_ex(ctypes.c_void_p(progman), None, "SHELLDLL_DefView", None))
+        if not hwnd_defview:
+            worker = 0
+            for _ in range(64):
+                worker = _norm_h(find_ex(None, ctypes.c_void_p(worker) if worker else None, "WorkerW", None))
+                if not worker:
+                    break
+                hwnd_defview = _norm_h(find_ex(ctypes.c_void_p(worker), None, "SHELLDLL_DefView", None))
+                if hwnd_defview:
+                    break
+
+        if hwnd_defview:
+            # WM_COMMAND = 0x0111, FCIDM_SHVIEW_REFRESH = 0x7103
+            user32.PostMessageW(ctypes.c_void_p(hwnd_defview), 0x0111, 0x7103, 0)
+        return True
+    except Exception:
+        return False
 
 
 def _pila() -> list:
@@ -393,6 +472,9 @@ def mover_archivos(
             "movimientos": movimientos,
             "carpetas_creadas": carpetas_creadas,
         }])
+        for cand_ref in (dst_dir, *(Path(m["desde"]).parent for m in movimientos), base_dir):
+            if refrescar_escritorio_so(cand_ref):
+                break
     registrar("archivos_movidos", destino=str(dst_dir), movidos=len(movimientos), creadas=len(carpetas_creadas))
 
     if not lista_origenes:
@@ -477,6 +559,7 @@ def organizar_carpeta(ctx, carpeta: str = "escritorio", incluir_accesos: bool = 
             "movimientos": movimientos,
             "carpetas_creadas": carpetas_creadas,
         }])
+        refrescar_escritorio_so(base)
     registrar("carpeta_organizada", carpeta=str(base), movidos=len(movimientos))
 
     resumen_cats = ", ".join(f"{cat} ({n})" for cat, n in sorted(conteo.items()))
@@ -521,6 +604,15 @@ def deshacer_ultimo_cambio(ctx) -> str:
             except OSError:
                 pass
         _guardar_pila(pila[:-1])
+        if revertidos or carpetas:
+            rutas_ref = (
+                [Path(m["desde"]).parent for m in movs]
+                + [Path(m["hacia"]).parent for m in movs]
+                + [Path(c).parent for c in carpetas]
+            )
+            for cand_ref in rutas_ref:
+                if refrescar_escritorio_so(cand_ref):
+                    break
         registrar("deshacer_lote", cantidad=revertidos)
         return f"Revertido: {revertidos} elementos devueltos a su ubicación original."
 
@@ -537,5 +629,6 @@ def deshacer_ultimo_cambio(ctx) -> str:
     except OSError as e:
         return f"No se pudo deshacer: {e}"
     _guardar_pila(pila[:-1])
+    refrescar_escritorio_so(original.parent)
     registrar("deshacer", ruta=str(original))
     return f"Revertido: {original}"

@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import math
+import re
 import time
 import urllib.parse
 
+from ..escritorio import accesibilidad as _acc_mod
 from ..escritorio import accion as _accion_mod
 from ..escritorio.accesibilidad import (
     ElementoUI,
@@ -58,7 +60,31 @@ def _ventana_coincide(tabla: TablaElementos | None, ventana: str) -> bool:
     if not ventana or not ventana.strip():
         return True
     v = _normalizar(ventana)
+    if v == "navegador":
+        return es_ventana_navegador(tabla)
     return v in _normalizar(f"{tabla.ventana_titulo} {tabla.proceso}")
+
+
+_RE_ORDINAL_WEB = re.compile(
+    r"^(?:el\s+|la\s+)?(?:primer|primero|primera|1er|1ro|1ra|segundo|segunda|2do|2da|"
+    r"tercer|tercero|tercera|3er|3ro|3ra|cuarto|cuarta|4to|4ta|quinto|quinta|5to|5ta)\s+"
+    r"(?:video|resultado|resultados|enlace|articulo|noticia|cancion)\b"
+)
+
+
+def _asegurar_navegador_en_frente() -> TablaElementos | None:
+    """Garantiza que una ventana de navegador tenga el foco antes de enviar atajos de teclado."""
+    es_real = getattr(inspeccionar_ventana, "__module__", "").endswith("accesibilidad")
+    t = inspeccionar_ventana()
+    if es_ventana_navegador(t) and (not es_real or ventana_esta_en_frente("navegador")):
+        return t
+    if _enfocar_ventana_so("navegador"):
+        time.sleep(0.12)
+        _accion_mod.FRENO.verificar()
+        t = inspeccionar_ventana()
+        if es_ventana_navegador(t) and (not es_real or ventana_esta_en_frente("navegador")):
+            return t
+    return None
 
 
 def _resolver_objetivo(objetivo: str, ventana: str = "") -> tuple[ElementoUI | None, TablaElementos]:
@@ -267,9 +293,34 @@ def hacer_clic(
     doble: bool = False,
     ventana: str = "",
 ) -> str:
+    global ULTIMA_TABLA
     try:
         if objetivo and objetivo.strip():
+            es_ordinal_web = bool(_RE_ORDINAL_WEB.match(_normalizar(objetivo)))
+            es_real_uia = getattr(inspeccionar_ventana, "__module__", "").endswith("accesibilidad")
+            es_real_gui = es_real_uia and getattr(clic_elemento, "__module__", "").endswith("accion")
+            if es_ordinal_web and not (ventana or "").strip():
+                if ULTIMA_TABLA is None or not es_ventana_navegador(ULTIMA_TABLA):
+                    tabla_act = inspeccionar_ventana()
+                    if not es_ventana_navegador(tabla_act):
+                        ventana = "navegador"
+                    else:
+                        ULTIMA_TABLA = tabla_act
+                elif es_real_gui and not ventana_esta_en_frente("navegador"):
+                    ventana = "navegador"
+
             el, tabla = _resolver_objetivo(objetivo, ventana=ventana)
+            if el is None and es_ordinal_web and es_ventana_navegador(tabla):
+                pausa_reintento = 0.3 if es_real_uia else 0.01
+                for _ in range(4):
+                    _accion_mod.FRENO.verificar()
+                    time.sleep(pausa_reintento)
+                    _accion_mod.FRENO.verificar()
+                    tabla = inspeccionar_ventana(ventana=ventana)
+                    ULTIMA_TABLA = tabla
+                    el = tabla.buscar(objetivo)
+                    if el is not None:
+                        break
             if el is not None:
                 es_tb_esc = el.nombre.endswith((" (barra de tareas)", " (escritorio)"))
                 _preparar_foco_accion(ventana, es_barra_o_escritorio=es_tb_esc)
@@ -769,7 +820,7 @@ def _esta_en_sitio(tabla: TablaElementos, clave_sitio: str, dominio_sitio: str, 
     "Usa el navegador de forma visible como una persona: enfoca o abre el navegador, mueve el ratón "
     "hasta la barra de búsqueda de la página (YouTube, Google, Wikipedia, etc.) o la barra de direcciones, "
     "hace clic, escribe la consulta y pulsa Enter, devolviendo la lista actualizada #1..#N de resultados "
-    "sin necesitar capturas lentas.",
+    "sin necesitar capturas lentas. Si se indica `abrir_resultado` >= 1, abre directamente ese resultado.",
     {
         "consulta": {
             "type": "string",
@@ -779,10 +830,14 @@ def _esta_en_sitio(tabla: TablaElementos, clave_sitio: str, dominio_sitio: str, 
             "type": "string",
             "description": "Sitio donde buscar (ej. 'youtube', 'google', 'wikipedia', 'github', 'amazon' o un dominio). Vacío = buscar en la página actual o buscador predeterminado.",
         },
+        "abrir_resultado": {
+            "type": "integer",
+            "description": "Si el usuario pidió abrir/reproducir directamente un resultado (ej. 'busca X en YouTube y abre el primer video'), pasa 1 para el primero, 2 para el segundo, etc. (0 = solo mostrar resultados).",
+        },
     },
     ["consulta"],
 )
-def buscar_en_navegador(ctx, consulta: str, sitio: str = "") -> str:
+def buscar_en_navegador(ctx, consulta: str, sitio: str = "", abrir_resultado: int = 0) -> str:
     global ULTIMA_TABLA
     consulta = (consulta or "").strip()
     if not consulta:
@@ -793,6 +848,83 @@ def buscar_en_navegador(ctx, consulta: str, sitio: str = "") -> str:
         sitio_norm = _normalizar(sitio)
         clave_sitio, dominio_sitio, url_inicio, plantilla_fallback = _resolver_sitio_web(sitio)
         es_buscador_generico = sitio_norm in ("", "google", "web", "internet", "navegador")
+        abrir_idx = max(0, int(abrir_resultado or 0))
+        es_real_uia = getattr(inspeccionar_ventana, "__module__", "").endswith("accesibilidad")
+
+        def _construir_url_directa() -> str:
+            if plantilla_fallback:
+                return plantilla_fallback.format(q=urllib.parse.quote_plus(consulta))
+            if dominio_sitio and not es_buscador_generico:
+                return (
+                    "https://www.google.com/search?q="
+                    + urllib.parse.quote_plus(f"{consulta} site:{dominio_sitio}")
+                )
+            return "https://www.google.com/search?q=" + urllib.parse.quote_plus(consulta)
+
+        def _esperar_resultados_y_abrir() -> tuple[TablaElementos, str]:
+            global ULTIMA_TABLA
+            tabla_res = inspeccionar_ventana()
+            debe_sondear = clave_sitio == "youtube" or abrir_idx >= 1
+            if debe_sondear and es_ventana_navegador(tabla_res):
+                encontrado = (
+                    (tabla_res.buscar("primer video") if clave_sitio == "youtube" else None)
+                    or tabla_res.buscar("primer resultado")
+                )
+                if encontrado is None:
+                    max_sondeos = 7 if es_real_uia else 1
+                    pausa_sondeo = 0.25 if es_real_uia else 0.05
+                    for _ in range(max_sondeos):
+                        _accion_mod.FRENO.verificar()
+                        time.sleep(pausa_sondeo)
+                        _accion_mod.FRENO.verificar()
+                        tabla_res = inspeccionar_ventana()
+                        encontrado = (
+                            (tabla_res.buscar("primer video") if clave_sitio == "youtube" else None)
+                            or tabla_res.buscar("primer resultado")
+                        )
+                        if encontrado is not None:
+                            break
+            ULTIMA_TABLA = tabla_res
+            nota_abierto = ""
+            if abrir_idx >= 1:
+                mapa_ord = {1: "primer", 2: "segundo", 3: "tercer", 4: "cuarto", 5: "quinto"}
+                ord_txt = mapa_ord.get(abrir_idx, str(abrir_idx))
+                sust = "video" if clave_sitio == "youtube" else "resultado"
+                el_abrir = tabla_res.buscar(f"{ord_txt} {sust}")
+                if el_abrir is None and sust == "video":
+                    el_abrir = tabla_res.buscar(f"{ord_txt} resultado")
+                if el_abrir is not None:
+                    _accion_mod.FRENO.verificar()
+                    clic_elemento(el_abrir)
+                    time.sleep(0.25)
+                    _accion_mod.FRENO.verificar()
+                    tabla_post = inspeccionar_ventana()
+                    ULTIMA_TABLA = tabla_post
+                    tabla_res = tabla_post
+                    nota_abierto = f' Abierto #{el_abrir.id} "{el_abrir.nombre}".'
+            return tabla_res, nota_abierto
+
+        def _ejecutar_fallback_url_directa() -> str:
+            _accion_mod.FRENO.verificar()
+            url_directa = _construir_url_directa()
+            res_fb = sistema.abrir(ctx, url_directa)
+            if isinstance(res_fb, str) and res_fb.startswith(("BLOQUEADO", "URL inválida", "Falta ")):
+                return res_fb
+            _accion_mod.FRENO.verificar()
+            time.sleep(0.6)
+            _accion_mod.FRENO.verificar()
+            _enfocar_ventana_so("navegador")
+            tabla_fb, nota_abierto = _esperar_resultados_y_abrir()
+            registrar(
+                "pantalla_buscar_web",
+                sitio=sitio_norm[:40],
+                longitud=len(consulta),
+                elementos=len(tabla_fb.elementos),
+                via="url_directa_fallback",
+                abrir_resultado=abrir_idx,
+            )
+            sufijo_fb = f" en {sitio.strip()}." if sitio and sitio.strip() else "."
+            return f'Búsqueda realizada: "{consulta}"{sufijo_fb}{nota_abierto}\n{tabla_fb.formatear(limite=35)}'
 
         # Paso 1: Enfocar navegador existente o abrir página de inicio del sitio
         abrio_nuevo = False
@@ -830,39 +962,9 @@ def buscar_en_navegador(ctx, consulta: str, sitio: str = "") -> str:
                     if time.monotonic() >= limite_apertura:
                         break
 
-        # Guardia crítica: nunca pulsar Ctrl+L ni escribir en ventanas que no sean navegador (p. ej. explorer.exe / SearchHost)
+        # Guardia crítica: nunca pulsar Ctrl+L ni escribir en ventanas que no sean navegador (p. ej. explorer.exe / Antigravity)
         if not es_ventana_navegador(tabla):
-            _accion_mod.FRENO.verificar()
-            if plantilla_fallback:
-                url_directa = plantilla_fallback.format(q=urllib.parse.quote_plus(consulta))
-            elif dominio_sitio and not es_buscador_generico:
-                url_directa = (
-                    "https://www.google.com/search?q="
-                    + urllib.parse.quote_plus(f"{consulta} site:{dominio_sitio}")
-                )
-            else:
-                url_directa = (
-                    "https://www.google.com/search?q="
-                    + urllib.parse.quote_plus(consulta)
-                )
-            res_fb = sistema.abrir(ctx, url_directa)
-            if isinstance(res_fb, str) and res_fb.startswith(("BLOQUEADO", "URL inválida", "Falta ")):
-                return res_fb
-            _accion_mod.FRENO.verificar()
-            time.sleep(0.6)
-            _accion_mod.FRENO.verificar()
-            _enfocar_ventana_so("navegador")
-            tabla_final = inspeccionar_ventana()
-            ULTIMA_TABLA = tabla_final
-            registrar(
-                "pantalla_buscar_web",
-                sitio=sitio_norm[:40],
-                longitud=len(consulta),
-                elementos=len(tabla_final.elementos),
-                via="url_directa_fallback",
-            )
-            sufijo = f" en {sitio.strip()}." if sitio and sitio.strip() else "."
-            return f'Búsqueda realizada: "{consulta}"{sufijo}\n{tabla_final.formatear(limite=35)}'
+            return _ejecutar_fallback_url_directa()
 
         # Paso 2: Si se pidió un sitio concreto y no estamos aún en él, navegar primero por omnibox
         titulo_norm = _normalizar(tabla.ventana_titulo)
@@ -885,8 +987,12 @@ def buscar_en_navegador(ctx, consulta: str, sitio: str = "") -> str:
             if omni_actual is not None and tipo_omni == "omnibox":
                 escribir_texto(dominio_sitio, el=omni_actual, limpiar=True, enter=True)
             else:
+                if _asegurar_navegador_en_frente() is None:
+                    return _ejecutar_fallback_url_directa()
                 presionar_combinacion("ctrl+l")
                 time.sleep(0.06)
+                if es_real_uia and not ventana_esta_en_frente("navegador"):
+                    return _ejecutar_fallback_url_directa()
                 escribir_texto(dominio_sitio, limpiar=False, enter=True)
 
             campo_pag: ElementoUI | None = None
@@ -922,8 +1028,12 @@ def buscar_en_navegador(ctx, consulta: str, sitio: str = "") -> str:
                 if omni_fb is not None and tipo_fb == "omnibox":
                     escribir_texto(texto_fb, el=omni_fb, limpiar=True, enter=True)
                 else:
+                    if _asegurar_navegador_en_frente() is None:
+                        return _ejecutar_fallback_url_directa()
                     presionar_combinacion("ctrl+l")
                     time.sleep(0.06)
+                    if es_real_uia and not ventana_esta_en_frente("navegador"):
+                        return _ejecutar_fallback_url_directa()
                     escribir_texto(texto_fb, limpiar=False, enter=True)
                 busqueda_enviada = True
 
@@ -940,8 +1050,12 @@ def buscar_en_navegador(ctx, consulta: str, sitio: str = "") -> str:
             if campo is not None:
                 escribir_texto(consulta, el=campo, limpiar=True, enter=True)
             else:
+                if _asegurar_navegador_en_frente() is None:
+                    return _ejecutar_fallback_url_directa()
                 presionar_combinacion("ctrl+l")
                 time.sleep(0.06)
+                if es_real_uia and not ventana_esta_en_frente("navegador"):
+                    return _ejecutar_fallback_url_directa()
                 if plantilla_fallback and not es_buscador_generico:
                     texto_destino = plantilla_fallback.format(q=urllib.parse.quote_plus(consulta))
                 elif dominio_sitio and not es_buscador_generico:
@@ -950,20 +1064,20 @@ def buscar_en_navegador(ctx, consulta: str, sitio: str = "") -> str:
                     texto_destino = consulta
                 escribir_texto(texto_destino, limpiar=False, enter=True)
 
-        # Paso 4: Actualizar la tabla UIA #1..#N sin capturas lentas
+        # Paso 4: Actualizar la tabla UIA #1..#N (sondeando SPA en YouTube/abrir_resultado)
         _accion_mod.FRENO.verificar()
         time.sleep(0.55)
         _accion_mod.FRENO.verificar()
-        tabla_final = inspeccionar_ventana()
-        ULTIMA_TABLA = tabla_final
+        tabla_final, nota_abierto = _esperar_resultados_y_abrir()
         registrar(
             "pantalla_buscar_web",
             sitio=sitio_norm[:40],
             longitud=len(consulta),
             elementos=len(tabla_final.elementos),
+            abrir_resultado=abrir_idx,
         )
         sufijo = f" en {sitio.strip()}." if sitio and sitio.strip() else "."
-        return f'Búsqueda realizada: "{consulta}"{sufijo}\n{tabla_final.formatear(limite=35)}'
+        return f'Búsqueda realizada: "{consulta}"{sufijo}{nota_abierto}\n{tabla_final.formatear(limite=35)}'
     except (AccionAbortada, ValueError, TypeError, RuntimeError) as e:
         return str(e)
 
@@ -993,9 +1107,176 @@ _COLORES_PAINT: dict[str, tuple[str, ...]] = {
     "gris": ("Gray", "Gris", "Gray-50%", "Gray-25%", "Black", "Negro"),
     "black": ("Black", "Negro"),
     "negro": ("Black", "Negro"),
+    "white": ("White", "Blanco"),
+    "blanco": ("White", "Blanco"),
+    "brown": ("Brown", "Marrón", "Marron", "Dark red", "Rojo oscuro"),
+    "marron": ("Brown", "Marrón", "Marron", "Dark red", "Rojo oscuro"),
+    "cafe": ("Brown", "Marrón", "Marron", "Dark red", "Rojo oscuro"),
+    "pink": ("Rose", "Rosa", "Pink", "Red", "Rojo"),
+    "rosa": ("Rose", "Rosa", "Pink", "Red", "Rojo"),
+    "rose": ("Rose", "Rosa", "Pink", "Red", "Rojo"),
+    "lime": ("Lime", "Lima", "Green", "Verde"),
+    "lima": ("Lime", "Lima", "Green", "Verde"),
+    "celeste": ("Light turquoise", "Turquoise", "Turquesa", "Blue", "Azul"),
+    "azul claro": ("Light turquoise", "Turquoise", "Turquesa", "Blue", "Azul"),
 }
 
 _PALETA_DEFECTO_PAINT: tuple[str, ...] = ("Indigo", "Green", "Orange", "Purple", "Turquoise", "Dark red")
+
+_FORMAS_PAINT: dict[str, tuple[str, ...]] = {
+    "estrella": ("Five-point star", "Estrella de cinco puntas", "Four-point star", "Six-point star"),
+    "estrella de 5 puntas": ("Five-point star", "Estrella de cinco puntas", "Four-point star", "Six-point star"),
+    "estrella de cinco puntas": ("Five-point star", "Estrella de cinco puntas"),
+    "five-point star": ("Five-point star", "Estrella de cinco puntas"),
+    "star": ("Five-point star", "Estrella de cinco puntas", "Four-point star", "Six-point star"),
+    "estrella de 4 puntas": ("Four-point star", "Estrella de cuatro puntas", "Five-point star"),
+    "estrella de cuatro puntas": ("Four-point star", "Estrella de cuatro puntas", "Five-point star"),
+    "four-point star": ("Four-point star", "Estrella de cuatro puntas"),
+    "estrella de 6 puntas": ("Six-point star", "Estrella de seis puntas", "Five-point star"),
+    "estrella de seis puntas": ("Six-point star", "Estrella de seis puntas", "Five-point star"),
+    "six-point star": ("Six-point star", "Estrella de seis puntas"),
+    "corazon": ("Heart", "Corazón"),
+    "heart": ("Heart", "Corazón"),
+    "circulo": ("Oval", "Óvalo", "Elipse"),
+    "circle": ("Oval", "Óvalo", "Elipse"),
+    "ovalo": ("Oval", "Óvalo", "Elipse"),
+    "oval": ("Oval", "Óvalo", "Elipse"),
+    "elipse": ("Oval", "Óvalo", "Elipse"),
+    "rectangulo": ("Rectangle", "Rectángulo"),
+    "cuadrado": ("Rectangle", "Rectángulo"),
+    "rectangle": ("Rectangle", "Rectángulo"),
+    "square": ("Rectangle", "Rectángulo"),
+    "rectangulo redondeado": ("Rounded rectangle", "Rectángulo redondeado"),
+    "rounded rectangle": ("Rounded rectangle", "Rectángulo redondeado"),
+    "triangulo": ("Triangle", "Triángulo"),
+    "triangle": ("Triangle", "Triángulo"),
+    "triangulo rectangulo": ("Right triangle", "Triángulo rectángulo", "Triangle", "Triángulo"),
+    "right triangle": ("Right triangle", "Triángulo rectángulo"),
+    "rombo": ("Diamond", "Rombo"),
+    "diamante": ("Diamond", "Rombo"),
+    "diamond": ("Diamond", "Rombo"),
+    "pentagono": ("Pentagon", "Pentágono"),
+    "pentagon": ("Pentagon", "Pentágono"),
+    "hexagono": ("Hexagon", "Hexágono"),
+    "hexagon": ("Hexagon", "Hexágono"),
+    "flecha": ("Right arrow", "Flecha derecha"),
+    "flecha derecha": ("Right arrow", "Flecha derecha"),
+    "right arrow": ("Right arrow", "Flecha derecha"),
+    "flecha izquierda": ("Left arrow", "Flecha izquierda"),
+    "left arrow": ("Left arrow", "Flecha izquierda"),
+    "flecha arriba": ("Up arrow", "Flecha arriba"),
+    "up arrow": ("Up arrow", "Flecha arriba"),
+    "flecha abajo": ("Down arrow", "Flecha abajo"),
+    "down arrow": ("Down arrow", "Flecha abajo"),
+    "nube": ("Cloud callout", "Llamada de nube"),
+    "cloud": ("Cloud callout", "Llamada de nube"),
+    "cloud callout": ("Cloud callout", "Llamada de nube"),
+    "rayo": ("Lightning", "Rayo"),
+    "lightning": ("Lightning", "Rayo"),
+    "linea": ("Line", "Línea"),
+    "line": ("Line", "Línea"),
+    "curva": ("Curve", "Curva"),
+    "curve": ("Curve", "Curva"),
+}
+
+
+def _resolver_forma_paint(figura: str) -> tuple[str, ...]:
+    """Mapea un nombre de figura en español o inglés a los botones nativos de Formas de Paint."""
+    norm = _normalizar(figura)
+    for pref in ("una ", "un ", "la ", "el "):
+        if norm.startswith(pref):
+            norm = norm[len(pref):].strip()
+    if norm in _FORMAS_PAINT:
+        return _FORMAS_PAINT[norm]
+    for clave in sorted(_FORMAS_PAINT, key=len, reverse=True):
+        if clave in norm:
+            return _FORMAS_PAINT[clave]
+    return (figura.strip(),)
+
+
+def _normalizar_fuente_texto_paint(
+    ly: int,
+    tx1: int,
+    ty1: int,
+    tx2: int,
+    ty2: int,
+    tamano: int = 14,
+) -> bool:
+    """Detecta el control de tamaño de fuente en la barra flotante de Texto de Paint y lo ajusta."""
+    fn_proc = getattr(_acc_mod, "inspeccionar_controles_proceso_win", None)
+    es_real_uia = getattr(inspeccionar_ventana, "__module__", "").endswith("accesibilidad")
+    fn_proc_es_real = callable(fn_proc) and getattr(fn_proc, "__module__", "").endswith("accesibilidad")
+    if callable(fn_proc) and (es_real_uia or not fn_proc_es_real):
+        controles = fn_proc("Paint") or []
+    else:
+        controles = list(inspeccionar_ventana("Paint").elementos.values())
+
+    el_size: ElementoUI | None = None
+    roles_tamano = ("campo de texto", "lista desplegable")
+    claves_tamano = ("font size", "fontsize", "tamano de fuente", "tamano", "size")
+
+    for el in controles:
+        if _normalizar(el.rol) not in roles_tamano:
+            continue
+        nom_norm = _normalizar(el.nombre)
+        if "zoom" in nom_norm:
+            continue
+        if any(k in nom_norm for k in claves_tamano):
+            el_size = el
+            break
+
+    if el_size is None:
+        for el in controles:
+            if _normalizar(el.rol) not in roles_tamano:
+                continue
+            nom_norm = _normalizar(el.nombre)
+            if "zoom" in nom_norm:
+                continue
+            _, ey, ew, _ = el.rect
+            if 0 <= ey <= ly + 95 and 30 <= ew <= 125:
+                val_s = (el.valor or "").strip()
+                nom_s = (el.nombre or "").strip()
+                if val_s.isdigit() or nom_s.isdigit():
+                    el_size = el
+                    break
+
+    if el_size is None:
+        return False
+
+    val_actual: int | None = None
+    for cand_num in ((el_size.valor or "").strip(), (el_size.nombre or "").strip()):
+        if cand_num.isdigit():
+            val_actual = int(cand_num)
+            break
+
+    if val_actual is None or not (11 <= val_actual <= 18):
+        _accion_mod.FRENO.verificar()
+        fx, fy = el_size.centro()
+        clic_punto(fx, fy)
+        time.sleep(0.06)
+        _accion_mod.FRENO.verificar()
+        presionar_combinacion("ctrl+a")
+        time.sleep(0.03)
+        _accion_mod.FRENO.verificar()
+        escribir_texto(str(int(tamano)), enter=True)
+        time.sleep(0.08)
+
+    for el in controles:
+        if _normalizar(el.rol) != "boton":
+            continue
+        if abs(el.rect[1] - el_size.rect[1]) > 35:
+            continue
+        nom_norm = _normalizar(el.nombre)
+        if nom_norm in ("center", "centrar", "center text", "centrar texto"):
+            _accion_mod.FRENO.verificar()
+            clic_elemento(el)
+            time.sleep(0.04)
+            break
+
+    _accion_mod.FRENO.verificar()
+    clic_punto((tx1 + tx2) // 2, (ty1 + ty2) // 2)
+    time.sleep(0.05)
+    return True
 
 
 def _buscar_herr_paint(tabla_p: TablaElementos, *candidatos: str) -> ElementoUI | None:
@@ -1121,6 +1402,31 @@ def crear_mapa_mental_paint(
             time.sleep(0.05)
             return True
 
+        def _fijar_objeto_paint() -> None:
+            """Fija/rasteriza cualquier forma o cuadro de texto activo cambiando a Lápiz/Pinceles."""
+            _clic_herr_paint("Pencil", "Lápiz", "Brushes", "Pinceles")
+
+        def _dibujar_caja_paint(
+            x1: int,
+            y1: int,
+            x2: int,
+            y2: int,
+            col_aliases: tuple[str, ...],
+            doble_borde: bool = False,
+        ) -> None:
+            _fijar_objeto_paint()
+            _clic_herr_paint(*col_aliases)
+            _clic_herr_paint("Rounded rectangle", "Rectángulo redondeado", "Rectangle", "Rectángulo")
+            _accion_mod.FRENO.verificar()
+            arrastrar_punto(x1, y1, x2, y2, pasos=10)
+            _fijar_objeto_paint()
+            if doble_borde:
+                _clic_herr_paint(*col_aliases)
+                _clic_herr_paint("Rounded rectangle", "Rectángulo redondeado", "Rectangle", "Rectángulo")
+                _accion_mod.FRENO.verificar()
+                arrastrar_punto(x1 - 7, y1 - 7, x2 + 7, y2 + 7, pasos=10)
+                _fijar_objeto_paint()
+
         if limpiar_antes:
             _accion_mod.FRENO.verificar()
             clic_punto(lx + lw // 2, ly + lh // 2)
@@ -1175,7 +1481,7 @@ def crear_mapa_mental_paint(
                 "rect": (bx1, by1, bx2, by2),
             })
 
-        # 1) Líneas conectoras con herramienta nativa Line
+        # 1) Líneas conectoras con herramienta nativa Line (fijando cada línea antes de la siguiente)
         _clic_herr_paint("Line", "Línea")
         _clic_herr_paint("Gray", "Gris", "Black", "Negro")
         for ng in nodos_geo:
@@ -1197,32 +1503,16 @@ def crear_mapa_mental_paint(
             ey = round(ng["ny"] - uy * (t_b + 2))
             _accion_mod.FRENO.verificar()
             arrastrar_punto(sx, sy, ex, ey, pasos=10)
+            _fijar_objeto_paint()
             _clic_herr_paint("Line", "Línea")
 
-        # 2) Cajas de nodos con Rounded rectangle y paleta de colores
-        _clic_herr_paint("Rounded rectangle", "Rectángulo redondeado", "Rectangle", "Rectángulo")
-        _clic_herr_paint("Red", "Rojo")
-        _accion_mod.FRENO.verificar()
-        arrastrar_punto(cx1, cy1, cx2, cy2, pasos=10)
-        _clic_herr_paint("Red", "Rojo")
-        _accion_mod.FRENO.verificar()
-        arrastrar_punto(cx1 - 4, cy1 - 4, cx2 + 4, cy2 + 4, pasos=10)
-        _clic_herr_paint("Red", "Rojo")
-
+        # 2) Cajas de nodos con Rounded rectangle (fijando cada caja para no recolorear ni arrastrar manejadores)
+        _dibujar_caja_paint(cx1, cy1, cx2, cy2, ("Red", "Rojo"), doble_borde=True)
         for ng in nodos_geo:
             bx1, by1, bx2, by2 = ng["rect"]
-            col_aliases = ng["col_aliases"]
-            _clic_herr_paint(*col_aliases)
-            _accion_mod.FRENO.verificar()
-            arrastrar_punto(bx1, by1, bx2, by2, pasos=10)
-            _clic_herr_paint(*col_aliases)
-            if ng["destacado"]:
-                _accion_mod.FRENO.verificar()
-                arrastrar_punto(bx1 - 4, by1 - 4, bx2 + 4, by2 + 4, pasos=10)
-                _clic_herr_paint(*col_aliases)
+            _dibujar_caja_paint(bx1, by1, bx2, by2, ng["col_aliases"], doble_borde=bool(ng["destacado"]))
 
-        # 3) Etiquetas nítidas con herramienta nativa Text ('A')
-        _clic_herr_paint("Text", "Texto")
+        # 3) Etiquetas nítidas con herramienta nativa Text ('A'), normalizando tamaño de fuente y fijando cada cuadro
         cajas_texto: list[tuple[str, int, int, int, int, tuple[str, ...]]] = [
             (tema_limpio, cx1, cy1, cx2, cy2, ("Red", "Rojo")),
         ]
@@ -1230,18 +1520,178 @@ def crear_mapa_mental_paint(
             bx1, by1, bx2, by2 = ng["rect"]
             cajas_texto.append((ng["titulo"], bx1, by1, bx2, by2, ng["col_aliases"]))
 
-        for texto_nodo, x1, y1, x2, y2, col_aliases in cajas_texto:
+        for idx_txt, (texto_nodo, x1, y1, x2, y2, col_aliases) in enumerate(cajas_texto):
             _accion_mod.FRENO.verificar()
+            _fijar_objeto_paint()
             _clic_herr_paint(*col_aliases)
-            arrastrar_punto(x1 + 10, y1 + 14, x2 - 10, y2 - 8, pasos=6)
-            time.sleep(0.08)
-            escribir_texto(str(texto_nodo).strip()[:34], enter=False)
-            time.sleep(0.05)
             _clic_herr_paint("Text", "Texto")
+            tx1, ty1, tx2, ty2 = x1 + 8, y1 + 12, x2 - 8, y2 - 8
+            arrastrar_punto(tx1, ty1, tx2, ty2, pasos=6)
+            time.sleep(0.10)
+            if idx_txt == 0:
+                _normalizar_fuente_texto_paint(ly, tx1, ty1, tx2, ty2, tamano=14)
+            escribir_texto(str(texto_nodo).strip()[:32], enter=False)
+            time.sleep(0.06)
+            _fijar_objeto_paint()
 
         # 4) Dejar Paint listo en modo pincel/lápiz (nunca en Select ni Text)
         _clic_herr_paint("Brushes", "Pinceles", "Pencil", "Lápiz")
         registrar("paint_mapa_mental", nodos=len(ramas))
         return f'Mapa mental "{tema_limpio}" creado en Paint con {len(ramas)} ramas usando formas, colores y texto.'
+    except (AccionAbortada, ValueError, TypeError, RuntimeError) as e:
+        return str(e)
+
+
+@herramienta(
+    "dibujar_figura_paint",
+    "Dibuja una figura geométrica o icono limpio en Microsoft Paint usando sus herramientas nativas "
+    "de Formas (estrella, corazón, círculo/óvalo, rectángulo, triángulo, flecha, nube, rayo, línea, etc.), "
+    "paleta de Colores y relleno opcional con el bote de pintura (Fill) en el orden exacto.",
+    {
+        "figura": {
+            "type": "string",
+            "description": "Nombre de la forma en español o inglés (ej. 'estrella', 'corazon', 'circulo', 'rectangulo', 'triangulo', 'flecha derecha', 'nube', 'rayo', 'linea').",
+        },
+        "color": {
+            "type": "string",
+            "description": "Color del borde/línea (por defecto 'Black', ej. 'negro', 'rojo', 'azul', 'amarillo', 'verde').",
+        },
+        "color_relleno": {
+            "type": "string",
+            "description": "Color opcional para rellenar el interior con la herramienta nativa Fill (ej. 'amarillo', 'Yellow', 'rojo', 'verde', 'azul').",
+        },
+        "x1": {"type": "integer", "description": "Coordenada X inicial opcional en escala 0..1000."},
+        "y1": {"type": "integer", "description": "Coordenada Y inicial opcional en escala 0..1000."},
+        "x2": {"type": "integer", "description": "Coordenada X final opcional en escala 0..1000."},
+        "y2": {"type": "integer", "description": "Coordenada Y final opcional en escala 0..1000."},
+        "limpiar_antes": {
+            "type": "boolean",
+            "description": "Si es true, limpia el lienzo antes de dibujar (por defecto false).",
+        },
+    },
+    ["figura"],
+)
+def dibujar_figura_paint(
+    ctx,
+    figura: str,
+    color: str = "",
+    color_relleno: str = "",
+    x1: int | None = None,
+    y1: int | None = None,
+    x2: int | None = None,
+    y2: int | None = None,
+    limpiar_antes: bool = False,
+) -> str:
+    global ULTIMA_TABLA
+    figura_limpia = (figura or "").strip()
+    if not figura_limpia:
+        return "Indica la `figura` que quieres dibujar en Paint (ej. 'estrella', 'corazon', 'circulo')."
+
+    try:
+        _accion_mod.FRENO.verificar()
+        if not _enfocar_ventana_so("Paint"):
+            sistema.abrir_aplicacion(ctx, "Paint")
+            time.sleep(0.8)
+            _accion_mod.FRENO.verificar()
+            _enfocar_ventana_so("Paint")
+
+        tabla_p = inspeccionar_ventana("Paint")
+        ULTIMA_TABLA = tabla_p
+
+        rect_lienzo, _ = inspeccionar_lienzo_paint()
+        if not rect_lienzo or rect_lienzo[0] < 0 or rect_lienzo[1] < 0:
+            time.sleep(0.15)
+            tabla_p = inspeccionar_ventana("Paint")
+            ULTIMA_TABLA = tabla_p
+            rect_lienzo, _ = inspeccionar_lienzo_paint()
+        if (
+            rect_lienzo
+            and rect_lienzo[0] >= 0
+            and rect_lienzo[1] >= 0
+            and rect_lienzo[2] >= 300
+            and rect_lienzo[3] >= 240
+        ):
+            lx, ly, lw, lh = rect_lienzo
+        else:
+            lx, ly, lw, lh = (260, 210, 1380, 720)
+
+        def _clic_herr_paint(*candidatos: str) -> bool:
+            el = _buscar_herr_paint(tabla_p, *candidatos)
+            if el is None:
+                return False
+            _accion_mod.FRENO.verificar()
+            clic_elemento(el)
+            time.sleep(0.05)
+            return True
+
+        if limpiar_antes:
+            _accion_mod.FRENO.verificar()
+            clic_punto(lx + lw // 2, ly + lh // 2)
+            presionar_combinacion("ctrl+a")
+            time.sleep(0.05)
+            presionar_combinacion("delete")
+            time.sleep(0.06)
+
+        # 1) Fijar cualquier selección o forma activa antes de elegir color/forma
+        _clic_herr_paint("Pencil", "Lápiz", "Brushes", "Pinceles")
+
+        margen = 15
+        min_x, max_x = lx + margen, lx + lw - margen
+        min_y, max_y = ly + margen, ly + lh - margen
+        if x1 is not None and y1 is not None and x2 is not None and y2 is not None:
+            ax1, ay1 = _a_pantalla(x1, y1)
+            ax2, ay2 = _a_pantalla(x2, y2)
+            px1 = max(min_x, min(max_x, ax1))
+            py1 = max(min_y, min(max_y, ay1))
+            px2 = max(min_x, min(max_x, ax2))
+            py2 = max(min_y, min(max_y, ay2))
+        else:
+            lado = max(80, round(min(lw, lh) * 0.45))
+            cx = lx + lw // 2
+            cy = ly + lh // 2
+            px1 = max(min_x, cx - lado // 2)
+            py1 = max(min_y, cy - lado // 2)
+            px2 = min(max_x, cx + lado // 2)
+            py2 = min(max_y, cy + lado // 2)
+
+        # 2) Color de borde -> herramienta de Forma -> arrastrar -> fijar inmediatamente
+        color_borde = (color or "").strip() or "Black"
+        borde_aliases = _COLORES_PAINT.get(_normalizar(color_borde), (color_borde, "Black", "Negro"))
+        forma_aliases = _resolver_forma_paint(figura_limpia)
+
+        _clic_herr_paint(*borde_aliases)
+        if not _clic_herr_paint(*forma_aliases):
+            return (
+                f'No encontré la forma "{figura_limpia}" en la barra de Paint. '
+                "Usa ver_pantalla para revisar las formas disponibles."
+            )
+        _accion_mod.FRENO.verificar()
+        arrastrar_punto(px1, py1, px2, py2, pasos=14)
+        _clic_herr_paint("Pencil", "Lápiz", "Brushes", "Pinceles")
+
+        # 3) Relleno opcional con herramienta nativa Fill -> color de relleno -> clic en centro -> salir de Fill
+        relleno_limpio = (color_relleno or "").strip()
+        es_linea = _normalizar(figura_limpia) in ("linea", "line", "curva", "curve")
+        rellenado = False
+        if relleno_limpio and not es_linea:
+            relleno_aliases = _COLORES_PAINT.get(_normalizar(relleno_limpio), (relleno_limpio,))
+            if _clic_herr_paint("Fill", "Relleno", "Relleno con color", "Fill with color"):
+                _clic_herr_paint(*relleno_aliases)
+                _accion_mod.FRENO.verificar()
+                clic_punto((px1 + px2) // 2, (py1 + py2) // 2)
+                time.sleep(0.05)
+                rellenado = True
+                _clic_herr_paint("Brushes", "Pinceles", "Pencil", "Lápiz")
+
+        registrar(
+            "paint_dibujar_figura",
+            figura=figura_limpia[:40],
+            color=color_borde[:30],
+            color_relleno=relleno_limpio[:30],
+            rellenado=rellenado,
+        )
+        if rellenado:
+            return f'Figura "{figura_limpia}" dibujada en Paint con borde {color_borde} y rellena de {relleno_limpio}.'
+        return f'Figura "{figura_limpia}" dibujada en Paint con color {color_borde}.'
     except (AccionAbortada, ValueError, TypeError, RuntimeError) as e:
         return str(e)

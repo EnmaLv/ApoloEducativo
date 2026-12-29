@@ -51,7 +51,7 @@ HOME = Path(TMP)
 
 
 class RegistroHerramientasFase2Tests(unittest.TestCase):
-    def test_27_herramientas_registradas_incluyendo_drive_visible(self):
+    def test_28_herramientas_registradas_incluyendo_drive_visible(self):
         herramientas.cargar()
         esperadas = {
             # archivos (8)
@@ -71,7 +71,7 @@ class RegistroHerramientasFase2Tests(unittest.TestCase):
             "info_sistema",
             "abrir_aplicacion",
             "abrir",
-            # pantalla (10)
+            # pantalla (11)
             "ver_pantalla",
             "enfocar_ventana",
             "hacer_clic",
@@ -82,11 +82,12 @@ class RegistroHerramientasFase2Tests(unittest.TestCase):
             "mover_raton",
             "buscar_en_navegador",
             "crear_mapa_mental_paint",
+            "dibujar_figura_paint",
             # seguimiento (2)
             "iniciar_seguimiento_en_vivo",
             "detener_seguimiento_en_vivo",
         }
-        self.assertEqual(len(esperadas), 27)
+        self.assertEqual(len(esperadas), 28)
         self.assertTrue(esperadas.issubset(set(REGISTRO.keys())))
         if not hyprland.en_hyprland():
             self.assertEqual(set(REGISTRO.keys()), esperadas)

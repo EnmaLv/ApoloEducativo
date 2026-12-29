@@ -95,7 +95,24 @@ _ALIAS_ROLES_ESTRICTO: dict[str, set[str]] = {
     "slider": {"deslizador"},
 }
 
-_ALIAS_CONTENIDO = {"video", "resultado", "resultados", "tarjeta", "cancion", "noticia", "item", "elemento"}
+_ALIAS_CONTENIDO = {
+    "video",
+    "videos",
+    "resultado",
+    "resultados",
+    "articulo",
+    "articulos",
+    "tarjeta",
+    "cancion",
+    "canciones",
+    "pista",
+    "noticia",
+    "noticias",
+    "post",
+    "publicacion",
+    "item",
+    "elemento",
+}
 
 _ENLACES_NAVEGACION_IGNORAR = frozenset({
     "pagina principal de youtube",
@@ -109,14 +126,60 @@ _ENLACES_NAVEGACION_IGNORAR = frozenset({
     "history",
     "saltar navegacion",
     "skip navigation",
+    "acceder",
     "iniciar sesion",
     "sign in",
+    "log in",
+    "condiciones",
+    "privacidad",
+    "privacy",
+    "terms",
+    "terminos",
+    "ayuda",
+    "help",
+    "sobre google",
+    "about google",
+    "ir al contenido principal",
+    "skip to main content",
+    "ayuda sobre la accesibilidad",
+    "accessibility help",
     "explorar",
     "mas de youtube",
     "biblioteca",
     "tu canal",
     "ver mas tarde",
     "videos que me gustan",
+    "principal",
+    "modo ia",
+    "todo",
+    "imagenes",
+    "videos",
+    "noticias",
+    "videos cortos",
+    "web",
+    "shopping",
+    "libros",
+    "maps",
+    "herramientas",
+    "filtros",
+    "siguiente",
+    "anterior",
+    "probar sin personalizacion",
+})
+
+_TITULOS_POPUP_IGNORAR = frozenset({
+    "popuphost",
+    "recent download history",
+    "historial de descargas recientes",
+    "windows input experience",
+    "experiencia de entrada de windows",
+})
+
+_CLASES_POPUP_IGNORAR = frozenset({
+    "Xaml_WindowedPopupClass",
+    "PopupHost",
+    "tooltips_class32",
+    "SysShadow",
 })
 
 _ALIAS_VENTANAS: dict[str, tuple[str, ...]] = {
@@ -286,35 +349,83 @@ class TablaElementos:
 
         # 2) Palabra de contenido: "primer video", "segundo resultado", "primer elemento"
         if primero_resto in _ALIAS_CONTENIDO:
+            es_contenido_web = primero_resto in {
+                "video",
+                "videos",
+                "resultado",
+                "resultados",
+                "articulo",
+                "articulos",
+                "noticia",
+                "noticias",
+                "cancion",
+                "canciones",
+                "pista",
+                "post",
+                "publicacion",
+            }
             if extras:
                 con_extras = [
                     e for e in ordenados
                     if all(t in _normalizar(e.nombre) for t in extras)
                 ]
+                roles_extras = {"enlace"} if es_contenido_web else {"enlace", "elemento"}
                 enlaces_con_extras = [
-                    e for e in con_extras if _normalizar(e.rol) in {"enlace", "elemento"}
+                    e for e in con_extras if _normalizar(e.rol) in roles_extras
                 ]
-                candidatos = enlaces_con_extras or con_extras
+                candidatos = enlaces_con_extras if es_contenido_web else (enlaces_con_extras or con_extras)
                 return candidatos[indice] if indice < len(candidatos) else None
 
             if primero_resto == "elemento":
                 return ordenados[indice] if indice < len(ordenados) else None
 
-            top_v = self.rect_ventana[1] if self.rect_ventana else 0
-            left_v = self.rect_ventana[0] if self.rect_ventana else 0
-            ancho_v = self.rect_ventana[2] if self.rect_ventana else 0
+            top_v = self.rect_ventana[1] if (self.rect_ventana and self.rect_ventana[1] > -10000) else 0
+            left_v = self.rect_ventana[0] if (self.rect_ventana and self.rect_ventana[0] > -10000) else 0
+            ancho_v = self.rect_ventana[2] if (self.rect_ventana and self.rect_ventana[1] > -10000) else 0
+
+            def _es_nav_ignorar(el: ElementoUI) -> bool:
+                if el.nombre.endswith((" (barra de tareas)", " (escritorio)")):
+                    return True
+                n = _normalizar(el.nombre)
+                if (
+                    n in _ENLACES_NAVEGACION_IGNORAR
+                    or "pagina principal" in n
+                    or "google homepage" in n
+                    or re.fullmatch(r"pagina\s+\d+", n)
+                ):
+                    return True
+                return False
+
+            if es_contenido_web:
+                enlaces_web = [
+                    e for e in ordenados
+                    if _normalizar(e.rol) == "enlace" and len(e.nombre.strip()) >= 3
+                ]
+                enlaces_sin_nav = [e for e in enlaces_web if not _es_nav_ignorar(e)]
+                enlaces_contenido = [
+                    e for e in enlaces_sin_nav
+                    if not (
+                        (self.rect_ventana is not None and (e.rect[1] - top_v) < 135)
+                        or (
+                            ancho_v >= 1100
+                            and (e.rect[0] - left_v) < 225
+                            and e.rect[2] <= 220
+                            and len(e.nombre.strip()) < 24
+                        )
+                    )
+                ]
+                if not enlaces_contenido:
+                    return None
+                enlaces_contenido.sort(key=lambda e: (e.rect[1] // 16, e.rect[0], e.id))
+                descriptivos = [e for e in enlaces_contenido if len(e.nombre.strip()) >= 8]
+                candidatos = descriptivos if len(descriptivos) > indice else enlaces_contenido
+                return candidatos[indice] if indice < len(candidatos) else None
 
             enlaces = [
                 e for e in ordenados
                 if _normalizar(e.rol) in {"enlace", "elemento"} and len(e.nombre.strip()) >= 3
             ]
             if enlaces:
-                def _es_nav_ignorar(el: ElementoUI) -> bool:
-                    if el.nombre.endswith((" (barra de tareas)", " (escritorio)")):
-                        return True
-                    n = _normalizar(el.nombre)
-                    return n in _ENLACES_NAVEGACION_IGNORAR or n.startswith("pagina principal")
-
                 enlaces_sin_nav = [e for e in enlaces if not _es_nav_ignorar(e)]
                 enlaces_contenido = [
                     e for e in enlaces_sin_nav
@@ -522,7 +633,8 @@ def _enumerar_ventanas_win(ventana: str = "") -> list[tuple[int, str, str]]:
     busqueda = _normalizar(ventana)
     objetivos = _ALIAS_VENTANAS.get(busqueda, (busqueda,)) if busqueda else ()
 
-    visibles: list[tuple[int, str, str]] = []
+    principales: list[tuple[int, str, str]] = []
+    secundarias: list[tuple[int, str, str]] = []
     minimizadas: list[tuple[int, str, str]] = []
     WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
 
@@ -533,13 +645,15 @@ def _enumerar_ventanas_win(ventana: str = "") -> list[tuple[int, str, str]]:
         h = ctypes.c_void_p(hwnd_int)
         if not user32.IsWindowVisible(h):
             return True
-        titulo, proceso, _ = _info_hwnd_win(hwnd_int)
+        titulo, proceso, rect_w = _info_hwnd_win(hwnd_int)
         if not titulo and not proceso:
             return True
         if titulo.strip().lower() == "program manager":
             return True
+        if _normalizar(titulo) in _TITULOS_POPUP_IGNORAR:
+            return True
         clase = _clase_hwnd_win(user32, hwnd_int)
-        if clase in ("Shell_TrayWnd", "Shell_SecondaryTrayWnd", "Progman", "WorkerW"):
+        if clase in ("Shell_TrayWnd", "Shell_SecondaryTrayWnd", "Progman", "WorkerW") or clase in _CLASES_POPUP_IGNORAR:
             return True
         pid_w = _pid_hwnd_win(user32, hwnd_int)
         if es_ventana_propia_info(titulo, proceso, pid_w):
@@ -555,12 +669,14 @@ def _enumerar_ventanas_win(ventana: str = "") -> list[tuple[int, str, str]]:
         entrada = (hwnd_int, titulo, proceso)
         if user32.IsIconic(h):
             minimizadas.append(entrada)
+        elif rect_w is None or (rect_w[2] >= 450 and rect_w[3] >= 320):
+            principales.append(entrada)
         else:
-            visibles.append(entrada)
+            secundarias.append(entrada)
         return True
 
     user32.EnumWindows(WNDENUMPROC(_cb), 0)
-    return visibles + minimizadas
+    return principales + secundarias + minimizadas
 
 
 def ventana_activa_es_propia() -> bool:
@@ -687,8 +803,10 @@ def _buscar_hwnd_win(ventana: str) -> int:
                 return True
             if titulo.strip().lower() in ("program manager",):
                 return True
+            if _normalizar(titulo) in _TITULOS_POPUP_IGNORAR:
+                return True
             clase = _clase_hwnd_win(user32, hwnd_int)
-            if clase in ("Shell_TrayWnd", "Shell_SecondaryTrayWnd", "Progman", "WorkerW"):
+            if clase in ("Shell_TrayWnd", "Shell_SecondaryTrayWnd", "Progman", "WorkerW") or clase in _CLASES_POPUP_IGNORAR:
                 return True
             pid_w = _pid_hwnd_win(user32, hwnd_int)
             if es_ventana_propia_info(titulo, proceso, pid_w):
@@ -704,7 +822,8 @@ def _buscar_hwnd_win(ventana: str) -> int:
     busqueda = _normalizar(ventana)
     objetivos = _ALIAS_VENTANAS.get(busqueda, (busqueda,))
 
-    encontrado_visible: list[int] = []
+    encontrado_principal: list[int] = []
+    encontrado_secundario: list[int] = []
     encontrado_minimizado: list[int] = []
 
     WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
@@ -714,8 +833,13 @@ def _buscar_hwnd_win(ventana: str) -> int:
         h = ctypes.c_void_p(hwnd_int)
         if not user32.IsWindowVisible(h):
             return True
-        titulo, proceso, _ = _info_hwnd_win(hwnd_int)
+        titulo, proceso, rect_w = _info_hwnd_win(hwnd_int)
         if not titulo and not proceso:
+            return True
+        if _normalizar(titulo) in _TITULOS_POPUP_IGNORAR:
+            return True
+        clase = _clase_hwnd_win(user32, hwnd_int)
+        if clase in _CLASES_POPUP_IGNORAR:
             return True
         t_norm = _normalizar(titulo)
         p_norm = _normalizar(proceso)
@@ -723,14 +847,18 @@ def _buscar_hwnd_win(ventana: str) -> int:
         if any(obj in t_norm or obj in p_norm or obj == p_base for obj in objetivos):
             if user32.IsIconic(h):
                 encontrado_minimizado.append(hwnd_int)
+            elif rect_w is None or (rect_w[2] >= 450 and rect_w[3] >= 320):
+                encontrado_principal.append(hwnd_int)
+                return False  # EnumWindows recorre en Z-order: la primera ventana principal gana
             else:
-                encontrado_visible.append(hwnd_int)
-                return False  # EnumWindows recorre en Z-order: el primero visible gana
+                encontrado_secundario.append(hwnd_int)
         return True
 
     user32.EnumWindows(WNDENUMPROC(_cb), 0)
-    if encontrado_visible:
-        return encontrado_visible[0]
+    if encontrado_principal:
+        return encontrado_principal[0]
+    if encontrado_secundario:
+        return encontrado_secundario[0]
     if encontrado_minimizado:
         return encontrado_minimizado[0]
     return 0
@@ -1062,7 +1190,7 @@ def _inspeccionar_hwnd_win(
     elementos: dict[int, ElementoUI] = {}
     truncada = False
     limite_tiempo = time.monotonic() + 2.5
-    max_profundidad = 20
+    max_profundidad = 36
     siguiente_id = 1
 
     try:
@@ -1072,7 +1200,7 @@ def _inspeccionar_hwnd_win(
                 # BFS garantiza capturar primero barra superior/pestañas/buscador antes de DOM profundos
                 cola = collections.deque([(raiz, 0)])
                 visitados = 0
-                max_nodos_visitar = max(max_elementos * 16, 1800)
+                max_nodos_visitar = max(max_elementos * 24, 3600)
 
                 while cola:
                     if time.monotonic() >= limite_tiempo or visitados >= max_nodos_visitar:
@@ -1280,6 +1408,147 @@ def inspeccionar_lienzo_paint() -> tuple[tuple[int, int, int, int] | None, str]:
     return (rect_lienzo or rect_scroll, estado_herramienta)
 
 
+def inspeccionar_controles_proceso_win(ventana_o_proceso: str = "Paint") -> list[ElementoUI]:
+    """Inspecciona controles UIA de todos los HWNDs visibles del mismo PID (incluidos PopupHost flotantes)."""
+    if not ES_WINDOWS:
+        return []
+
+    hwnd = _buscar_hwnd_win(ventana_o_proceso)
+    if not hwnd:
+        return []
+
+    user32 = ctypes.windll.user32
+    pid = _pid_hwnd_win(user32, hwnd)
+    if not pid:
+        return []
+
+    hwnds_popup: list[int] = []
+    hwnds_otros: list[int] = []
+    WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+
+    def _cb(h, _lparam):
+        h_int = _normalizar_handle(h)
+        if not h_int:
+            return True
+        if not user32.IsWindowVisible(ctypes.c_void_p(h_int)):
+            return True
+        if _pid_hwnd_win(user32, h_int) != pid:
+            return True
+        clase = _clase_hwnd_win(user32, h_int)
+        titulo_norm = ""
+        try:
+            largo = user32.GetWindowTextLengthW(ctypes.c_void_p(h_int))
+            if largo > 0:
+                buf = ctypes.create_unicode_buffer(largo + 1)
+                user32.GetWindowTextW(ctypes.c_void_p(h_int), buf, largo + 1)
+                titulo_norm = _normalizar(buf.value)
+        except Exception:
+            titulo_norm = ""
+        if clase in ("PopupHost", "Xaml_WindowedPopupClass") or titulo_norm == "popuphost":
+            hwnds_popup.append(h_int)
+        else:
+            hwnds_otros.append(h_int)
+        return True
+
+    user32.EnumWindows(WNDENUMPROC(_cb), 0)
+    hwnds_objetivo = hwnds_popup + hwnds_otros
+    if not hwnds_objetivo:
+        return []
+
+    try:
+        import uiautomation as auto
+    except ImportError:
+        return []
+
+    resultado: list[ElementoUI] = []
+    siguiente_id = 1
+    visitados = 0
+    max_visitados = 260
+    limite_tiempo = time.monotonic() + 0.45
+
+    try:
+        with auto.UIAutomationInitializerInThread():
+            for h_int in hwnds_objetivo:
+                if visitados >= max_visitados or time.monotonic() >= limite_tiempo:
+                    break
+                try:
+                    raiz = auto.ControlFromHandle(ctypes.c_void_p(h_int))
+                except Exception:
+                    raiz = None
+                if raiz is None:
+                    continue
+                cola = collections.deque([(raiz, 0)])
+                while cola and visitados < max_visitados and time.monotonic() < limite_tiempo:
+                    ctrl, profundidad = cola.popleft()
+                    visitados += 1
+                    if profundidad > 0:
+                        try:
+                            tipo = ctrl.ControlTypeName or ""
+                        except Exception:
+                            tipo = ""
+                        if tipo in _ROLES_UIA:
+                            try:
+                                offscreen = bool(ctrl.IsOffscreen)
+                            except Exception:
+                                offscreen = False
+                            if not offscreen:
+                                try:
+                                    r = ctrl.BoundingRectangle
+                                    rx, ry = int(r.left), int(r.top)
+                                    w = int(r.right - r.left)
+                                    h = int(r.bottom - r.top)
+                                except Exception:
+                                    rx = ry = w = h = 0
+                                if w > 2 and h > 2 and rx > -16000 and ry > -16000:
+                                    try:
+                                        nombre = (ctrl.Name or ctrl.AutomationId or "").strip()
+                                    except Exception:
+                                        nombre = ""
+                                    try:
+                                        es_password = bool(ctrl.IsPassword)
+                                    except Exception:
+                                        es_password = tipo == "EditControl"
+                                    if not nombre and tipo in _CONTROLES_CAMPO_TEXTO:
+                                        nombre = "(campo de texto)" if tipo == "EditControl" else "(lista desplegable)"
+                                    if nombre:
+                                        try:
+                                            habilitado = bool(ctrl.IsEnabled)
+                                        except Exception:
+                                            habilitado = True
+                                        valor = ""
+                                        if (not es_password) and (tipo in _CONTROLES_CON_VALOR):
+                                            try:
+                                                vp = ctrl.GetPattern(auto.PatternId.ValuePattern)
+                                                if vp is not None and vp.Value:
+                                                    valor = str(vp.Value)[:120]
+                                            except Exception:
+                                                valor = ""
+                                        resultado.append(
+                                            ElementoUI(
+                                                id=siguiente_id,
+                                                rol=_ROLES_UIA[tipo],
+                                                nombre=nombre[:160],
+                                                valor=valor,
+                                                rect=(rx, ry, w, h),
+                                                habilitado=habilitado,
+                                                es_password=es_password,
+                                                _nativo=ctrl,
+                                            )
+                                        )
+                                        siguiente_id += 1
+                    if profundidad < 10:
+                        try:
+                            hijos = ctrl.GetChildren()
+                        except Exception:
+                            hijos = []
+                        for hijo in hijos:
+                            cola.append((hijo, profundidad + 1))
+    except Exception:
+        pass
+
+    return resultado
+
+
 # ---------------------------------------------------------------------------
 # Backend Linux (AT-SPI si está instalado + fallback hyprctl / xdotool)
 # ---------------------------------------------------------------------------
@@ -1427,7 +1696,7 @@ def _inspeccionar_linux(ventana: str, max_elementos: int) -> TablaElementos:
                                 _nativo=nodo,
                             )
                             siguiente_id += 1
-                if prof < 14:
+                if prof < 30:
                     for k in range(min(nodo.get_child_count(), 120)):
                         hijo = nodo.get_child_at_index(k)
                         if hijo is not None:
@@ -1884,8 +2153,14 @@ def es_ventana_navegador(tabla: TablaElementos) -> bool:
     """Indica si `tabla` pertenece a un navegador web conocido."""
     if tabla is None:
         return False
-    proc = _normalizar(tabla.proceso)
     titulo = _normalizar(tabla.ventana_titulo)
+    if titulo in _TITULOS_POPUP_IGNORAR:
+        return False
+    if tabla.rect_ventana is not None:
+        _, _, w, h = tabla.rect_ventana
+        if (w > 0 and w < 450) or (h > 0 and h < 320):
+            return False
+    proc = _normalizar(tabla.proceso)
     return any(tok in proc or tok in titulo for tok in _PROCESOS_NAVEGADOR)
 
 

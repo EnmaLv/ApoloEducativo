@@ -83,6 +83,7 @@ _HERRAMIENTAS_GUI = frozenset({
     "ver_pantalla",
     "enfocar_ventana",
     "crear_mapa_mental_paint",
+    "dibujar_figura_paint",
 })
 _HERRAMIENTAS_REFRESCO_VISION = frozenset({
     "hacer_clic",
@@ -96,6 +97,7 @@ _HERRAMIENTAS_REFRESCO_VISION = frozenset({
     "abrir_aplicacion",
     "enfocar_ventana",
     "crear_mapa_mental_paint",
+    "dibujar_figura_paint",
 })
 _HERRAMIENTAS_SIN_REPETIR_TURNO = frozenset({
     "abrir_aplicacion",
@@ -105,6 +107,7 @@ _HERRAMIENTAS_SIN_REPETIR_TURNO = frozenset({
     "buscar_en_navegador",
     "enfocar_ventana",
     "crear_mapa_mental_paint",
+    "dibujar_figura_paint",
     "organizar_carpeta",
     "mover_archivos",
 })
@@ -149,12 +152,16 @@ _INSTRUCCION_LIVE = """
   - Si te piden un mapa mental, mapa conceptual o diagrama en Paint, usa SIEMPRE
     `crear_mapa_mental_paint(tema_central=..., nodos=[...])` que utiliza las
     herramientas nativas de Paint (`Rounded rectangle`, `Line`, paleta de
-    Colores y herramienta `Text` 'A'). También puedes hacer clic directo en los
-    botones nativos `Text`, `Rounded rectangle`, `Oval`, `Line` y Colores de
-    Paint; NUNCA digas que en Paint solo puedes dibujar con el lápiz.
-  - Para dibujos libres en Paint: verifica primero en la captura dónde está el
-    recuadro BLANCO del lienzo (no dibujes sobre el fondo oscuro exterior),
-    selecciona herramienta/color si hace falta y usa `arrastrar_en_pantalla` con
+    Colores y herramienta `Text` 'A').
+  - Si te piden una figura geométrica o icono con color o relleno (estrella,
+    corazón, círculo, triángulo, flecha, nube, rayo, ej. 'dibuja una estrella y
+    píntala de amarillo'), usa SIEMPRE
+    `dibujar_figura_paint(figura=..., color=..., color_relleno=...)` en una sola
+    llamada atómica; NUNCA digas que en Paint solo puedes dibujar con el lápiz.
+  - Para dibujos libres de varias partes en Paint (cohetes, muñecos, escenas):
+    verifica primero en la captura dónde está el recuadro BLANCO del lienzo (no
+    dibujes sobre el fondo oscuro exterior), selecciona herramienta/color si
+    hace falta y usa `arrastrar_en_pantalla` con
     `trazos=[[[x1,y1],[x2,y2],...], [[x3,y3],[x4,y4],...]]` para levantar el
     lápiz entre cada parte separada del dibujo en orden limpio.
 - Para organizar el Escritorio o carpetas del usuario en subcarpetas (por tipo o
@@ -177,8 +184,9 @@ _INSTRUCCION_LIVE = """
   el navegador abierto usa buscar_en_navegador(consulta=..., sitio=...) en lugar
   de abrir URLs de búsqueda a ciegas con abrir: mueve el ratón a la barra de
   búsqueda, escribe a la vista y ya te devuelve la tabla #1..#N actualizada sin
-  capturas lentas para que puedas encadenar hacer_clic(objetivo="primer video")
-  de inmediato.
+  capturas lentas. Si la persona pide buscar Y abrir/reproducir el primer video
+  o resultado ('busca X en YouTube y pon/abre el primer video'), pásale en UNA
+  sola llamada `buscar_en_navegador(consulta='X', sitio='youtube', abrir_resultado=1)`.
 - Para posicionar el cursor (mover_raton) o hacer clic (hacer_clic) sobre iconos
   de la barra de tareas (Windows, Inicio, Brave, Chrome, Explorador, Terminal,
   VS Code), iconos del escritorio, botones, enlaces o campos, pasa SIEMPRE el

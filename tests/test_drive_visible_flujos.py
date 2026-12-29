@@ -1225,6 +1225,292 @@ class TestFlujosVisiblesSkydive(unittest.TestCase):
         self.assertEqual(res_arr, "Trazo OK")
         self.assertEqual(orden_guard, ["clic:Pencil", "dibujar"])
 
+    def test_buscar_en_navegador_abrir_resultado_y_guardia_foco_antigravity(self) -> None:
+        # A) abrir_resultado=1 sondea carga SPA en YouTube, hace clic en el primer video y devuelve confirmación
+        tabla_yt = self._tabla_youtube_abierto()
+        tabla_cargando = TablaElementos(
+            ventana_titulo="Midu Live - YouTube - Brave",
+            proceso="brave.exe",
+            rect_ventana=(0, 0, 1920, 1080),
+            elementos={
+                1: ElementoUI(1, "Campo de texto", "Buscar", "Midu Live", (420, 115, 500, 40)),
+            },
+        )
+        tabla_resultados = TablaElementos(
+            ventana_titulo="Midu Live - YouTube - Brave",
+            proceso="brave.exe",
+            rect_ventana=(0, 0, 1920, 1080),
+            elementos={
+                1: ElementoUI(1, "Campo de texto", "Buscar", "Midu Live", (420, 115, 500, 40)),
+                2: ElementoUI(2, "Enlace", "Midu Live - Novedades IA 2026", "", (320, 260, 460, 60)),
+            },
+        )
+        tabla_reproduciendo = TablaElementos(
+            ventana_titulo="Midu Live - Novedades IA 2026 - YouTube - Brave",
+            proceso="brave.exe",
+            rect_ventana=(0, 0, 1920, 1080),
+            elementos={
+                1: ElementoUI(1, "Botón", "Pausa (k)", "", (100, 600, 40, 40)),
+            },
+        )
+        clicados: list[ElementoUI] = []
+        with (
+            patch.object(
+                herr_pantalla,
+                "inspeccionar_ventana",
+                side_effect=[tabla_yt, tabla_cargando, tabla_resultados, tabla_reproduciendo],
+            ),
+            patch.object(herr_pantalla, "escribir_texto", return_value="ok") as mock_esc,
+            patch.object(
+                herr_pantalla,
+                "clic_elemento",
+                side_effect=lambda el, **kw: (clicados.append(el), "Clic OK")[1],
+            ),
+            patch.object(herr_pantalla.time, "sleep"),
+            patch.object(herr_pantalla, "registrar"),
+        ):
+            res_auto = herr_pantalla.buscar_en_navegador(
+                self.ctx, "Midu Live", sitio="youtube", abrir_resultado=1
+            )
+
+        mock_esc.assert_called_once()
+        self.assertEqual(len(clicados), 1)
+        self.assertEqual(clicados[0].id, 2)
+        self.assertIn('Abierto #2 "Midu Live - Novedades IA 2026".', res_auto)
+        self.assertIs(herr_pantalla.ULTIMA_TABLA, tabla_reproduciendo)
+
+        # B) Ventana de Brave sin campos UIA + foco perdido hacia Antigravity.exe: NUNCA pulsa Ctrl+L ni escribe en Antigravity
+        tabla_brave_sin_campos = TablaElementos(
+            ventana_titulo="Nueva pestaña - Brave",
+            proceso="brave.exe",
+            rect_ventana=(0, 0, 1920, 1080),
+            elementos={},
+        )
+        tabla_antigravity = TablaElementos(
+            ventana_titulo="Antigravity",
+            proceso="Antigravity.exe",
+            rect_ventana=(0, 0, 1920, 1080),
+            elementos={
+                1: ElementoUI(1, "Campo de texto", "Chat", "", (600, 900, 700, 60)),
+            },
+        )
+        urls_abiertas: list[str] = []
+        with (
+            patch.object(
+                herr_pantalla,
+                "inspeccionar_ventana",
+                side_effect=[tabla_brave_sin_campos, tabla_antigravity, tabla_resultados],
+            ),
+            patch.object(herr_pantalla, "_enfocar_ventana_so", return_value=False),
+            patch.object(
+                sistema,
+                "abrir",
+                side_effect=lambda _ctx, u: (urls_abiertas.append(u), f"Abierto: {u}")[1],
+            ),
+            patch.object(herr_pantalla, "presionar_combinacion") as mock_tecla,
+            patch.object(herr_pantalla, "escribir_texto") as mock_esc_anti,
+            patch.object(herr_pantalla.time, "sleep"),
+            patch.object(herr_pantalla, "registrar"),
+        ):
+            res_fb = herr_pantalla.buscar_en_navegador(self.ctx, "Midu Live", sitio="youtube")
+
+        mock_tecla.assert_not_called()
+        mock_esc_anti.assert_not_called()
+        self.assertEqual(urls_abiertas, ["https://www.youtube.com/results?search_query=Midu+Live"])
+        self.assertIn('Búsqueda realizada: "Midu Live" en youtube.', res_fb)
+
+        # C) hacer_clic("primer video") desde Paint enfoca el navegador y reintenta si la SPA está cargando
+        tabla_paint = TablaElementos("Untitled - Paint", "mspaint.exe", (0, 0, 1920, 1080), {})
+        herr_pantalla.ULTIMA_TABLA = tabla_paint
+        enfocados_clic: list[str] = []
+        clicados_c: list[ElementoUI] = []
+        with (
+            patch.object(
+                herr_pantalla,
+                "inspeccionar_ventana",
+                side_effect=[tabla_paint, tabla_cargando, tabla_resultados],
+            ),
+            patch.object(
+                herr_pantalla,
+                "_enfocar_ventana_so",
+                side_effect=lambda v="": (enfocados_clic.append(v), True)[1],
+            ),
+            patch.object(
+                herr_pantalla,
+                "clic_elemento",
+                side_effect=lambda el, **kw: (clicados_c.append(el), "Clic OK")[1],
+            ),
+            patch.object(herr_pantalla.time, "sleep"),
+            patch.object(herr_pantalla, "registrar"),
+        ):
+            res_clic = herr_pantalla.hacer_clic(self.ctx, objetivo="primer video")
+
+        self.assertEqual(res_clic, "Clic OK")
+        self.assertEqual(enfocados_clic, ["navegador"])
+        self.assertEqual(len(clicados_c), 1)
+        self.assertEqual(clicados_c[0].id, 2)
+
+    def test_crear_mapa_mental_paint_fija_cajas_y_normaliza_fuente_324_a_14(self) -> None:
+        tabla_paint = TablaElementos(
+            ventana_titulo="Untitled - Paint",
+            proceso="mspaint.exe",
+            rect_ventana=(0, 0, 1920, 1080),
+            elementos={
+                1: ElementoUI(1, "Botón", "Pencil", "", (300, 100, 30, 30)),
+                2: ElementoUI(2, "Botón", "Brushes", "", (340, 100, 36, 30)),
+                3: ElementoUI(3, "Botón", "Text", "", (380, 100, 30, 30)),
+                4: ElementoUI(4, "Botón", "Line", "", (440, 100, 30, 30)),
+                5: ElementoUI(5, "Botón", "Rounded rectangle", "", (480, 100, 30, 30)),
+                6: ElementoUI(6, "Botón", "Red", "", (600, 100, 24, 24)),
+                7: ElementoUI(7, "Botón", "Indigo", "", (630, 100, 24, 24)),
+                8: ElementoUI(8, "Botón", "Green", "", (660, 100, 24, 24)),
+                9: ElementoUI(9, "Botón", "Gray", "", (720, 100, 24, 24)),
+            },
+        )
+        controles_barra_texto = [
+            ElementoUI(98, "Lista desplegable", "Zoom", "100", (1750, 990, 60, 24)),
+            ElementoUI(99, "Lista desplegable", "Font size", "324", (520, 210, 64, 28)),
+            ElementoUI(100, "Botón", "Center", "", (640, 210, 28, 28)),
+        ]
+        canvas_rect = (255, 200, 1154, 565)
+        traza: list[tuple] = []
+
+        with (
+            patch.object(herr_pantalla, "_enfocar_ventana_so", return_value=True),
+            patch.object(herr_pantalla, "inspeccionar_ventana", return_value=tabla_paint),
+            patch.object(herr_pantalla, "inspeccionar_lienzo_paint", return_value=(canvas_rect, "Using Brushes")),
+            patch.object(
+                accesibilidad,
+                "inspeccionar_controles_proceso_win",
+                return_value=controles_barra_texto,
+                create=True,
+            ),
+            patch.object(
+                herr_pantalla,
+                "clic_elemento",
+                side_effect=lambda el, **kw: (traza.append(("clic_el", el.nombre)), "ok")[1],
+            ),
+            patch.object(
+                herr_pantalla,
+                "clic_punto",
+                side_effect=lambda x, y, **kw: (traza.append(("clic_pt", x, y)), "ok")[1],
+            ),
+            patch.object(
+                herr_pantalla,
+                "presionar_combinacion",
+                side_effect=lambda t: (traza.append(("tecla", t)), "ok")[1],
+            ),
+            patch.object(
+                herr_pantalla,
+                "arrastrar_punto",
+                side_effect=lambda x1, y1, x2, y2, **kw: (traza.append(("arrastrar", x1, y1, x2, y2)), "ok")[1],
+            ),
+            patch.object(
+                herr_pantalla,
+                "escribir_texto",
+                side_effect=lambda txt, **kw: (traza.append(("escribir", txt, kw.get("enter"))), "ok")[1],
+            ),
+            patch.object(herr_pantalla.time, "sleep"),
+            patch.object(herr_pantalla, "registrar"),
+        ):
+            res = herr_pantalla.crear_mapa_mental_paint(
+                self.ctx,
+                tema_central="IA Moderna",
+                nodos=[
+                    {"titulo": "Machine Learning", "color": "Indigo", "destacado": True},
+                    {"titulo": "Agentes", "color": "Green"},
+                ],
+                limpiar_antes=False,
+            )
+
+        self.assertIn('Mapa mental "IA Moderna" creado en Paint con 2 ramas', res)
+
+        # 1) Cada arrastre de caja con Rounded rectangle queda fijado con Pencil justo después
+        arrastres_cajas: list[tuple[int, int, int, int]] = []
+        for i, ev in enumerate(traza):
+            if ev == ("clic_el", "Rounded rectangle"):
+                self.assertEqual(traza[i + 1][0], "arrastrar")
+                self.assertEqual(traza[i + 2], ("clic_el", "Pencil"))
+                arrastres_cajas.append(traza[i + 1][1:])
+
+        # Central (2 cajas: interior + doble borde ±7 px), rama 1 destacada (2 cajas ±7 px), rama 2 (1 caja) = 5 cajas
+        self.assertEqual(len(arrastres_cajas), 5)
+        cx1, cy1, cx2, cy2 = arrastres_cajas[0]
+        self.assertEqual(arrastres_cajas[1], (cx1 - 7, cy1 - 7, cx2 + 7, cy2 + 7))
+        bx1, by1, bx2, by2 = arrastres_cajas[2]
+        self.assertEqual(arrastres_cajas[3], (bx1 - 7, by1 - 7, bx2 + 7, by2 + 7))
+
+        # 2) El control de fuente "324" se reseteó a "14" con Enter, se pulsó Center y luego se escribió cada etiqueta
+        self.assertIn(("clic_pt", 552, 224), traza)
+        self.assertIn(("tecla", "ctrl+a"), traza)
+        self.assertIn(("escribir", "14", True), traza)
+        self.assertIn(("clic_el", "Center"), traza)
+        idx_14 = traza.index(("escribir", "14", True))
+        idx_ia = traza.index(("escribir", "IA Moderna", False))
+        self.assertLess(idx_14, idx_ia)
+        self.assertEqual(traza[idx_ia + 1], ("clic_el", "Pencil"))
+        self.assertEqual(traza[-1], ("clic_el", "Brushes"))
+
+    def test_dibujar_figura_paint_estrella_amarilla_orden_exacto(self) -> None:
+        tabla_paint = TablaElementos(
+            ventana_titulo="Untitled - Paint",
+            proceso="mspaint.exe",
+            rect_ventana=(0, 0, 1920, 1080),
+            elementos={
+                1: ElementoUI(1, "Botón", "Pencil", "", (300, 100, 30, 30)),
+                2: ElementoUI(2, "Botón", "Brushes", "", (340, 100, 36, 30)),
+                3: ElementoUI(3, "Botón", "Fill", "", (380, 100, 30, 30)),
+                4: ElementoUI(4, "Botón", "Five-point star", "", (520, 100, 30, 30)),
+                5: ElementoUI(5, "Botón", "Black", "", (600, 100, 24, 24)),
+                6: ElementoUI(6, "Botón", "Yellow", "", (660, 100, 24, 24)),
+            },
+        )
+        canvas_rect = (255, 200, 1154, 565)
+        traza: list[tuple] = []
+
+        with (
+            patch.object(herr_pantalla, "_enfocar_ventana_so", return_value=True),
+            patch.object(herr_pantalla, "inspeccionar_ventana", return_value=tabla_paint),
+            patch.object(herr_pantalla, "inspeccionar_lienzo_paint", return_value=(canvas_rect, "Using Brushes")),
+            patch.object(
+                herr_pantalla,
+                "clic_elemento",
+                side_effect=lambda el, **kw: (traza.append(("clic_el", el.nombre)), "ok")[1],
+            ),
+            patch.object(
+                herr_pantalla,
+                "clic_punto",
+                side_effect=lambda x, y, **kw: (traza.append(("clic_pt", x, y)), "ok")[1],
+            ),
+            patch.object(
+                herr_pantalla,
+                "arrastrar_punto",
+                side_effect=lambda x1, y1, x2, y2, **kw: (traza.append(("arrastrar", x1, y1, x2, y2)), "ok")[1],
+            ),
+            patch.object(herr_pantalla.time, "sleep"),
+            patch.object(herr_pantalla, "registrar"),
+        ):
+            res = herr_pantalla.dibujar_figura_paint(
+                self.ctx,
+                figura="estrella",
+                color="negro",
+                color_relleno="amarillo",
+            )
+
+        self.assertIn('Figura "estrella" dibujada en Paint', res)
+        self.assertIn("amarillo", res)
+        self.assertEqual(len(traza), 9)
+        self.assertEqual(traza[0], ("clic_el", "Pencil"))
+        self.assertEqual(traza[1], ("clic_el", "Black"))
+        self.assertEqual(traza[2], ("clic_el", "Five-point star"))
+        self.assertEqual(traza[3][0], "arrastrar")
+        px1, py1, px2, py2 = traza[3][1:]
+        self.assertEqual(traza[4], ("clic_el", "Pencil"))
+        self.assertEqual(traza[5], ("clic_el", "Fill"))
+        self.assertEqual(traza[6], ("clic_el", "Yellow"))
+        self.assertEqual(traza[7], ("clic_pt", (px1 + px2) // 2, (py1 + py2) // 2))
+        self.assertEqual(traza[8], ("clic_el", "Brushes"))
+
 
 class TestWave11BSerializacionLive(unittest.IsolatedAsyncioTestCase):
     async def test_sesion_live_serializa_herramientas_y_aborta_lote_con_freno(self) -> None:
