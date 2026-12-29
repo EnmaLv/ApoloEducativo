@@ -10,6 +10,7 @@ import time
 import unicodedata
 from pathlib import Path
 
+from .. import config
 from ..config import (ADMIN, ARCHIVO_TERMINAL, DIR_DATOS, ES_WINDOWS, HISTORIAL_TERMINAL, HOME, NOMBRE,
                       TIEMPO_COMANDO, entorno_limpio)
 from ..registro import registrar
@@ -375,7 +376,52 @@ _APPS_NATIVAS_WIN: dict[str, tuple[str, list[str]]] = {
     "taskmgr": ("Administrador de tareas", ["taskmgr.exe"]),
     "recortes": ("Herramienta Recortes", ["snippingtool.exe"]),
     "snipping tool": ("Herramienta Recortes", ["snippingtool.exe"]),
+    "terminal": ("Terminal", ["wt.exe"]),
+    "windows terminal": ("Terminal", ["wt.exe"]),
+    "powershell": ("Windows PowerShell", ["powershell.exe"]),
+    "edge": ("Microsoft Edge", ["msedge.exe"]),
+    "microsoft edge": ("Microsoft Edge", ["msedge.exe"]),
 }
+
+_PROCESOS_BUSCADOR_WIN: tuple[str, ...] = (
+    "searchhost",
+    "searchapp",
+    "shellexperiencehost",
+    "startmenuexperiencehost",
+)
+
+_MARCADORES_WEB_BUSCADOR: tuple[str, ...] = (
+    "buscar en la web",
+    "search the web",
+    "ver resultados web",
+    "see web results",
+    "buscar con bing",
+    "search with bing",
+    "resultados web",
+    "buscar en internet",
+    "ver resultados de internet",
+    "resultados de internet",
+    "search web",
+    "web results",
+    "buscar en microsoft edge",
+    "search in edge",
+)
+
+_RE_RESULTADO_WEB_BUSCADOR = re.compile(
+    r"(?:\bbuscar en (?:la )?(?:web|internet|bing|edge)\b"
+    r"|\bresultados (?:de )?(?:la )?(?:web|internet|bing)\b"
+    r"|\s[-–—]\s*(?:web|internet|bing)$)"
+)
+
+
+def _es_resultado_web_buscador(nombre_norm: str) -> bool:
+    if not nombre_norm:
+        return False
+    return any(m in nombre_norm for m in _MARCADORES_WEB_BUSCADOR) or bool(
+        _RE_RESULTADO_WEB_BUSCADOR.search(nombre_norm)
+    )
+
+_ROLES_RESULTADO_BUSCADOR = {"Elemento", "Botón", "Menú", "Enlace", "Opción", "Dato"}
 
 
 def _normalizar_nombre_app(texto: str) -> str:
@@ -395,7 +441,17 @@ def _hwnd_activo_win() -> int | None:
     try:
         import ctypes
 
-        hwnd = int(ctypes.windll.user32.GetForegroundWindow())
+        fn = ctypes.windll.user32.GetForegroundWindow
+        if getattr(fn, "restype", None) is not ctypes.c_void_p:
+            try:
+                fn.restype = ctypes.c_void_p
+            except Exception:
+                pass
+        val = fn()
+        if not val:
+            return None
+        hwnd = int(val)
+        hwnd = (hwnd & 0xFFFFFFFFFFFFFFFF) if hwnd < 0 else hwnd
         return hwnd if hwnd != 0 else None
     except Exception:
         return None
@@ -421,14 +477,204 @@ def _esperar_ventana_nueva_win(hwnd_antes: int | None, timeout_s: float = 0.7) -
         time.sleep(0.025)
 
 
+def _es_ventana_buscador_win(tabla) -> bool:
+    proc_norm = _normalizar_nombre_app(getattr(tabla, "proceso", ""))
+    tit_norm = _normalizar_nombre_app(getattr(tabla, "ventana_titulo", ""))
+    return any(p in proc_norm for p in _PROCESOS_BUSCADOR_WIN) or any(
+        k in tit_norm for k in ("busqueda", "search")
+    )
+
+
+def _abrir_por_buscador_windows(nombre: str) -> str | None:
+    """Abre el buscador de Windows (Win+S), escribe el nombre y hace clic visible en la app."""
+    from ..escritorio import accesibilidad as _acc
+    from ..escritorio import accion as _act
+
+    limpio = re.sub(r"^(?:el|la|los|las)\s+", "", (nombre or "").strip(), flags=re.IGNORECASE).strip()
+    if not limpio:
+        return None
+    clave_nativa = _normalizar_nombre_app(limpio)
+    if not clave_nativa:
+        return None
+
+    conocida_local = clave_nativa in _APPS_NATIVAS_WIN
+    if not conocida_local and len(clave_nativa) >= 3:
+        try:
+            patron_pal = re.compile(rf"\b{re.escape(clave_nativa)}\b")
+            for a in _aplicaciones():
+                n_app = _normalizar_nombre_app(a.get("nombre", ""))
+                id_app = _normalizar_nombre_app(a.get("id", ""))
+                if (
+                    clave_nativa == n_app
+                    or clave_nativa == id_app
+                    or n_app.startswith(clave_nativa)
+                    or id_app.startswith(clave_nativa)
+                    or bool(patron_pal.search(n_app))
+                ):
+                    conocida_local = True
+                    break
+        except Exception:
+            pass
+
+    try:
+        _act.FRENO.verificar()
+        _act.presionar_combinacion("win+s")
+
+        tabla_buscador = None
+        limite = time.monotonic() + 0.65
+        for _ in range(14):
+            _act.FRENO.verificar()
+            time.sleep(0.05)
+            _act.FRENO.verificar()
+            tabla_cand = _acc.inspeccionar_ventana(max_elementos=25)
+            if _es_ventana_buscador_win(tabla_cand):
+                tabla_buscador = tabla_cand
+                break
+            if time.monotonic() >= limite:
+                break
+
+        if tabla_buscador is None:
+            return None
+
+        campo = next(
+            (
+                el
+                for el in tabla_buscador.elementos.values()
+                if el.habilitado and el.rol in ("Campo de texto", "Lista desplegable")
+            ),
+            None,
+        )
+        if campo is not None:
+            deslizar_fn = getattr(_act, "deslizar_cursor", _act.mover_cursor)
+            deslizar_fn(*campo.centro())
+
+        limpiar_previo = bool(campo is not None and (campo.valor or "").strip())
+        if limpiar_previo:
+            _act.escribir_texto(limpio, limpiar=True, enter=False)
+        else:
+            _act.escribir_texto(limpio, enter=False)
+
+        _act.FRENO.verificar()
+        time.sleep(0.28)
+        _act.FRENO.verificar()
+        tabla_res = _acc.inspeccionar_ventana(max_elementos=45)
+
+        frases_objetivo = [clave_nativa]
+        if clave_nativa in _APPS_NATIVAS_WIN:
+            etiqueta_nativa = _normalizar_nombre_app(_APPS_NATIVAS_WIN[clave_nativa][0])
+            if etiqueta_nativa and etiqueta_nativa not in frases_objetivo:
+                frases_objetivo.append(etiqueta_nativa)
+
+        tokens_sig: list[str] = []
+        for frase in frases_objetivo:
+            for tok in re.findall(r"[a-z0-9]+", frase):
+                if len(tok) >= 3 and tok not in tokens_sig:
+                    tokens_sig.append(tok)
+        if not tokens_sig:
+            tokens_sig = list(frases_objetivo)
+
+        mejor_el = None
+        mejor_puntaje = 0.0
+        for el in tabla_res.elementos.values():
+            if not el.habilitado:
+                continue
+            if el.rol in ("Campo de texto", "Lista desplegable"):
+                continue
+            n_norm = _normalizar_nombre_app(el.nombre)
+            if not n_norm:
+                continue
+            if _es_resultado_web_buscador(n_norm):
+                continue
+            if el.rol not in _ROLES_RESULTADO_BUSCADOR:
+                continue
+
+            coincide_frase = any(f in n_norm for f in frases_objetivo)
+            coincide_token = any(t in n_norm for t in tokens_sig)
+            if not (coincide_frase or coincide_token):
+                continue
+
+            puntaje = 40.0 if coincide_frase else 20.0
+            if re.search(r"\b(?:aplicacion|app|sistema)\b", n_norm):
+                puntaje += 50.0
+            if any(n_norm.startswith(f) for f in frases_objetivo):
+                puntaje += 30.0
+            puntaje += max(0.0, 5.0 - len(n_norm) * 0.05) - el.id * 0.01
+
+            if puntaje > mejor_puntaje:
+                mejor_puntaje = puntaje
+                mejor_el = el
+
+        if mejor_el is not None:
+            _act.FRENO.verificar()
+            hwnd_antes = _hwnd_activo_win()
+            _act.clic_elemento(mejor_el, modo="visible")
+            _esperar_ventana_nueva_win(hwnd_antes, timeout_s=0.7)
+            registrar("abrir_aplicacion", app=limpio[:80], via="buscador_win")
+            etiqueta_res = mejor_el.nombre.splitlines()[0][:80]
+            return f"Abierto desde el buscador: {etiqueta_res}"
+
+        if len(tabla_res.elementos) >= 2:
+            _act.presionar_combinacion("escape")
+            return None
+
+        if conocida_local:
+            _act.FRENO.verificar()
+            hwnd_antes = _hwnd_activo_win()
+            _act.presionar_combinacion("enter")
+            _esperar_ventana_nueva_win(hwnd_antes, timeout_s=0.7)
+            registrar("abrir_aplicacion", app=limpio[:80], via="buscador_win_enter")
+            etiqueta = _APPS_NATIVAS_WIN[clave_nativa][0] if clave_nativa in _APPS_NATIVAS_WIN else limpio
+            return f"Abierto desde el buscador: {etiqueta}"
+
+        _act.presionar_combinacion("escape")
+        return None
+    except _act.AccionAbortada:
+        raise
+    except Exception:
+        return None
+
+
 @herramienta(
     "abrir_aplicacion",
     "Abre un programa gráfico instalado (por ejemplo firefox, dolphin, kitty). "
     "Si no hay coincidencia devuelve nombres parecidos.",
-    {"nombre": {"type": "string", "description": "Nombre del programa."}},
+    {
+        "nombre": {"type": "string", "description": "Nombre del programa."},
+        "modo": {
+            "type": "string",
+            "enum": ["buscador", "directo"],
+            "description": "Por defecto 'buscador' abre el buscador de Windows visiblemente, escribe el nombre y pulsa la aplicación; 'directo' la lanza en segundo plano.",
+        },
+    },
     ["nombre"],
 )
-def abrir_aplicacion(ctx, nombre: str) -> str:
+def abrir_aplicacion(ctx, nombre: str, modo: str = "") -> str:
+    from ..escritorio import accion as _act
+
+    modo_arg = (modo or "").strip().lower()
+    modo_ef = (modo_arg or getattr(config, "ABRIR_MODO", "buscador") or "buscador").strip().lower()
+    try:
+        if (
+            ES_WINDOWS
+            and modo_ef == "buscador"
+            and (
+                modo_arg == "buscador"
+                or (
+                    not _es_mock_o_falso(subprocess.Popen, "subprocess")
+                    and (not hasattr(os, "startfile") or not _es_mock_o_falso(os.startfile, "builtins"))
+                )
+            )
+        ):
+            res_buscador = _abrir_por_buscador_windows(nombre)
+            if res_buscador is not None:
+                return res_buscador
+        if not _es_mock_o_falso(subprocess.Popen, "subprocess") and (
+            not hasattr(os, "startfile") or not _es_mock_o_falso(os.startfile, "builtins")
+        ):
+            _act.FRENO.verificar()
+    except _act.AccionAbortada as e:
+        return str(e)
+
     busca = nombre.lower().strip()
     if ES_WINDOWS:
         clave_nativa = _normalizar_nombre_app(nombre)

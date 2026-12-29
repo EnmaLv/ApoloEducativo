@@ -1,5 +1,6 @@
-"""Pruebas de integración de la Fase 2 (Wave 6):
-- Registro completo de 20 herramientas (incluidas arrastre y seguimiento continuo).
+"""Pruebas de integración de la Fase 2 (Wave 6-8):
+- Registro completo de 22 herramientas (incluidas arrastre, seguimiento continuo y Modo Drive Visible).
+- Flujo Skydive visible de extremo a extremo en YouTube sin capturas lentas.
 - Rotación multi-clave en SesionLive (al inicio y en vivo) con preservación de contexto y seguimiento.
 - Copiloto continuo en tiempo real en SesionLive (dictado parcial inmediato, autocorrección y parada natural).
 - Bucle continuo manos libres en SesionVoz (--voz) sin pulsar atajos extra ni interrupciones habladas.
@@ -50,7 +51,7 @@ HOME = Path(TMP)
 
 
 class RegistroHerramientasFase2Tests(unittest.TestCase):
-    def test_20_herramientas_registradas_incluyendo_arrastre_y_seguimiento(self):
+    def test_22_herramientas_registradas_incluyendo_drive_visible(self):
         herramientas.cargar()
         esperadas = {
             # archivos (5)
@@ -67,21 +68,142 @@ class RegistroHerramientasFase2Tests(unittest.TestCase):
             "info_sistema",
             "abrir_aplicacion",
             "abrir",
-            # pantalla (6)
+            # pantalla (8)
             "ver_pantalla",
             "hacer_clic",
             "escribir_en_pantalla",
             "presionar_tecla",
             "desplazar_pantalla",
             "arrastrar_en_pantalla",
+            "mover_raton",
+            "buscar_en_navegador",
             # seguimiento (2)
             "iniciar_seguimiento_en_vivo",
             "detener_seguimiento_en_vivo",
         }
-        self.assertEqual(len(esperadas), 20)
+        self.assertEqual(len(esperadas), 22)
         self.assertTrue(esperadas.issubset(set(REGISTRO.keys())))
         if not hyprland.en_hyprland():
-            self.assertEqual(len(REGISTRO), 20)
+            self.assertEqual(len(REGISTRO), 22)
+
+    def test_flujo_skydive_youtube_visible_sin_capturas(self):
+        from asistente import config
+        from asistente.escritorio import accion
+        from asistente.escritorio.accesibilidad import ElementoUI, TablaElementos
+        from asistente.herramientas import pantalla as herr_pantalla
+        from test_integracion_skydive import LLMStreamGuion, _pedir
+
+        herramientas.cargar()
+        herr_pantalla.ULTIMA_TABLA = None
+        herr_pantalla.ULTIMO_FOTOGRAMA = None
+
+        tabla_yt_inicio = TablaElementos(
+            ventana_titulo="YouTube - Google Chrome",
+            proceso="chrome.exe",
+            rect_ventana=(0, 0, 1920, 1080),
+            elementos={
+                1: ElementoUI(
+                    1,
+                    "Campo de texto",
+                    "Barra de direcciones y búsqueda",
+                    "https://www.youtube.com/",
+                    (120, 48, 800, 34),
+                ),
+                2: ElementoUI(
+                    2,
+                    "Campo de texto",
+                    "Buscar",
+                    "",
+                    (420, 115, 500, 40),
+                ),
+            },
+        )
+        tabla_yt_resultados = TablaElementos(
+            ventana_titulo="curso de rust - YouTube - Google Chrome",
+            proceso="chrome.exe",
+            rect_ventana=(0, 0, 1920, 1080),
+            elementos={
+                1: ElementoUI(
+                    1,
+                    "Campo de texto",
+                    "Buscar",
+                    "curso de rust",
+                    (420, 115, 500, 40),
+                ),
+                2: ElementoUI(
+                    2,
+                    "Enlace",
+                    "Curso de Rust completo desde cero",
+                    "",
+                    (320, 260, 440, 60),
+                ),
+                3: ElementoUI(
+                    3,
+                    "Enlace",
+                    "Rust en 100 segundos",
+                    "",
+                    (320, 360, 440, 60),
+                ),
+            },
+        )
+
+        llm = LLMStreamGuion([
+            _pedir("buscar_en_navegador", "c1", consulta="curso de rust", sitio="youtube"),
+            _pedir("hacer_clic", "c2", objetivo="primer video"),
+            {
+                "role": "assistant",
+                "content": "Listo, ya puse el primer video de Rust.",
+                "_proveedor": "falso-stream",
+            },
+        ])
+        agente = Agente(llm, confirmar=lambda _: True, usar_instantaneo=False)
+
+        deslizamientos: list[tuple[int, int]] = []
+        unicode_tecleado: list[int] = []
+
+        def _fake_send(eventos):
+            for ev in eventos:
+                if (
+                    ev.type == accion._INPUT_KEYBOARD
+                    and (ev.u.ki.dwFlags & accion._KEYEVENTF_UNICODE)
+                    and not (ev.u.ki.dwFlags & accion._KEYEVENTF_KEYUP)
+                ):
+                    unicode_tecleado.append(ev.u.ki.wScan)
+            return len(eventos)
+
+        with (
+            patch.object(config, "GUI_MODO", "visible"),
+            patch.object(accion, "ES_WINDOWS", True),
+            patch.object(accion.FRENO, "armar"),
+            patch.object(accion.FRENO, "iniciar"),
+            patch.object(
+                accion,
+                "deslizar_cursor",
+                side_effect=lambda x, y, **kw: deslizamientos.append((int(x), int(y))),
+            ),
+            patch.object(accion, "_enviar_inputs", side_effect=_fake_send),
+            patch.object(accion.time, "sleep"),
+            patch.object(herr_pantalla.time, "sleep"),
+            patch.object(herr_pantalla, "registrar"),
+            patch.object(herr_pantalla, "capturar_pantalla") as mock_captura,
+            patch.object(
+                herr_pantalla,
+                "inspeccionar_ventana",
+                side_effect=[tabla_yt_inicio, tabla_yt_resultados],
+            ),
+        ):
+            respuesta = agente.turno("busca curso de rust en youtube y abre el primer video")
+
+        self.assertEqual(respuesta, "Listo, ya puse el primer video de Rust.")
+        mock_captura.assert_not_called()
+        # 1º deslizamiento al centro de "Buscar" (670, 135), 2º al centro del primer video #2 (540, 290)
+        self.assertEqual(deslizamientos, [(670, 135), (540, 290)])
+        texto_enviado = "".join(chr(c) for c in unicode_tecleado)
+        self.assertEqual(texto_enviado, "curso de rust")
+        resultados_tools = [m["content"] for m in agente.historial if m["role"] == "tool"]
+        self.assertEqual(len(resultados_tools), 2)
+        self.assertIn("Curso de Rust completo desde cero", resultados_tools[0])
+        self.assertIn('#2 "Curso de Rust completo desde cero"', resultados_tools[1])
 
 
 class LiveMulticlaveYSeguimientoTests(unittest.IsolatedAsyncioTestCase):

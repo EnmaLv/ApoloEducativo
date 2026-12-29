@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ctypes
+import math
 import shutil
 import struct
 import subprocess
@@ -9,6 +10,7 @@ import threading
 import time
 import unicodedata
 
+from .. import config as _config
 from ..config import ES_WINDOWS, entorno_limpio
 from .accesibilidad import ElementoUI
 from .captura import asegurar_dpi
@@ -103,7 +105,17 @@ def ventana_activa_id() -> int | None:
     """Devuelve el HWND de la ventana en primer plano en Windows, o `None` si no está disponible."""
     if ES_WINDOWS:
         try:
-            hwnd = int(ctypes.windll.user32.GetForegroundWindow())
+            fn = ctypes.windll.user32.GetForegroundWindow
+            if getattr(fn, "restype", None) is not ctypes.c_void_p:
+                try:
+                    fn.restype = ctypes.c_void_p
+                except Exception:
+                    pass
+            val = fn()
+            if not val:
+                return None
+            hwnd = int(val)
+            hwnd = (hwnd & 0xFFFFFFFFFFFFFFFF) if hwnd < 0 else hwnd
             return hwnd if hwnd != 0 else None
         except Exception:
             return None
@@ -443,6 +455,114 @@ def _correr_linux(argv: list[str]) -> bool:
 # Acciones GUI de alto nivel
 # ---------------------------------------------------------------------------
 
+def _modo_gui(modo: str | None = None) -> str:
+    return ((_config.GUI_MODO if modo is None else modo) or "visible").strip().lower() or "visible"
+
+
+def _usa_deslizar(deslizar: bool | None) -> bool:
+    if deslizar is None:
+        return _modo_gui() in ("visible", "drive")
+    return bool(deslizar)
+
+
+def posicion_cursor() -> tuple[int, int] | None:
+    """Devuelve la posición actual del cursor en píxeles físicos `(x, y)`, o `None` si falla."""
+    if ES_WINDOWS:
+        try:
+            asegurar_dpi()
+
+            class _POINT(ctypes.Structure):
+                _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+
+            pt = _POINT()
+            if ctypes.windll.user32.GetCursorPos(ctypes.byref(pt)):
+                return (int(pt.x), int(pt.y))
+        except Exception:
+            return None
+        return None
+
+    try:
+        if shutil.which("hyprctl"):
+            r = subprocess.run(
+                ["hyprctl", "cursorpos"],
+                env=entorno_limpio(),
+                capture_output=True,
+                text=True,
+                timeout=2,
+                check=False,
+            )
+            if r.returncode == 0:
+                partes = r.stdout.strip().split(",")
+                if len(partes) == 2:
+                    return (int(partes[0].strip()), int(partes[1].strip()))
+        elif shutil.which("xdotool"):
+            r = subprocess.run(
+                ["xdotool", "getmouselocation", "--shell"],
+                env=entorno_limpio(),
+                capture_output=True,
+                text=True,
+                timeout=2,
+                check=False,
+            )
+            if r.returncode == 0:
+                coords: dict[str, int] = {}
+                for linea in r.stdout.splitlines():
+                    if "=" in linea:
+                        clave, valor = linea.split("=", 1)
+                        clave = clave.strip()
+                        if clave in ("X", "Y"):
+                            coords[clave] = int(valor.strip())
+                if "X" in coords and "Y" in coords:
+                    return (coords["X"], coords["Y"])
+    except Exception:
+        return None
+    return None
+
+
+def deslizar_cursor(
+    x: int,
+    y: int,
+    duracion: float | None = None,
+    pasos: int = 14,
+) -> None:
+    """Desliza el cursor con suavizado cúbico (ease-out) hasta píxeles físicos `(x, y)`."""
+    FRENO.verificar()
+    tx, ty = int(x), int(y)
+    dur = (
+        max(0.0, _config.GUI_CURSOR_DURACION_MS / 1000.0)
+        if duracion is None
+        else max(0.0, float(duracion))
+    )
+    if dur <= 0:
+        mover_cursor(tx, ty)
+        return
+
+    origen = posicion_cursor()
+    if origen is None:
+        mover_cursor(tx, ty)
+        return
+
+    ox, oy = origen
+    dist = math.hypot(tx - ox, ty - oy)
+    if dist < 10.0:
+        mover_cursor(tx, ty)
+        return
+
+    n_pasos = max(3, min(max(3, int(pasos)), int(dist // 30) + 2))
+    dur_ef = dur * min(1.0, max(0.35, dist / 500.0))
+    pausa = dur_ef / n_pasos
+
+    for s in range(1, n_pasos + 1):
+        FRENO.verificar()
+        t = s / n_pasos
+        e = 1.0 - (1.0 - t) ** 3
+        ix = round(ox + (tx - ox) * e)
+        iy = round(oy + (ty - oy) * e)
+        mover_cursor(ix, iy)
+        if s < n_pasos and pausa > 0:
+            time.sleep(pausa)
+
+
 def mover_cursor(x: int, y: int) -> None:
     """Mueve el cursor a píxeles físicos `(x, y)`."""
     FRENO.verificar()
@@ -483,13 +603,17 @@ def clic_punto(
     y: int | None = None,
     boton: str = "izquierdo",
     doble: bool = False,
+    deslizar: bool | None = None,
 ) -> str:
     """Hace clic en `(x, y)` físico o en la posición actual del cursor si son `None`."""
     FRENO.verificar()
     b = _normalizar_boton(boton)
 
     if x is not None and y is not None:
-        mover_cursor(int(x), int(y))
+        if _usa_deslizar(deslizar):
+            deslizar_cursor(int(x), int(y))
+        else:
+            mover_cursor(int(x), int(y))
         time.sleep(0.015)
 
     FRENO.verificar()
@@ -528,23 +652,24 @@ def clic_punto(
 
 def clic_elemento(
     el: ElementoUI,
-    modo: str = "auto",
+    modo: str | None = None,
     boton: str = "izquierdo",
     doble: bool = False,
 ) -> str:
-    """Hace clic sobre `ElementoUI`: intenta UIA en segundo plano y cae a `clic_punto` si falla."""
+    """Hace clic sobre `ElementoUI`: en modo visible mueve el cursor y pulsa; en auto/background intenta UIA."""
     FRENO.verificar()
     b = _normalizar_boton(boton)
     es_campo = el.rol in ("Campo de texto", "Lista desplegable")
+    modo_efectivo = _modo_gui(modo)
 
     if (
         ES_WINDOWS
-        and modo in ("auto", "background")
+        and modo_efectivo in ("auto", "background")
         and b == "izquierdo"
         and not doble
         and el._nativo is not None
         and not el.es_password
-        and not (es_campo and modo == "auto")
+        and not (es_campo and modo_efectivo == "auto")
     ):
         try:
             import uiautomation as auto
@@ -632,16 +757,17 @@ def escribir_texto(
     el: ElementoUI | None = None,
     limpiar: bool = False,
     enter: bool = False,
-    modo: str = "auto",
+    modo: str | None = None,
 ) -> str:
     """Escribe texto Unicode en la ventana activa o sobre `el`, con opción de limpiar y pulsar Enter."""
     FRENO.verificar()
+    modo_efectivo = _modo_gui(modo)
     escrito_via_uia = False
 
     if el is not None:
         if (
             ES_WINDOWS
-            and modo in ("auto", "background")
+            and modo_efectivo in ("auto", "background")
             and limpiar
             and el._nativo is not None
             and not el.es_password
@@ -678,6 +804,11 @@ def escribir_texto(
                 limpio = texto.replace("\r\n", "\n").replace("\r", "\n")
                 bruto = limpio.encode("utf-16-le")
                 unidades = struct.unpack(f"<{len(bruto) // 2}H", bruto)
+                pausa_tecla = (
+                    (0.007 if len(unidades) <= 80 else 0.003)
+                    if modo_efectivo in ("visible", "drive")
+                    else 0.004
+                )
                 for idx, unidad in enumerate(unidades):
                     if idx % 20 == 0:
                         FRENO.verificar()
@@ -691,7 +822,7 @@ def escribir_texto(
                             _evento_unicode(unidad, arriba=False),
                             _evento_unicode(unidad, arriba=True),
                         ])
-                    time.sleep(0.004)
+                    time.sleep(pausa_tecla)
             else:
                 if shutil.which("wtype"):
                     if not _correr_linux(["wtype", "--", texto]):
@@ -963,11 +1094,15 @@ def desplazar(
     dx_lineas: int = 0,
     x: int | None = None,
     y: int | None = None,
+    deslizar: bool | None = None,
 ) -> str:
     """Desplaza la rueda del ratón (`dy_lineas` > 0 sube, < 0 baja; `dx_lineas` horizontal)."""
     FRENO.verificar()
     if x is not None and y is not None:
-        mover_cursor(int(x), int(y))
+        if _usa_deslizar(deslizar):
+            deslizar_cursor(int(x), int(y))
+        else:
+            mover_cursor(int(x), int(y))
         time.sleep(0.015)
 
     FRENO.verificar()

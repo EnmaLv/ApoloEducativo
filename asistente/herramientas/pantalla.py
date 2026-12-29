@@ -1,7 +1,19 @@
 """Herramientas de Apolo para ver y controlar cualquier ventana o aplicación en pantalla."""
 from __future__ import annotations
 
-from ..escritorio.accesibilidad import ElementoUI, TablaElementos, _normalizar, inspeccionar_ventana
+import time
+import urllib.parse
+
+from ..escritorio import accion as _accion_mod
+from ..escritorio.accesibilidad import (
+    ElementoUI,
+    TablaElementos,
+    _normalizar,
+    buscar_campo_busqueda,
+    enfocar_ventana,
+    es_ventana_navegador,
+    inspeccionar_ventana,
+)
 from ..escritorio.accion import (
     AccionAbortada,
     arrastrar_punto,
@@ -14,7 +26,7 @@ from ..escritorio.accion import (
 )
 from ..escritorio.captura import Fotograma, capturar_pantalla
 from ..registro import registrar
-from . import herramienta
+from . import herramienta, sistema
 
 ULTIMO_FOTOGRAMA: Fotograma | None = None
 ULTIMA_TABLA: TablaElementos | None = None
@@ -381,5 +393,300 @@ def arrastrar_en_pantalla(
             boton=boton,
         )
         return res
+    except (AccionAbortada, ValueError, TypeError, RuntimeError) as e:
+        return str(e)
+
+
+def _deslizar_o_mover(px: int, py: int) -> None:
+    """Desliza visiblemente el puntero si `deslizar_cursor` existe; si no, usa `mover_cursor`."""
+    fn = getattr(_accion_mod, "deslizar_cursor", _accion_mod.mover_cursor)
+    fn(int(px), int(py))
+
+
+@herramienta(
+    "mover_raton",
+    "Desliza visiblemente el puntero del ratón hasta un elemento por su ID '#N', nombre u ordinal "
+    "('primer video', 'Buscar'), o hasta las coordenadas (x, y) de la última captura, sin hacer clic.",
+    {
+        "objetivo": {
+            "type": "string",
+            "description": "ID '#N', nombre, título parcial o posición ordinal ('primer video', 'Buscar').",
+        },
+        "x": {"type": "integer", "description": "Coordenada X en la última captura (si no se usa `objetivo`)."},
+        "y": {"type": "integer", "description": "Coordenada Y en la última captura (si no se usa `objetivo`)."},
+        "ventana": {"type": "string", "description": "Ventana objetivo opcional si no es la activa."},
+    },
+)
+def mover_raton(
+    ctx,
+    objetivo: str = "",
+    x: int | None = None,
+    y: int | None = None,
+    ventana: str = "",
+) -> str:
+    try:
+        if objetivo and objetivo.strip():
+            el, tabla = _resolver_objetivo(objetivo, ventana=ventana)
+            if el is None:
+                titulo = tabla.ventana_titulo or "la ventana activa"
+                return (
+                    f'No encontré el elemento "{objetivo}" en "{titulo}". '
+                    "Usa ver_pantalla para inspeccionar los controles disponibles."
+                )
+            px, py = el.centro()
+            _deslizar_o_mover(px, py)
+            registrar("pantalla_mover", objetivo=objetivo[:80], id=el.id, x=px, y=py)
+            return f'Cursor movido a #{el.id} "{el.nombre}" ({px}, {py}).'
+
+        if x is not None and y is not None:
+            px, py = _a_pantalla(x, y)
+            _deslizar_o_mover(px, py)
+            registrar("pantalla_mover", x=px, y=py)
+            return f"Cursor movido a ({px}, {py})."
+
+        return "Indica un `objetivo` ('#N' o nombre) o coordenadas (x, y) para mover el ratón."
+    except (AccionAbortada, ValueError, TypeError, RuntimeError) as e:
+        return str(e)
+
+
+_SITIOS_WEB: dict[str, tuple[str, str, str, str]] = {
+    "youtube": (
+        "youtube",
+        "youtube.com",
+        "https://www.youtube.com",
+        "https://www.youtube.com/results?search_query={q}",
+    ),
+    "google": (
+        "google",
+        "google.com",
+        "https://www.google.com",
+        "https://www.google.com/search?q={q}",
+    ),
+    "wikipedia": (
+        "wikipedia",
+        "es.wikipedia.org",
+        "https://es.wikipedia.org",
+        "https://es.wikipedia.org/w/index.php?search={q}",
+    ),
+    "github": (
+        "github",
+        "github.com",
+        "https://github.com",
+        "https://github.com/search?q={q}",
+    ),
+    "amazon": (
+        "amazon",
+        "amazon.com",
+        "https://www.amazon.com",
+        "https://www.amazon.com/s?k={q}",
+    ),
+    "reddit": (
+        "reddit",
+        "reddit.com",
+        "https://www.reddit.com",
+        "https://www.reddit.com/search/?q={q}",
+    ),
+}
+
+
+def _resolver_sitio_web(sitio: str) -> tuple[str, str, str, str]:
+    """Devuelve `(clave_sitio, dominio, url_inicio, plantilla_fallback_url)`."""
+    s = _normalizar(sitio)
+    for pref in ("https://", "http://", "www."):
+        if s.startswith(pref):
+            s = s[len(pref):]
+    s = s.strip("/")
+    if not s or s in ("web", "internet", "navegador"):
+        return ("", "", "https://www.google.com", "https://www.google.com/search?q={q}")
+    if s in _SITIOS_WEB:
+        return _SITIOS_WEB[s]
+    base = s.split("/")[0]
+    raiz = base.split(".")[0]
+    if raiz in _SITIOS_WEB:
+        return _SITIOS_WEB[raiz]
+    if "." in base and " " not in base:
+        return (raiz, base, f"https://{base}", "")
+    return (s, f"{s}.com", f"https://www.{s}.com", "")
+
+
+def _esta_en_sitio(tabla: TablaElementos, clave_sitio: str, dominio_sitio: str, valor_omni: str) -> bool:
+    """Comprueba si la pestaña activa ya está en el sitio pedido usando la URL de omnibox cuando existe."""
+    if not clave_sitio:
+        return False
+    if valor_omni:
+        if dominio_sitio and dominio_sitio in valor_omni:
+            return True
+        url_parse = valor_omni if "://" in valor_omni else f"https://{valor_omni}"
+        host = (urllib.parse.urlparse(url_parse).netloc or "").split(":")[0]
+        etiquetas = [p for p in host.split(".") if p and p != "www"]
+        return clave_sitio in etiquetas
+    return clave_sitio in _normalizar(tabla.ventana_titulo)
+
+
+@herramienta(
+    "buscar_en_navegador",
+    "Usa el navegador de forma visible como una persona: enfoca o abre el navegador, mueve el ratón "
+    "hasta la barra de búsqueda de la página (YouTube, Google, Wikipedia, etc.) o la barra de direcciones, "
+    "hace clic, escribe la consulta y pulsa Enter, devolviendo la lista actualizada #1..#N de resultados "
+    "sin necesitar capturas lentas.",
+    {
+        "consulta": {
+            "type": "string",
+            "description": "Texto que se desea buscar en la web o en el sitio.",
+        },
+        "sitio": {
+            "type": "string",
+            "description": "Sitio donde buscar (ej. 'youtube', 'google', 'wikipedia', 'github', 'amazon' o un dominio). Vacío = buscar en la página actual o buscador predeterminado.",
+        },
+    },
+    ["consulta"],
+)
+def buscar_en_navegador(ctx, consulta: str, sitio: str = "") -> str:
+    global ULTIMA_TABLA
+    consulta = (consulta or "").strip()
+    if not consulta:
+        return "Indica qué quieres buscar."
+
+    try:
+        _accion_mod.FRENO.verificar()
+        sitio_norm = _normalizar(sitio)
+        clave_sitio, dominio_sitio, url_inicio, plantilla_fallback = _resolver_sitio_web(sitio)
+        es_buscador_generico = sitio_norm in ("", "google", "web", "internet", "navegador")
+
+        # Paso 1: Enfocar navegador existente o abrir página de inicio del sitio
+        abrio_nuevo = False
+        tabla = inspeccionar_ventana()
+        if not es_ventana_navegador(tabla):
+            if enfocar_ventana("navegador"):
+                time.sleep(0.12)
+                _accion_mod.FRENO.verificar()
+                tabla = inspeccionar_ventana()
+            else:
+                _accion_mod.FRENO.verificar()
+                res_abrir = sistema.abrir(ctx, url_inicio)
+                if isinstance(res_abrir, str) and res_abrir.startswith(("BLOQUEADO", "URL inválida", "Falta ")):
+                    return res_abrir
+                abrio_nuevo = True
+                espera_max = 3.2 if not es_buscador_generico else 2.0
+                pasos_max = 16 if not es_buscador_generico else 10
+                limite_apertura = time.monotonic() + espera_max
+                for _ in range(pasos_max):
+                    _accion_mod.FRENO.verificar()
+                    time.sleep(0.2)
+                    _accion_mod.FRENO.verificar()
+                    tabla = inspeccionar_ventana()
+                    if es_ventana_navegador(tabla):
+                        if es_buscador_generico:
+                            break
+                        omni_ab, tipo_ab = buscar_campo_busqueda(tabla, preferir_pagina=False)
+                        val_ab = _normalizar(omni_ab.valor) if (omni_ab is not None and tipo_ab == "omnibox") else ""
+                        campo_ab, tipo_cab = buscar_campo_busqueda(tabla, preferir_pagina=True)
+                        if _esta_en_sitio(tabla, clave_sitio, dominio_sitio, val_ab) or (
+                            tipo_cab == "pagina" and campo_ab is not None
+                        ):
+                            break
+                    if time.monotonic() >= limite_apertura:
+                        break
+
+        # Paso 2: Si se pidió un sitio concreto y no estamos aún en él, navegar primero por omnibox
+        titulo_norm = _normalizar(tabla.ventana_titulo)
+        omni_actual, tipo_omni = buscar_campo_busqueda(tabla, preferir_pagina=False)
+        valor_omni = _normalizar(omni_actual.valor) if (omni_actual is not None and tipo_omni == "omnibox") else ""
+        ya_en_sitio = _esta_en_sitio(tabla, clave_sitio, dominio_sitio, valor_omni)
+        campo_pag_actual, tipo_pag_actual = buscar_campo_busqueda(tabla, preferir_pagina=True)
+        tiene_pag_tras_abrir = abrio_nuevo and tipo_pag_actual == "pagina" and campo_pag_actual is not None
+        necesita_navegar = (
+            (not es_buscador_generico)
+            and bool(dominio_sitio)
+            and (not ya_en_sitio)
+            and (not tiene_pag_tras_abrir)
+        )
+
+        busqueda_enviada = False
+        if necesita_navegar:
+            _accion_mod.FRENO.verificar()
+            titulo_previo = titulo_norm
+            if omni_actual is not None and tipo_omni == "omnibox":
+                escribir_texto(dominio_sitio, el=omni_actual, limpiar=True, enter=True)
+            else:
+                presionar_combinacion("ctrl+l")
+                time.sleep(0.06)
+                escribir_texto(dominio_sitio, limpiar=False, enter=True)
+
+            campo_pag: ElementoUI | None = None
+            encontro_campo_pag = False
+            limite_nav = time.monotonic() + 2.0
+            for _ in range(9):
+                _accion_mod.FRENO.verificar()
+                time.sleep(0.22)
+                _accion_mod.FRENO.verificar()
+                tabla = inspeccionar_ventana()
+                cand_pag, tipo_c = buscar_campo_busqueda(tabla, preferir_pagina=True)
+                omni_post, tipo_op = buscar_campo_busqueda(tabla, preferir_pagina=False)
+                omni_val = _normalizar(omni_post.valor) if (omni_post is not None and tipo_op == "omnibox") else ""
+                en_sitio_post = _esta_en_sitio(tabla, clave_sitio, dominio_sitio, omni_val)
+                titulo_cambio = _normalizar(tabla.ventana_titulo) != titulo_previo
+                if tipo_c == "pagina" and cand_pag is not None and (en_sitio_post or titulo_cambio):
+                    campo_pag = cand_pag
+                    encontro_campo_pag = True
+                    break
+                if time.monotonic() >= limite_nav:
+                    break
+
+            if encontro_campo_pag and campo_pag is not None:
+                escribir_texto(consulta, el=campo_pag, limpiar=True, enter=True)
+                busqueda_enviada = True
+            elif plantilla_fallback or dominio_sitio:
+                texto_fb = (
+                    plantilla_fallback.format(q=urllib.parse.quote_plus(consulta))
+                    if plantilla_fallback
+                    else f"{consulta} site:{dominio_sitio}"
+                )
+                omni_fb, tipo_fb = buscar_campo_busqueda(tabla, preferir_pagina=False)
+                if omni_fb is not None and tipo_fb == "omnibox":
+                    escribir_texto(texto_fb, el=omni_fb, limpiar=True, enter=True)
+                else:
+                    presionar_combinacion("ctrl+l")
+                    time.sleep(0.06)
+                    escribir_texto(texto_fb, limpiar=False, enter=True)
+                busqueda_enviada = True
+
+        # Paso 3: Ya estamos en el sitio (o búsqueda general en página actual / buscador)
+        if not busqueda_enviada:
+            _accion_mod.FRENO.verificar()
+            if sitio_norm in ("google", "web", "internet", "navegador"):
+                titulo_sin_chrome = _normalizar(tabla.ventana_titulo).replace("google chrome", "")
+                preferir_pag = "google" in titulo_sin_chrome or "google.com" in valor_omni
+            else:
+                preferir_pag = True
+
+            campo, _tipo_campo = buscar_campo_busqueda(tabla, preferir_pagina=preferir_pag)
+            if campo is not None:
+                escribir_texto(consulta, el=campo, limpiar=True, enter=True)
+            else:
+                presionar_combinacion("ctrl+l")
+                time.sleep(0.06)
+                if plantilla_fallback and not es_buscador_generico:
+                    texto_destino = plantilla_fallback.format(q=urllib.parse.quote_plus(consulta))
+                elif dominio_sitio and not es_buscador_generico:
+                    texto_destino = f"{consulta} site:{dominio_sitio}"
+                else:
+                    texto_destino = consulta
+                escribir_texto(texto_destino, limpiar=False, enter=True)
+
+        # Paso 4: Actualizar la tabla UIA #1..#N sin capturas lentas
+        _accion_mod.FRENO.verificar()
+        time.sleep(0.55)
+        _accion_mod.FRENO.verificar()
+        tabla_final = inspeccionar_ventana()
+        ULTIMA_TABLA = tabla_final
+        registrar(
+            "pantalla_buscar_web",
+            sitio=sitio_norm[:40],
+            longitud=len(consulta),
+            elementos=len(tabla_final.elementos),
+        )
+        sufijo = f" en {sitio.strip()}." if sitio and sitio.strip() else "."
+        return f'Búsqueda realizada: "{consulta}"{sufijo}\n{tabla_final.formatear(limite=35)}'
     except (AccionAbortada, ValueError, TypeError, RuntimeError) as e:
         return str(e)

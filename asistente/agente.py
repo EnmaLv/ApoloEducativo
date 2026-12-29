@@ -29,6 +29,9 @@ _HERRAMIENTAS_GUI = frozenset({
     "escribir_en_pantalla",
     "presionar_tecla",
     "desplazar_pantalla",
+    "arrastrar_en_pantalla",
+    "mover_raton",
+    "buscar_en_navegador",
     "ver_pantalla",
 })
 
@@ -74,13 +77,18 @@ def _recortar(texto: str) -> str:
 
 
 def _sanitizar_args_log(nombre: str, args: dict) -> dict:
-    """Redacta texto escrito en pantalla para evitar volcar claves o mensajes en logs."""
+    """Redacta texto escrito o consultas web para evitar volcar claves o mensajes en logs."""
     if not isinstance(args, dict):
         return args
     if nombre in ("escribir_en_pantalla", "instantaneo:escribir", "escribir") and "texto" in args:
         copia = dict(args)
         val = copia.get("texto")
         copia["texto"] = f"[{len(str(val))} caracteres]"
+        return copia
+    if nombre == "buscar_en_navegador" and "consulta" in args:
+        copia = dict(args)
+        val = copia.get("consulta")
+        copia["consulta"] = f"[{len(str(val))} caracteres]"
         return copia
     return args
 

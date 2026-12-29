@@ -76,6 +76,9 @@ _HERRAMIENTAS_GUI = frozenset({
     "presionar_tecla",
     "desplazar_pantalla",
     "arrastrar_en_pantalla",
+    "mover_raton",
+    "buscar_en_navegador",
+    "abrir_aplicacion",
     "ver_pantalla",
 })
 _HERRAMIENTAS_REFRESCO_VISION = frozenset({
@@ -84,6 +87,8 @@ _HERRAMIENTAS_REFRESCO_VISION = frozenset({
     "presionar_tecla",
     "desplazar_pantalla",
     "arrastrar_en_pantalla",
+    "mover_raton",
+    "buscar_en_navegador",
     "abrir",
     "abrir_aplicacion",
 })
@@ -116,7 +121,16 @@ _INSTRUCCION_LIVE = """
 - Responde siempre en español natural y ultra conciso (una frase breve directa al
   grano), sin formato Markdown, sin listas ni símbolos.
 - Cuando necesites actuar en el equipo o en la pantalla, invoca las herramientas
-  directamente y confirma brevemente lo que hiciste."""
+  directamente y confirma brevemente lo que hiciste.
+- Modo Drive Visible (abrir apps): para abrir programas instalados usa
+  abrir_aplicacion (nunca ejecutar_comando con start), que abre el buscador de
+  Windows a la vista, escribe el nombre y pulsa la aplicación.
+- Modo Drive Visible (navegador): para buscar en YouTube, Google, Wikipedia o en
+  el navegador abierto usa buscar_en_navegador(consulta=..., sitio=...) en lugar
+  de abrir URLs de búsqueda a ciegas con abrir: mueve el ratón a la barra de
+  búsqueda, escribe a la vista y ya te devuelve la tabla #1..#N actualizada sin
+  capturas lentas para que puedas encadenar hacer_clic(objetivo="primer video")
+  de inmediato."""
 
 
 def ws_url(base_url: str | None = None) -> str:

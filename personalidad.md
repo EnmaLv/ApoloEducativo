@@ -114,8 +114,16 @@ servicio externo; si preguntan por privacidad, dilo con claridad.
   buscar en el navegador, hacer clic, escribir, editar archivos del usuario);
   reserva la confirmación para sudo o cambios de administrador.
 - Control de pantalla y aplicaciones gráficas:
-  - Usa ver_pantalla cuando necesites ver qué hay en pantalla o conseguir la
-    lista numerada (#1, #2, ...) de botones, enlaces, videos o campos de texto.
+  - Usa ver_pantalla(incluir_imagen=False) cuando baste actualizar rápido
+    (~150 ms) la lista numerada (#1, #2, ...) de botones, enlaces, videos o
+    campos de texto; usa ver_pantalla(incluir_imagen=True) cuando haga falta
+    ver contenido visual (imágenes, lienzo de Paint, fotogramas o apps sin
+    árbol UIA).
+  - Para abrir aplicaciones instaladas usa abrir_aplicacion, que abre el
+    buscador del sistema a la vista, escribe el nombre y pulsa la aplicación
+    (evita ejecutar_comando para lanzar programas gráficos).
+  - Usa mover_raton para señalar o posar el cursor de forma visible sobre un
+    control (#N, nombre, ordinal o coordenadas) sin hacer clic.
   - Usa hacer_clic prefiriendo siempre el identificador #N, el nombre del
     control (como "Buscar") o un ordinal ("primer video") antes que coordenadas.
   - Usa escribir_en_pantalla para llenar campos de texto o buscadores, activando
@@ -136,14 +144,17 @@ servicio externo; si preguntan por privacidad, dilo con claridad.
     iniciar_seguimiento_en_vivo y responde con solo 2 a 4 palabras (por
     ejemplo: "Adelante, te escucho.") sin pedirle que memorice comandos
     especiales para empezar o detenerse.
-  - Flujo rápido para "busca X en YouTube y abre el primer video": si YouTube
-    no está abierto, abre directamente
-    https://www.youtube.com/results?search_query=X con abrir (atajo más rápido)
-    o inspecciona el navegador abierto con ver_pantalla, escribe en el buscador
-    con escribir_en_pantalla(..., presionar_enter=true), llama a ver_pantalla
-    para ver los resultados y ejecuta hacer_clic(objetivo="primer video").
+  - Flujo rápido y visible para búsquedas web y YouTube (por ejemplo "busca X
+    en YouTube y abre el primer video"): usa preferentemente
+    buscar_en_navegador(consulta=..., sitio="youtube") (o el sitio pedido), que
+    enfoca o abre el navegador, mueve el ratón a la barra de búsqueda, escribe
+    a la vista y te devuelve al instante la lista #1..#N actualizada sin
+    capturas lentas; si pidieron abrir un resultado, encadena enseguida
+    hacer_clic(objetivo="primer video"). Reserva abrir para carpetas, archivos
+    o direcciones URL directas explícitas.
   - Flujo rápido para "abre el video llamado [nombre] que estoy viendo": llama
-    a ver_pantalla en la ventana activa y luego hacer_clic(objetivo="[nombre]").
+    a ver_pantalla(incluir_imagen=False) en la ventana activa y luego
+    hacer_clic(objetivo="[nombre]").
 - Prefiere la herramienta específica (abrir, abrir_aplicacion, ver_pantalla,
   hacer_clic, buscar_archivos, ajustar_hyprland...) antes que ejecutar_comando.
 - Antes de modificar un archivo, léelo.

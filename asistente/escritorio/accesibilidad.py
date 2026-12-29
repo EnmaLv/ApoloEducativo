@@ -78,8 +78,37 @@ _ALIAS_VENTANAS: dict[str, tuple[str, ...]] = {
     "chrome": ("chrome", "google chrome"),
     "edge": ("edge", "msedge", "microsoft edge"),
     "firefox": ("firefox", "mozilla firefox"),
-    "navegador": ("chrome", "msedge", "firefox", "brave", "opera"),
+    "brave": ("brave",),
+    "opera": ("opera",),
+    "vivaldi": ("vivaldi",),
+    "youtube": ("youtube",),
+    "navegador": ("chrome", "msedge", "firefox", "brave", "opera", "vivaldi", "zen"),
 }
+
+_PROCESOS_NAVEGADOR: tuple[str, ...] = ("chrome", "msedge", "firefox", "brave", "opera", "vivaldi", "zen")
+
+_MARCADORES_OMNIBOX: tuple[str, ...] = (
+    "barra de direcciones",
+    "address and search bar",
+    "escribir direccion",
+    "enter address",
+    "search or enter",
+    "buscar con google o escribir",
+    "introducir una direccion",
+    "o introducir",
+    "direccion web",
+)
+
+_RE_PALABRA_URL = re.compile(r"\burl\b")
+
+_MARCADORES_BUSQUEDA_PAGINA: tuple[str, ...] = (
+    "buscar",
+    "search",
+    "busqueda",
+    "que quieres reproducir",
+    "filtrar",
+    "consulta",
+)
 
 
 def _normalizar(texto: str) -> str:
@@ -311,32 +340,63 @@ class TablaElementos:
 # Backend Windows (Win32 EnumWindows + UI Automation con COM por hilo)
 # ---------------------------------------------------------------------------
 
+def _normalizar_handle(val) -> int:
+    """Normaliza handles Win64 evitando valores negativos por extensión de signo de 32 bits."""
+    if not val:
+        return 0
+    n = int(val)
+    return (n & 0xFFFFFFFFFFFFFFFF) if n < 0 else n
+
+
+def _hwnd_void_p(hwnd: int) -> ctypes.c_void_p:
+    return ctypes.c_void_p(_normalizar_handle(hwnd))
+
+
+def _get_fg_hwnd(user32=None) -> int:
+    u32 = user32 if user32 is not None else ctypes.windll.user32
+    fn = u32.GetForegroundWindow
+    if getattr(fn, "restype", None) is not ctypes.c_void_p:
+        try:
+            fn.restype = ctypes.c_void_p
+        except Exception:
+            pass
+    return _normalizar_handle(fn())
+
+
 def _info_hwnd_win(hwnd: int) -> tuple[str, str, tuple[int, int, int, int] | None]:
     user32 = ctypes.windll.user32
     kernel32 = ctypes.windll.kernel32
+    h = _hwnd_void_p(hwnd)
 
-    largo = user32.GetWindowTextLengthW(hwnd)
+    largo = user32.GetWindowTextLengthW(h)
     if largo > 0:
         buf = ctypes.create_unicode_buffer(largo + 1)
-        user32.GetWindowTextW(hwnd, buf, largo + 1)
+        user32.GetWindowTextW(h, buf, largo + 1)
         titulo = buf.value
     else:
         titulo = ""
 
     pid = ctypes.c_uint32(0)
-    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    user32.GetWindowThreadProcessId(h, ctypes.byref(pid))
     proceso = ""
     if pid.value:
         # PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-        hproc = kernel32.OpenProcess(0x1000, False, pid.value)
+        open_proc = kernel32.OpenProcess
+        if getattr(open_proc, "restype", None) is not ctypes.c_void_p:
+            try:
+                open_proc.restype = ctypes.c_void_p
+            except Exception:
+                pass
+        hproc = _normalizar_handle(open_proc(0x1000, False, pid.value))
         if hproc:
+            hp = ctypes.c_void_p(hproc)
             try:
                 tam = ctypes.c_uint32(1024)
                 pbuf = ctypes.create_unicode_buffer(tam.value)
-                if kernel32.QueryFullProcessImageNameW(hproc, 0, pbuf, ctypes.byref(tam)):
+                if kernel32.QueryFullProcessImageNameW(hp, 0, pbuf, ctypes.byref(tam)):
                     proceso = os.path.basename(pbuf.value)
             finally:
-                kernel32.CloseHandle(hproc)
+                kernel32.CloseHandle(hp)
 
     class _RECT(ctypes.Structure):
         _fields_ = [
@@ -348,7 +408,7 @@ def _info_hwnd_win(hwnd: int) -> tuple[str, str, tuple[int, int, int, int] | Non
 
     rc = _RECT()
     rect: tuple[int, int, int, int] | None = None
-    if user32.GetWindowRect(hwnd, ctypes.byref(rc)):
+    if user32.GetWindowRect(h, ctypes.byref(rc)):
         rect = (rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top)
 
     return titulo, proceso, rect
@@ -357,7 +417,7 @@ def _info_hwnd_win(hwnd: int) -> tuple[str, str, tuple[int, int, int, int] | Non
 def _buscar_hwnd_win(ventana: str) -> int:
     user32 = ctypes.windll.user32
     if not ventana or not ventana.strip():
-        return int(user32.GetForegroundWindow())
+        return _get_fg_hwnd(user32)
 
     busqueda = _normalizar(ventana)
     objetivos = _ALIAS_VENTANAS.get(busqueda, (busqueda,))
@@ -368,19 +428,21 @@ def _buscar_hwnd_win(ventana: str) -> int:
     WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
 
     def _cb(hwnd, _lparam):
-        if not user32.IsWindowVisible(hwnd):
+        hwnd_int = _normalizar_handle(hwnd)
+        h = ctypes.c_void_p(hwnd_int)
+        if not user32.IsWindowVisible(h):
             return True
-        titulo, proceso, _ = _info_hwnd_win(hwnd)
+        titulo, proceso, _ = _info_hwnd_win(hwnd_int)
         if not titulo and not proceso:
             return True
         t_norm = _normalizar(titulo)
         p_norm = _normalizar(proceso)
         p_base = p_norm[:-4] if p_norm.endswith(".exe") else p_norm
         if any(obj in t_norm or obj in p_norm or obj == p_base for obj in objetivos):
-            if user32.IsIconic(hwnd):
-                encontrado_minimizado.append(int(hwnd))
+            if user32.IsIconic(h):
+                encontrado_minimizado.append(hwnd_int)
             else:
-                encontrado_visible.append(int(hwnd))
+                encontrado_visible.append(hwnd_int)
                 return False  # EnumWindows recorre en Z-order: el primero visible gana
         return True
 
@@ -674,3 +736,165 @@ def inspeccionar_ventana(ventana: str = "", max_elementos: int = 90) -> TablaEle
     if ES_WINDOWS:
         return _inspeccionar_windows(ventana=ventana, max_elementos=max_elementos)
     return _inspeccionar_linux(ventana=ventana, max_elementos=max_elementos)
+
+
+def enfocar_ventana(ventana: str) -> bool:
+    """Trae al frente una ventana abierta que coincida con `ventana` (ej. 'navegador', 'chrome')."""
+    if not ventana or not ventana.strip():
+        return False
+
+    if ES_WINDOWS:
+        hwnd = _normalizar_handle(_buscar_hwnd_win(ventana))
+        if not hwnd:
+            return False
+        user32 = ctypes.windll.user32
+        h = ctypes.c_void_p(hwnd)
+        try:
+            if user32.IsIconic(h):
+                user32.ShowWindow(h, 9)  # SW_RESTORE
+            ok_sf = bool(user32.SetForegroundWindow(h))
+            fg_actual = _get_fg_hwnd(user32)
+            if fg_actual != hwnd:
+                fg_tid = int(user32.GetWindowThreadProcessId(ctypes.c_void_p(fg_actual), None)) if fg_actual else 0
+                target_tid = int(user32.GetWindowThreadProcessId(h, None))
+                cur_tid = int(ctypes.windll.kernel32.GetCurrentThreadId())
+                adjuntos: list[tuple[int, int]] = []
+                try:
+                    if fg_tid and target_tid and fg_tid != target_tid:
+                        if user32.AttachThreadInput(ctypes.c_uint32(fg_tid), ctypes.c_uint32(target_tid), True):
+                            adjuntos.append((fg_tid, target_tid))
+                    if (
+                        fg_tid
+                        and cur_tid
+                        and cur_tid != fg_tid
+                        and (cur_tid, fg_tid) not in adjuntos
+                        and (fg_tid, cur_tid) not in adjuntos
+                    ):
+                        if user32.AttachThreadInput(ctypes.c_uint32(cur_tid), ctypes.c_uint32(fg_tid), True):
+                            adjuntos.append((cur_tid, fg_tid))
+                    user32.BringWindowToTop(h)
+                    ok_sf = bool(user32.SetForegroundWindow(h)) or ok_sf
+                finally:
+                    for t1, t2 in reversed(adjuntos):
+                        try:
+                            user32.AttachThreadInput(ctypes.c_uint32(t1), ctypes.c_uint32(t2), False)
+                        except Exception:
+                            pass
+                fg_actual = _get_fg_hwnd(user32)
+            if fg_actual == hwnd:
+                return True
+            return ok_sf if fg_actual == 0 else False
+        except Exception:
+            return False
+
+    busqueda = _normalizar(ventana)
+    objetivos = _ALIAS_VENTANAS.get(busqueda, (ventana.strip(),))
+    if shutil.which("wmctrl"):
+        for obj in objetivos:
+            cod, _ = _correr_corto(["wmctrl", "-a", obj])
+            if cod == 0:
+                return True
+    if shutil.which("xdotool"):
+        for obj in objetivos:
+            cod, _ = _correr_corto(["xdotool", "search", "--name", obj, "windowactivate"])
+            if cod == 0:
+                return True
+    return False
+
+
+def es_ventana_navegador(tabla: TablaElementos) -> bool:
+    """Indica si `tabla` pertenece a un navegador web conocido."""
+    if tabla is None:
+        return False
+    proc = _normalizar(tabla.proceso)
+    titulo = _normalizar(tabla.ventana_titulo)
+    return any(tok in proc or tok in titulo for tok in _PROCESOS_NAVEGADOR)
+
+
+def _es_marcador_omnibox(nombre_norm: str, y_rel: int) -> bool:
+    if any(m in nombre_norm for m in _MARCADORES_OMNIBOX):
+        return True
+    if y_rel < 180 and _RE_PALABRA_URL.search(nombre_norm):
+        return True
+    return False
+
+
+def buscar_campo_busqueda(
+    tabla: TablaElementos,
+    preferir_pagina: bool = True,
+) -> tuple[ElementoUI | None, str]:
+    """Localiza la mejor barra de búsqueda de la página o barra de direcciones sin capturas."""
+    if tabla is None or not tabla.elementos:
+        return None, ""
+
+    es_nav = es_ventana_navegador(tabla)
+    top_ventana = tabla.rect_ventana[1] if tabla.rect_ventana else 0
+    ancho_ventana = tabla.rect_ventana[2] if tabla.rect_ventana else 0
+    alto_ventana = tabla.rect_ventana[3] if tabla.rect_ventana else 0
+    umbral_barra = max(105, min(175, int(115 * (ancho_ventana / 1920)))) if ancho_ventana > 2200 else 115
+
+    mejor_omnibox: ElementoUI | None = None
+    puntaje_omnibox = -1.0
+    mejor_pagina: ElementoUI | None = None
+    puntaje_pagina = -1.0
+
+    for el in tabla.elementos.values():
+        if not el.habilitado or el.es_password:
+            continue
+        if el.rol not in ("Campo de texto", "Lista desplegable"):
+            continue
+        rx, ry, ancho, _alto = el.rect
+        if ancho < 70:
+            continue
+
+        n_norm = _normalizar(el.nombre)
+        y_rel = ry - top_ventana
+
+        # 1) Marcador explícito de barra de direcciones (prioridad máxima en navegador)
+        if es_nav and _es_marcador_omnibox(n_norm, y_rel):
+            p = 100.0 + min(ancho / 100.0, 20.0) - max(0, y_rel) * 0.05
+            if p > puntaje_omnibox:
+                puntaje_omnibox = p
+                mejor_omnibox = el
+            continue
+
+        # 2) Marcador explícito de búsqueda dentro de la página (YouTube, Google, Wikipedia, Amazon, etc.)
+        tiene_marcador_pag = any(m in n_norm for m in _MARCADORES_BUSQUEDA_PAGINA)
+        if tiene_marcador_pag and (not es_nav or y_rel >= 72):
+            p = 100.0
+            if n_norm in ("buscar", "search", "busqueda"):
+                p += 20.0
+            p += min(ancho / 100.0, 15.0) - max(0, y_rel) * 0.01
+            if p > puntaje_pagina:
+                puntaje_pagina = p
+                mejor_pagina = el
+            continue
+
+        # 3) Corte geométrico para barras genéricas sin etiqueta clara (consciente de DPI/ancho)
+        es_nombre_generico = n_norm in ("", "(campo de texto)", "(lista desplegable)")
+        if es_nav and ((es_nombre_generico and y_rel < umbral_barra) or y_rel < 72):
+            p = 60.0 + min(ancho / 100.0, 20.0) - max(0, y_rel) * 0.05
+            if p > puntaje_omnibox:
+                puntaje_omnibox = p
+                mejor_omnibox = el
+            continue
+
+        # 4) Campo secundario visible en la mitad superior de la página
+        if y_rel >= 95 and (alto_ventana <= 0 or y_rel <= alto_ventana * 0.55):
+            p = 40.0 + min(ancho / 100.0, 15.0) - y_rel * 0.01
+            if p > puntaje_pagina:
+                puntaje_pagina = p
+                mejor_pagina = el
+
+    if preferir_pagina:
+        if mejor_pagina is not None:
+            return mejor_pagina, "pagina"
+        if mejor_omnibox is not None:
+            return mejor_omnibox, "omnibox"
+        return None, ""
+
+    if mejor_omnibox is not None:
+        return mejor_omnibox, "omnibox"
+    if mejor_pagina is not None:
+        return mejor_pagina, "pagina"
+    return None, ""

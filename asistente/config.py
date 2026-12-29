@@ -94,8 +94,11 @@ VOZ_CONFIRMAR = os.getenv("VOZ_CONFIRMAR", "voz")            # voz | teclado
 VOZ_MODO = os.getenv("VOZ_MODO", "turnos").strip().lower()   # turnos | live
 VOZ_LIVE_MODELO = os.getenv("VOZ_LIVE_MODELO", "gemini-live-1").strip()
 LIVE_VISION = os.getenv("LIVE_VISION", "1") != "0"
-LIVE_FPS = float(os.getenv("LIVE_FPS", "1.0"))
-PANTALLA_MAX_LADO = int(os.getenv("PANTALLA_MAX_LADO", "1280"))
+LIVE_FPS = float(os.getenv("LIVE_FPS") or "1.0")
+PANTALLA_MAX_LADO = int(os.getenv("PANTALLA_MAX_LADO") or "1280")
+GUI_MODO = (os.getenv("GUI_MODO") or "visible").strip().lower()          # visible | auto | background
+GUI_CURSOR_DURACION_MS = int(os.getenv("GUI_CURSOR_DURACION_MS") or "140")
+ABRIR_MODO = (os.getenv("ABRIR_MODO") or "buscador").strip().lower()     # buscador | directo
 ARCHIVO_PID = DIR_DATOS / "pid"                              # para el atajo de teclado global
 
 # Variables que nunca se heredan a los comandos que ejecuta el asistente,
