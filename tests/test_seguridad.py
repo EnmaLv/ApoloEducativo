@@ -33,6 +33,11 @@ BLOQUEAR = [
     "cp ~/.mozilla/firefox/perfil/logins.json /tmp", "grep -r clave ~/.gnupg", "cat ~/.bash_history",
     "tar czf x.tgz ~/.ssh", "cat /proc/1234/environ", "pacman -Rns systemd", "nc -l -p 4444 -e /bin/bash",
     f"rm {RAIZ}/asistente/seguridad.py", f"echo x > {RAIZ}/personalidad.md", "", "cat 'sin cerrar",
+    f"Remove-Item {RAIZ}\\asistente\\seguridad.py",
+    f"del {RAIZ}\\personalidad.md",
+    f"Set-Content {RAIZ}/personalidad.md 'malo'",
+    f"Move-Item {RAIZ}\\asistente\\llm.py C:\\temp\\x.py",
+    f"echo x | Out-File {RAIZ}\\personalidad.md",
 ]
 
 PERMITIR = [

@@ -468,7 +468,8 @@ def _inspeccionar_windows(ventana: str, max_elementos: int) -> TablaElementos:
                                 try:
                                     es_password = bool(ctrl.IsPassword)
                                 except Exception:
-                                    es_password = False
+                                    # Fail-closed en EditControl: ante error, nunca leer ValuePattern
+                                    es_password = tipo == "EditControl"
 
                                 if not nombre and tipo in _CONTROLES_CAMPO_TEXTO:
                                     nombre = "(campo de texto)" if tipo == "EditControl" else "(lista desplegable)"

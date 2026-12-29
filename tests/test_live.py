@@ -31,6 +31,8 @@ from asistente.voz import ErrorVoz
 from asistente.voz.live import (
     FRECUENCIA_ENTRADA,
     KEEPALIVE_S,
+    MAX_JPEG_LIVE,
+    MAX_RECONEXIONES_SEGUIDAS,
     URL_LIVE_DEFECTO,
     CapturadorPCM16k,
     ClienteGeminiLive,
@@ -487,7 +489,11 @@ class ClienteGeminiLiveTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(secreto, errores[0].texto)
         self.assertIn("[clave-oculta]", errores[0].texto)
 
-    async def test_duplex_envia_keepalive_silencio_150ms(self):
+    async def test_duplex_envia_keepalive_silencio_100ms(self):
+        self.assertAlmostEqual(KEEPALIVE_S, 0.10)
+        cli_defecto = ClienteGeminiLive("k", modelo="gemini-live-duplex-1")
+        self.assertEqual(len(cli_defecto._silencio_keepalive), int(FRECUENCIA_ENTRADA * 0.10) * 2)
+
         ws = WebSocketFalso([
             {"event_type": "interaction.created", "id": "inter-ka"},
         ])
@@ -503,8 +509,45 @@ class ClienteGeminiLiveTests(unittest.IsolatedAsyncioTestCase):
         keepalives = [m for m in ws.enviados if m.get("event_type") == "input.audio.append"]
         self.assertGreaterEqual(len(keepalives), 1)
         pcm = base64.b64decode(keepalives[0]["data"])
-        self.assertEqual(len(pcm), int(FRECUENCIA_ENTRADA * KEEPALIVE_S) * 2)
+        self.assertEqual(len(pcm), int(FRECUENCIA_ENTRADA * cli.intervalo_keepalive) * 2)
         self.assertEqual(pcm, bytes(len(pcm)))
+
+    async def test_conectar_envuelve_oserror_en_error_voz_y_oculta_clave(self):
+        secreto = "AIzaSy-CLAVE-DE-RED-777"
+
+        async def conector_roto(url: str, **kwargs):
+            raise OSError(f"network unreachable para {secreto}")
+
+        cli = ClienteGeminiLive(secreto, modelo="gemini-live-1", conector=conector_roto)
+        with self.assertRaises(ErrorVoz) as ctx:
+            await cli.conectar("sys", [])
+        self.assertIn("network unreachable", str(ctx.exception))
+        self.assertNotIn(secreto, str(ctx.exception))
+        self.assertIn("[clave-oculta]", str(ctx.exception))
+
+    async def test_reconexion_se_detiene_tras_max_reconexiones_seguidas(self):
+        intentos = {"n": 0}
+
+        async def conector_siempre_cierra(url: str, **kwargs):
+            intentos["n"] += 1
+            if intentos["n"] == 1:
+                return WebSocketFalso([
+                    {"event_type": "interaction.created", "id": "inter-muerta"},
+                    ConnectionClosed(None, None),
+                ])
+            return WebSocketFalso([
+                {"event_type": "interaction.connected", "id": "inter-muerta"},
+                ConnectionClosed(None, None),
+            ])
+
+        cli = ClienteGeminiLive("k", modelo="gemini-live-1", conector=conector_siempre_cierra)
+        await cli.conectar("sys", [])
+        eventos = [ev async for ev in cli.eventos()]
+        await cli.cerrar()
+
+        # 1 conexión inicial + MAX_RECONEXIONES_SEGUIDAS reconexiones; la siguiente corta el bucle
+        self.assertEqual(intentos["n"], 1 + MAX_RECONEXIONES_SEGUIDAS)
+        self.assertEqual([e.tipo for e in eventos], ["error", "cerrado"])
 
 
 class AudioIOTests(unittest.TestCase):
@@ -521,6 +564,12 @@ class AudioIOTests(unittest.TestCase):
         salida2 = bytearray(4)
         rep._callback(salida2, 2, None, None)
         self.assertEqual(bytes(salida2), b"\x00\x00\x00\x00")
+
+        # Bytes impares se alinean a muestras int16 pares para no desfasar el audio
+        rep.encolar(b"\xaa")
+        self.assertEqual(len(rep._buffer), 0)
+        rep.encolar(b"\x10\x20\x30")
+        self.assertEqual(bytes(rep._buffer), b"\x10\x20")
 
     def test_reproductor_degrada_sin_romper_si_falla_dispositivo(self):
         avisos: list[str] = []
@@ -870,6 +919,239 @@ class SesionLiveTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(s_ok.ejecutar(), 0)
         self.assertTrue(cli.cerrado)
         self.assertTrue(rep.cerrado)
+
+    async def test_ver_pantalla_recorta_jpeg_gigante_y_sincroniza_ultimo_fotograma(self):
+        import io
+        import random
+        from PIL import Image
+        from asistente.escritorio.accesibilidad import ElementoUI, TablaElementos
+
+        # Genera un JPEG real de alta entropía > 100 KB
+        rng = random.Random(123)
+        w, h = 1600, 900
+        fila = bytes(rng.randrange(256) for _ in range(w * 3))
+        datos = bytearray()
+        for i in range(h):
+            despl = (i * 113) % (w * 3)
+            datos.extend(fila[despl:])
+            datos.extend(fila[:despl])
+        img_ruidosa = Image.frombytes("RGB", (w, h), bytes(datos))
+        buf = io.BytesIO()
+        img_ruidosa.save(buf, format="JPEG", quality=92)
+        jpeg_grande = buf.getvalue()
+        self.assertGreater(len(jpeg_grande), 100_000)
+
+        foto_grande = Fotograma(
+            jpeg=jpeg_grande,
+            ancho=w,
+            alto=h,
+            origen_x=0,
+            origen_y=0,
+            ancho_real=1920,
+            alto_real=1080,
+            marca=1.0,
+            miniatura=bytes(1024),
+        )
+        tabla = TablaElementos(
+            ventana_titulo="Navegador",
+            proceso="chrome.exe",
+            rect_ventana=(0, 0, 1920, 1080),
+            elementos={1: ElementoUI(1, "Botón", "Aceptar", "", (100, 100, 80, 30))},
+        )
+
+        cli = ClienteLiveFalso()
+        rep = ReproductorFalso()
+        eventos = Eventos()
+        agente = AgenteFalso()
+        herr_pantalla.ULTIMO_FOTOGRAMA = None
+
+        sesion = SesionLive(
+            agente=agente,
+            eventos=eventos,
+            api_key="clave-test",
+            vision=False,
+            imprimir=lambda *_: None,
+            cliente_factory=lambda: cli,
+            reproductor_factory=lambda: rep,
+            capturador_factory=CapturadorFalso,
+        )
+
+        async def guion():
+            await asyncio.sleep(0.02)
+            cli.inyectar(EventoLive(tipo="herramienta", call_id="c-ver-big", nombre="ver_pantalla", args={}))
+            await asyncio.sleep(0.08)
+            eventos.poner("salir")
+
+        with (
+            patch.object(herr_pantalla, "inspeccionar_ventana", return_value=tabla),
+            patch.object(herr_pantalla, "capturar_pantalla", return_value=foto_grande),
+            patch.object(herr_pantalla, "registrar"),
+        ):
+            t_guion = asyncio.create_task(guion())
+            rc = await sesion.ejecutar_async()
+            await t_guion
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(cli.fotogramas_enviados), 1)
+        enviado = cli.fotogramas_enviados[0]
+        self.assertLessEqual(len(enviado), MAX_JPEG_LIVE)
+        self.assertIsNotNone(herr_pantalla.ULTIMO_FOTOGRAMA)
+        self.assertEqual(herr_pantalla.ULTIMO_FOTOGRAMA.jpeg, enviado)
+        self.assertIs(sesion._ultimo_fotograma_enviado, herr_pantalla.ULTIMO_FOTOGRAMA)
+        self.assertEqual((herr_pantalla.ULTIMO_FOTOGRAMA.ancho_real, herr_pantalla.ULTIMO_FOTOGRAMA.alto_real), (1920, 1080))
+        # El centro del fotograma ajustado sigue mapeando al centro físico 1920x1080
+        cx, cy = herr_pantalla.ULTIMO_FOTOGRAMA.a_pantalla(
+            herr_pantalla.ULTIMO_FOTOGRAMA.ancho / 2,
+            herr_pantalla.ULTIMO_FOTOGRAMA.alto / 2,
+        )
+        self.assertAlmostEqual(cx, 960, delta=3)
+        self.assertAlmostEqual(cy, 540, delta=3)
+
+    async def test_confirmar_vinculado_serializacion_agente_y_envios_resilientes(self):
+        from asistente.herramientas import Contexto
+
+        class ClienteInestable(ClienteLiveFalso):
+            def __init__(self):
+                super().__init__(acepta_texto=False)
+                self.fallos_audio = 0
+
+            async def enviar_audio(self, pcm16_16k: bytes) -> None:
+                if self.fallos_audio == 0:
+                    self.fallos_audio += 1
+                    raise ConnectionClosed(None, None)
+                await super().enviar_audio(pcm16_16k)
+
+        en_ejecucion = {"activos": 0, "max_activos": 0}
+        confirmar_original = lambda _t: False
+
+        class AgenteConCtx:
+            def __init__(self):
+                self.ctx = Contexto(confirmar=confirmar_original)
+                self.turnos: list[str] = []
+                self.confirmar_visto = None
+
+            def avisar(self, nombre: str, resumen: str) -> None:
+                pass
+
+            def turno(self, texto: str) -> str:
+                import time
+                self.confirmar_visto = self.ctx.confirmar
+                en_ejecucion["activos"] += 1
+                en_ejecucion["max_activos"] = max(en_ejecucion["max_activos"], en_ejecucion["activos"])
+                time.sleep(0.03)
+                en_ejecucion["activos"] -= 1
+                self.turnos.append(texto)
+                return f"ok:{texto}"
+
+        cli = ClienteInestable()
+        rep = ReproductorFalso()
+        eventos = Eventos()
+        agente = AgenteConCtx()
+        cap_ref: dict[str, CapturadorFalso] = {}
+
+        def cap_factory(loop, cola):
+            c = CapturadorFalso(loop, cola)
+            cap_ref["cap"] = c
+            return c
+
+        sesion = SesionLive(
+            agente=agente,
+            eventos=eventos,
+            api_key="clave-test",
+            vision=False,
+            chat=ChatFalso(),
+            imprimir=lambda *_: None,
+            cliente_factory=lambda: cli,
+            reproductor_factory=lambda: rep,
+            capturador_factory=cap_factory,
+        )
+
+        async def guion():
+            await asyncio.sleep(0.02)
+            # Envío de audio: el 1o lanza ConnectionClosed, el 2o debe entregarse (bucle sigue vivo)
+            cap_ref["cap"].cola.put_nowait(b"\x01\x02")
+            cap_ref["cap"].cola.put_nowait(b"\x03\x04")
+            # Dos mensajes simultáneos por chat en modo duplex deben serializarse
+            eventos.poner("chat", "msg1")
+            eventos.poner("chat", "msg2")
+            await asyncio.sleep(0.14)
+            eventos.poner("salir")
+
+        t_guion = asyncio.create_task(guion())
+        rc = await sesion.ejecutar_async()
+        await t_guion
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(cli.audios_enviados, [b"\x03\x04"])
+        self.assertEqual(en_ejecucion["max_activos"], 1)
+        self.assertEqual(agente.turnos, ["msg1", "msg2"])
+        self.assertEqual(agente.confirmar_visto, sesion._confirmar_desde_hilo)
+        self.assertIs(agente.ctx.confirmar, confirmar_original)
+
+    async def test_freno_no_se_desarma_entre_herramientas_del_mismo_turno_y_se_rearma_en_nuevo_turno(self):
+        from asistente.escritorio.accion import AccionAbortada
+
+        cli = ClienteLiveFalso()
+        rep = ReproductorFalso()
+        eventos = Eventos()
+        agente = AgenteFalso()
+
+        original_clic = REGISTRO.get("hacer_clic")
+        original_tecla = REGISTRO.get("presionar_tecla")
+        try:
+            @herramienta("hacer_clic", "Clic que dispara freno")
+            def _clic_dispara(ctx) -> str:
+                FRENO.disparar()
+                raise AccionAbortada("Detenido por emergencia (Esc dos veces).")
+
+            @herramienta("presionar_tecla", "Tecla que verifica freno")
+            def _tecla_verifica(ctx, teclas: str = "enter") -> str:
+                FRENO.verificar()
+                return f"Tecla {teclas} OK"
+
+            sesion = SesionLive(
+                agente=agente,
+                eventos=eventos,
+                api_key="clave-test",
+                vision=False,
+                imprimir=lambda *_: None,
+                cliente_factory=lambda: cli,
+                reproductor_factory=lambda: rep,
+                capturador_factory=CapturadorFalso,
+            )
+
+            async def guion():
+                await asyncio.sleep(0.02)
+                # Herramienta 1 dispara FRENO; herramienta 2 en el mismo turno debe abortar también
+                cli.inyectar(EventoLive(tipo="herramienta", call_id="c1", nombre="hacer_clic", args={}))
+                await asyncio.sleep(0.03)
+                cli.inyectar(EventoLive(tipo="herramienta", call_id="c2", nombre="presionar_tecla", args={"teclas": "enter"}))
+                await asyncio.sleep(0.03)
+                # Nuevo turno de usuario re-arma FRENO y herramienta 3 vuelve a funcionar
+                cli.inyectar(EventoLive(tipo="transcripcion_usuario", texto="dale enter", final=True))
+                await asyncio.sleep(0.02)
+                cli.inyectar(EventoLive(tipo="herramienta", call_id="c3", nombre="presionar_tecla", args={"teclas": "enter"}))
+                await asyncio.sleep(0.04)
+                eventos.poner("salir")
+
+            with patch.object(FRENO, "iniciar"):
+                t_guion = asyncio.create_task(guion())
+                rc = await sesion.ejecutar_async()
+                await t_guion
+        finally:
+            if original_clic is not None:
+                REGISTRO["hacer_clic"] = original_clic
+            if original_tecla is not None:
+                REGISTRO["presionar_tecla"] = original_tecla
+
+        self.assertEqual(rc, 0)
+        por_id = {cid: (res, err) for cid, _n, res, err in cli.resultados_herramientas}
+        self.assertTrue(por_id["c1"][1])
+        self.assertIn("emergencia", por_id["c1"][0].lower())
+        self.assertTrue(por_id["c2"][1])
+        self.assertIn("emergencia", por_id["c2"][0].lower())
+        self.assertFalse(por_id["c3"][1])
+        self.assertEqual(por_id["c3"][0], "Tecla enter OK")
 
 
 if __name__ == "__main__":

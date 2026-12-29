@@ -78,7 +78,7 @@ def ver_pantalla(ctx, ventana: str = "", incluir_imagen: bool = True) -> str | d
                 imagen=True,
                 bytes=len(fotograma.jpeg),
             )
-            return {"texto": texto, "_imagen_jpeg": fotograma.jpeg}
+            return {"texto": texto, "_imagen_jpeg": fotograma.jpeg, "_fotograma": fotograma}
         except Exception as e:
             registrar("pantalla_ver", ventana=tabla.ventana_titulo[:80], elementos=len(tabla.elementos), imagen=False, error=str(e)[:120])
             return f"{resumen}\n(No se pudo capturar imagen de pantalla: {e})"

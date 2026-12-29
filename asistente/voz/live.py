@@ -24,7 +24,7 @@ import urllib.parse
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 
-from ..agente import _recortar, instrucciones
+from ..agente import _recortar, _sanitizar_args_log, instrucciones
 from ..config import (
     LIVE_FPS,
     LIVE_VISION,
@@ -34,7 +34,7 @@ from ..config import (
     VOZ_LIVE_MODELO,
 )
 from ..escritorio.accion import FRENO, AccionAbortada
-from ..escritorio.captura import Fotograma, capturar_pantalla, diferencia
+from ..escritorio.captura import Fotograma, ajustar_fotograma_live, capturar_pantalla, diferencia
 from ..herramientas import REGISTRO, Contexto, esquemas
 from ..herramientas import pantalla as _herr_pantalla
 from ..llm import ErrorLLM
@@ -61,7 +61,8 @@ except ImportError:  # pragma: no cover - dependencia opcional en entornos míni
 URL_LIVE_DEFECTO = "wss://generativelanguage.googleapis.com/v1beta/interactions/live"
 FRECUENCIA_ENTRADA = 16_000
 FRECUENCIA_SALIDA = 24_000
-KEEPALIVE_S = 0.15
+KEEPALIVE_S = 0.10
+MAX_RECONEXIONES_SEGUIDAS = 3
 MAX_JPEG_LIVE = 46_000
 UMBRAL_CAMBIO_FRAME = 0.012
 
@@ -255,8 +256,9 @@ class ClienteGeminiLive:
         self._envio_lock = asyncio.Lock()
         self._tarea_keepalive: asyncio.Task | None = None
         self._ultimo_audio_enviado: float = 0.0
-        # 150 ms de silencio PCM16 mono a 16 kHz = 2400 muestras * 2 bytes = 4800 bytes
-        self._silencio_keepalive = bytes(int(FRECUENCIA_ENTRADA * KEEPALIVE_S) * 2)
+        # Silencio PCM16 mono a 16 kHz equivalente a `self.intervalo_keepalive` (100 ms = 3200 B)
+        self._silencio_keepalive = bytes(int(FRECUENCIA_ENTRADA * self.intervalo_keepalive) * 2)
+        self._reconexiones_seguidas: int = 0
 
         self._eventos_pendientes: list[dict] = []
         self._llamadas_vistas: set[str] = set()
@@ -322,32 +324,54 @@ class ClienteGeminiLive:
                     raise ErrorVoz(self._limpiar_secreto(_texto_error(ev)))
                 self._eventos_pendientes.append(ev)
 
+    async def _cerrar_ws_silencioso(self) -> None:
+        ws = self._ws
+        self._ws = None
+        if ws is not None:
+            try:
+                await asyncio.wait_for(ws.close(), timeout=1.0)
+            except Exception:
+                pass
+
     async def conectar(self, instrucciones_sistema: str, esquemas_herramientas: list[dict]) -> None:
         """Abre el WebSocket, envía `interaction.create` y espera confirmación."""
         self._cerrado = False
+        self._reconexiones_seguidas = 0
         self._eventos_pendientes.clear()
         self._llamadas_vistas.clear()
         self._fuentes_transcripcion.clear()
         self._texto_transcripcion.clear()
         self._texto_interim.clear()
 
-        self._ws = await self._abrir_ws()
-        inicio = crear_evento_inicio(
-            modelo=self.modelo,
-            instrucciones_sistema=instrucciones_sistema,
-            esquemas_herramientas=esquemas_herramientas,
-            voz=self.voz,
-            nivel_pensamiento=self.nivel_pensamiento,
-        )
-        await self._enviar_json(inicio)
-        await self._esperar_handshake(self.timeout_inicio)
+        try:
+            self._ws = await self._abrir_ws()
+            inicio = crear_evento_inicio(
+                modelo=self.modelo,
+                instrucciones_sistema=instrucciones_sistema,
+                esquemas_herramientas=esquemas_herramientas,
+                voz=self.voz,
+                nivel_pensamiento=self.nivel_pensamiento,
+            )
+            await self._enviar_json(inicio)
+            await self._esperar_handshake(self.timeout_inicio)
+        except ErrorVoz:
+            await self._cerrar_ws_silencioso()
+            raise
+        except (asyncio.CancelledError, KeyboardInterrupt):
+            await self._cerrar_ws_silencioso()
+            raise
+        except Exception as exc:
+            await self._cerrar_ws_silencioso()
+            detalle = self._limpiar_secreto(str(exc)) or type(exc).__name__
+            raise ErrorVoz(f"No se pudo conectar a Gemini Live: {detalle}") from exc
+
         self._ultimo_audio_enviado = time.monotonic()
 
         if self.es_duplex:
             self._tarea_keepalive = asyncio.create_task(self._keepalive_loop())
 
     async def _keepalive_loop(self) -> None:
-        """En `gemini-live-duplex-1`, envía 150 ms de silencio PCM cuando el micro calla."""
+        """En `gemini-live-duplex-1`, envía silencio PCM cuando el micro calla."""
         try:
             while not self._cerrado:
                 await asyncio.sleep(self.intervalo_keepalive)
@@ -366,15 +390,12 @@ class ClienteGeminiLive:
         """Reabre el WebSocket y retoma la misma `interaction_id` de forma transparente."""
         if self._cerrado or not self.interaction_id:
             return False
+        self._reconexiones_seguidas += 1
+        if self._reconexiones_seguidas > MAX_RECONEXIONES_SEGUIDAS:
+            return False
         self._reconectando = True
         try:
-            ws_viejo = self._ws
-            self._ws = None
-            if ws_viejo is not None:
-                try:
-                    await asyncio.wait_for(ws_viejo.close(), timeout=1.0)
-                except Exception:
-                    pass
+            await self._cerrar_ws_silencioso()
             self._ws = await self._abrir_ws()
             await self._enviar_json({
                 "event_type": "interaction.connect",
@@ -594,6 +615,8 @@ class ClienteGeminiLive:
 
             for ev in lote:
                 decodificados, accion = self._decodificar_evento(ev)
+                if accion != "reconectar":
+                    self._reconexiones_seguidas = 0
                 for item in decodificados:
                     yield item
                 if accion == "reconectar":
@@ -697,6 +720,12 @@ class ReproductorPCM24k:
     def encolar(self, pcm_bytes: bytes) -> None:
         """Encola PCM16 24 kHz para reproducción inmediata."""
         if not pcm_bytes or self._cerrado:
+            return
+        # Mantener alineación de muestras int16 (2 bytes por muestra)
+        sobrante = len(pcm_bytes) % 2
+        if sobrante:
+            pcm_bytes = pcm_bytes[:-sobrante]
+        if not pcm_bytes:
             return
         self._asegurar_stream()
         if self._fallo_dispositivo:
@@ -853,6 +882,7 @@ class SesionLive:
         self._ultimo_texto_usuario: str = ""
         self._permiso_futuro: asyncio.Future | None = None
         self._tareas_aux: set[asyncio.Task] = set()
+        self._agente_lock: asyncio.Lock = asyncio.Lock()
 
     def _guardar(self, rol: str, texto: str, via: str = "voz") -> None:
         if self.historial and texto and texto.strip():
@@ -905,16 +935,19 @@ class SesionLive:
     async def _ejecutar_herramienta(self, call_id: str, nombre: str, args: dict) -> None:
         assert self._cliente is not None
         self._marca_ultima_herramienta = time.monotonic()
-        if nombre in _HERRAMIENTAS_GUI:
-            FRENO.armar()
 
         h = REGISTRO.get(nombre)
         if not h:
             err = f"La herramienta «{nombre}» no existe. Disponibles: {', '.join(REGISTRO)}"
-            await self._cliente.enviar_resultado_herramienta(call_id, nombre, err, es_error=True)
+            try:
+                await self._cliente.enviar_resultado_herramienta(call_id, nombre, err, es_error=True)
+            except (ConnectionClosed, OSError, ErrorVoz):
+                pass
             return
 
-        resumen_args = ", ".join(f"{k}={str(v)[:70]!r}" for k, v in (args or {}).items())
+        args_dict = args or {}
+        args_log = _sanitizar_args_log(nombre, args_dict)
+        resumen_args = ", ".join(f"{k}={str(v)[:70]!r}" for k, v in args_log.items())
         if hasattr(self.agente, "avisar") and callable(self.agente.avisar):
             try:
                 self.agente.avisar(nombre, resumen_args)
@@ -925,7 +958,7 @@ class SesionLive:
         ctx_live = Contexto(confirmar=self._confirmar_desde_hilo)
         es_error = False
         try:
-            res = await asyncio.to_thread(h.funcion, ctx_live, **(args or {}))
+            res = await asyncio.to_thread(h.funcion, ctx_live, **args_dict)
         except AccionAbortada as exc:
             es_error = True
             res = str(exc)
@@ -938,44 +971,99 @@ class SesionLive:
             es_error = True
             res = f"Error interno en {nombre}: {type(exc).__name__}: {exc}"
 
-        if isinstance(res, dict) and "_imagen_jpeg" in res:
-            img_bytes = res.get("_imagen_jpeg")
-            if isinstance(img_bytes, (bytes, bytearray)) and img_bytes:
-                await self._cliente.enviar_fotograma(bytes(img_bytes))
-                self._marca_ultimo_envio_vision = time.monotonic()
+        if nombre in _HERRAMIENTAS_GUI and FRENO.abortado():
+            if self._reproductor is not None:
+                self._reproductor.vaciar()
+
+        if isinstance(res, dict) and ("_imagen_jpeg" in res or "_fotograma" in res):
+            fotograma_res = res.get("_fotograma")
+            if not isinstance(fotograma_res, Fotograma):
+                fotograma_res = None
+            raw_img = res.get("_imagen_jpeg")
+            if isinstance(raw_img, (bytes, bytearray)) and raw_img:
+                img_bytes = bytes(raw_img)
+            elif fotograma_res is not None:
+                img_bytes = fotograma_res.jpeg
+            else:
+                img_bytes = b""
+
             salida = str(res.get("texto", ""))
+            fotograma_live: Fotograma | None = None
+
+            if fotograma_res is not None:
+                fotograma_live = ajustar_fotograma_live(fotograma_res, max_bytes=MAX_JPEG_LIVE)
+                img_bytes = fotograma_live.jpeg
+                if (fotograma_live.ancho, fotograma_live.alto) != (fotograma_res.ancho, fotograma_res.alto):
+                    salida = salida.replace(
+                        f"{fotograma_res.ancho}x{fotograma_res.alto} px",
+                        f"{fotograma_live.ancho}x{fotograma_live.alto} px",
+                    )
+            elif img_bytes:
+                base = _herr_pantalla.ULTIMO_FOTOGRAMA
+                if base is not None and base.jpeg == img_bytes:
+                    fotograma_live = ajustar_fotograma_live(base, max_bytes=MAX_JPEG_LIVE)
+                    img_bytes = fotograma_live.jpeg
+                elif len(img_bytes) > MAX_JPEG_LIVE:
+                    tmp_foto = Fotograma(
+                        jpeg=img_bytes,
+                        ancho=0,
+                        alto=0,
+                        origen_x=0,
+                        origen_y=0,
+                        ancho_real=0,
+                        alto_real=0,
+                        marca=time.monotonic(),
+                        miniatura=b"",
+                    )
+                    fotograma_ajustado = ajustar_fotograma_live(tmp_foto, max_bytes=MAX_JPEG_LIVE)
+                    img_bytes = fotograma_ajustado.jpeg
+
+            if img_bytes:
+                try:
+                    await self._cliente.enviar_fotograma(img_bytes)
+                except (ConnectionClosed, OSError, ErrorVoz):
+                    pass
+                else:
+                    self._marca_ultimo_envio_vision = time.monotonic()
+                    if fotograma_live is not None:
+                        _herr_pantalla.ULTIMO_FOTOGRAMA = fotograma_live
+                        self._ultimo_fotograma_enviado = fotograma_live
         else:
             salida = str(res)
 
-        registrar("herramienta", nombre=nombre, args=args, resultado=salida[:300], via="live")
-        await self._cliente.enviar_resultado_herramienta(
-            call_id,
-            nombre,
-            _recortar(salida),
-            es_error=es_error,
-        )
+        registrar("herramienta", nombre=nombre, args=args_log, resultado=salida[:300], via="live")
+        try:
+            await self._cliente.enviar_resultado_herramienta(
+                call_id,
+                nombre,
+                _recortar(salida),
+                es_error=es_error,
+            )
+        except (ConnectionClosed, OSError, ErrorVoz):
+            pass
         self._marca_ultima_herramienta = time.monotonic()
 
         if nombre in _HERRAMIENTAS_REFRESCO_VISION and self.vision:
             self._registrar_tarea(asyncio.create_task(self._programar_refresco_vision(self._retardo_refresco_vision)))
 
     async def _atender_por_agente(self, texto: str, via: str) -> None:
-        self.chat.enviar(evento="estado", valor="pensando")
-        if via != "chat":
-            self.ui.mostrar("pensando", usuario=texto)
-        try:
-            respuesta = await asyncio.to_thread(self.agente.turno, texto)
-        except ErrorLLM as exc:
-            respuesta = f"No pude responder por texto: {exc}"
-            self.imprimir(f"{ROJO}{exc}{FIN}")
-        except Exception as exc:
-            respuesta = f"Error atendiendo el mensaje: {exc}"
-            self.imprimir(f"{ROJO}{exc}{FIN}")
-        self.imprimir(f"\n{NEGRITA}{NOMBRE}{FIN} > {respuesta}")
-        self._guardar("asistente", respuesta, via=via)
-        self.chat.enviar(evento="estado", valor="escuchando" if self.escuchando else "libre")
-        if via != "chat":
-            self.ui.mostrar("respuesta", usuario=texto, texto=respuesta)
+        async with self._agente_lock:
+            self.chat.enviar(evento="estado", valor="pensando")
+            if via != "chat":
+                self.ui.mostrar("pensando", usuario=texto)
+            try:
+                respuesta = await asyncio.to_thread(self.agente.turno, texto)
+            except ErrorLLM as exc:
+                respuesta = f"No pude responder por texto: {exc}"
+                self.imprimir(f"{ROJO}{exc}{FIN}")
+            except Exception as exc:
+                respuesta = f"Error atendiendo el mensaje: {exc}"
+                self.imprimir(f"{ROJO}{exc}{FIN}")
+            self.imprimir(f"\n{NEGRITA}{NOMBRE}{FIN} > {respuesta}")
+            self._guardar("asistente", respuesta, via=via)
+            self.chat.enviar(evento="estado", valor="escuchando" if self.escuchando else "libre")
+            if via != "chat":
+                self.ui.mostrar("respuesta", usuario=texto, texto=respuesta)
 
     async def _manejar_evento_ui(self, tipo: str, dato) -> None:
         assert self._salir is not None
@@ -1028,11 +1116,15 @@ class SesionLive:
                     return
 
             via = "chat" if tipo == "chat" else "terminal"
+            FRENO.armar()
             self._guardar("usuario", texto, via=via)
             if self._reproductor is not None:
                 self._reproductor.vaciar()
             assert self._cliente is not None
-            enviado = await self._cliente.enviar_texto(texto, inmediato=True)
+            try:
+                enviado = await self._cliente.enviar_texto(texto, inmediato=True)
+            except (ConnectionClosed, OSError, ErrorVoz):
+                enviado = False
             if enviado:
                 self._ultimo_texto_usuario = texto
                 self.chat.enviar(evento="estado", valor="pensando")
@@ -1091,7 +1183,10 @@ class SesionLive:
                 if espera_pcm in hechas:
                     pcm = espera_pcm.result()
                     if self.escuchando and pcm:
-                        await self._cliente.enviar_audio(pcm)
+                        try:
+                            await self._cliente.enviar_audio(pcm)
+                        except (ConnectionClosed, OSError, ErrorVoz):
+                            pass
         except asyncio.CancelledError:
             return
 
@@ -1128,10 +1223,14 @@ class SesionLive:
                             or cambio >= UMBRAL_CAMBIO_FRAME
                             or keepalive_vencido
                         ):
-                            await self._cliente.enviar_fotograma(actual.jpeg)
-                            self._ultimo_fotograma_enviado = actual
-                            self._marca_ultimo_envio_vision = ahora
-                            _herr_pantalla.ULTIMO_FOTOGRAMA = actual
+                            try:
+                                await self._cliente.enviar_fotograma(actual.jpeg)
+                            except (ConnectionClosed, OSError, ErrorVoz):
+                                pass
+                            else:
+                                self._ultimo_fotograma_enviado = actual
+                                self._marca_ultimo_envio_vision = ahora
+                                _herr_pantalla.ULTIMO_FOTOGRAMA = actual
 
                 espera_forzado = asyncio.create_task(self._forzar_fotograma.wait())
                 espera_fin = asyncio.create_task(self._salir.wait())
@@ -1158,6 +1257,7 @@ class SesionLive:
                     if self.escuchando:
                         self.ui.mostrar("escuchando", pista="Modo Live activo · Alt+Espacio pausa")
                 elif ev.tipo == "transcripcion_usuario":
+                    FRENO.armar()
                     self._ultimo_texto_usuario = ev.texto
                     if ev.final:
                         self.imprimir(f"{VERDE}tú (live) > {FIN}{ev.texto}")
@@ -1199,10 +1299,17 @@ class SesionLive:
         self._loop = asyncio.get_running_loop()
         self._salir = asyncio.Event()
         self._forzar_fotograma = asyncio.Event()
+        self._agente_lock = asyncio.Lock()
         self._ultimo_fotograma_enviado = None
         self._marca_ultima_herramienta = 0.0
         self._marca_ultimo_envio_vision = 0.0
         self._tareas_aux.clear()
+        FRENO.armar()
+
+        ctx_agente = getattr(self.agente, "ctx", None)
+        confirmar_anterior = getattr(ctx_agente, "confirmar", None) if ctx_agente is not None else None
+        if ctx_agente is not None:
+            ctx_agente.confirmar = self._confirmar_desde_hilo
 
         cola_audio: asyncio.Queue[bytes] = asyncio.Queue(maxsize=32)
         self._cliente = (
@@ -1255,6 +1362,8 @@ class SesionLive:
             self.ui.mostrar("aviso", texto=str(exc))
             return 1
         finally:
+            if ctx_agente is not None:
+                ctx_agente.confirmar = confirmar_anterior
             if self._salir is not None:
                 self._salir.set()
             if self._permiso_futuro is not None and not self._permiso_futuro.done():

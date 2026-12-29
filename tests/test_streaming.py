@@ -91,11 +91,15 @@ class StreamingLLM(unittest.TestCase):
         })
 
     def test_reensambla_tool_calls_fragmentadas(self):
+        class ExtraPydanticFalso:
+            def model_dump(self, exclude_none: bool = False):
+                return {"google": {"thought_signature": "sig123"}}
+
         def crear(**kwargs):
             return iter([
                 SimpleNamespace(choices=[]),  # chunk vacío (ej. usage final)
                 _chunk_tc(0, id="call_1", name="buscar_clima", arguments='{"ubic',
-                          extra={"google": {"thought_signature": "sig123"}}),
+                          extra=ExtraPydanticFalso()),
                 _chunk_tc(0, arguments='acion": '),
                 _chunk_tc(0, arguments='"Caracas"}'),
             ])
@@ -110,7 +114,10 @@ class StreamingLLM(unittest.TestCase):
         self.assertEqual(tc["id"], "call_1")
         self.assertEqual(tc["function"]["name"], "buscar_clima")
         self.assertEqual(json.loads(tc["function"]["arguments"]), {"ubicacion": "Caracas"})
+        self.assertIsInstance(tc["extra_content"], dict)
         self.assertEqual(tc["extra_content"], {"google": {"thought_signature": "sig123"}})
+        # Garantiza serialización JSON pura
+        self.assertEqual(json.loads(json.dumps(tc["extra_content"])), {"google": {"thought_signature": "sig123"}})
 
     def test_failover_automatico_y_reposo(self):
         llamadas: list[str] = []
@@ -137,16 +144,28 @@ class StreamingLLM(unittest.TestCase):
         self.assertGreater(cadena.en_reposo["p1"], time.time())
 
     def test_multimodal_se_preserva_y_reintenta_sin_imagen_si_400(self):
+        msg_usuario = {"role": "user", "content": "¿Qué ves en pantalla?"}
         msg_img = mensaje_imagen_usuario(b"\xff\xd8\xff\xe0TEST", nota="Pantalla actual.")
         self.assertTrue(msg_img.get("_efimero_imagen"))
-        limpios = _limpiar([msg_img], "gemini")
-        self.assertNotIn("_efimero_imagen", limpios[0])
-        self.assertIsInstance(limpios[0]["content"], list)
-        self.assertEqual(limpios[0]["content"][1]["type"], "image_url")
-        self.assertTrue(limpios[0]["content"][1]["image_url"]["url"].startswith("data:image/jpeg;base64,"))
+        limpios = _limpiar([msg_usuario, msg_img], "gemini")
+        self.assertNotIn("_efimero_imagen", limpios[1])
+        self.assertIsInstance(limpios[1]["content"], list)
+        self.assertEqual(limpios[1]["content"][1]["type"], "image_url")
+        self.assertTrue(limpios[1]["content"][1]["image_url"]["url"].startswith("data:image/jpeg;base64,"))
 
-        sin_img = _quitar_imagenes([msg_img])
-        self.assertEqual(sin_img[0]["content"], "Pantalla actual.")
+        # Los mensajes efímeros de imagen se descartan completos para no dejar texto huérfano
+        sin_img = _quitar_imagenes([msg_usuario, msg_img])
+        self.assertEqual(sin_img, [msg_usuario])
+
+        # Un mensaje multimodal normal (no efímero) conserva su parte de texto
+        msg_no_efimero = {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Describe esta foto."},
+                {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,AAAA"}},
+            ],
+        }
+        self.assertEqual(_quitar_imagenes([msg_no_efimero]), [{"role": "user", "content": "Describe esta foto."}])
 
         intentos: list[list[dict]] = []
 
@@ -157,11 +176,12 @@ class StreamingLLM(unittest.TestCase):
             return iter([_chunk_texto("Usé la tabla de texto.")])
 
         cadena = _cadena(("groq", "texto-solo", _cliente_falso(crear_solo_texto)))
-        resp = cadena.completar_stream([msg_img], [])
+        resp = cadena.completar_stream([msg_usuario, msg_img], [])
 
         self.assertEqual(len(intentos), 2)
-        self.assertIsInstance(intentos[0][0]["content"], list)
-        self.assertEqual(intentos[1][0]["content"], "Pantalla actual.")
+        self.assertEqual(len(intentos[0]), 2)
+        self.assertIsInstance(intentos[0][1]["content"], list)
+        self.assertEqual(intentos[1], [msg_usuario])
         self.assertEqual(resp["content"], "Usé la tabla de texto.")
         self.assertNotIn("groq", cadena.en_reposo)
 

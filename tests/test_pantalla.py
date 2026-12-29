@@ -26,7 +26,7 @@ from asistente.escritorio.accion import (
     parsear_combinacion,
     presionar_combinacion,
 )
-from asistente.escritorio.captura import Fotograma, capturar_pantalla, diferencia
+from asistente.escritorio.captura import Fotograma, ajustar_fotograma_live, capturar_pantalla, diferencia
 from asistente.herramientas import Contexto, REGISTRO
 from asistente.herramientas import pantalla as herr_pantalla
 
@@ -120,6 +120,39 @@ class TestCaptura(unittest.TestCase):
         self.assertLessEqual(max(foto.ancho, foto.alto), 640)
         self.assertEqual(len(foto.miniatura), 1024)
 
+    def test_ajustar_fotograma_live_mantiene_escala_fisica(self):
+        import io
+        rng = random.Random(7)
+        w, h = 1400, 800
+        fila = bytes(rng.randrange(256) for _ in range(w * 3))
+        datos = bytearray()
+        for i in range(h):
+            despl = (i * 89) % (w * 3)
+            datos.extend(fila[despl:])
+            datos.extend(fila[:despl])
+        img = Image.frombytes("RGB", (w, h), bytes(datos))
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=92)
+        grande = Fotograma(
+            jpeg=buf.getvalue(),
+            ancho=w,
+            alto=h,
+            origen_x=100,
+            origen_y=50,
+            ancho_real=2800,
+            alto_real=1600,
+            marca=1.0,
+            miniatura=bytes(1024),
+        )
+        self.assertGreater(len(grande.jpeg), 100_000)
+        ajustado = ajustar_fotograma_live(grande, max_bytes=46_000)
+        self.assertLessEqual(len(ajustado.jpeg), 46_000)
+        self.assertEqual((ajustado.ancho_real, ajustado.alto_real), (2800, 1600))
+        self.assertEqual((ajustado.origen_x, ajustado.origen_y), (100, 50))
+        cx, cy = ajustado.a_pantalla(ajustado.ancho / 2, ajustado.alto / 2)
+        self.assertAlmostEqual(cx, 100 + 1400, delta=4)
+        self.assertAlmostEqual(cy, 50 + 800, delta=4)
+
 
 class TestAccesibilidad(unittest.TestCase):
     def _tabla_youtube(self) -> TablaElementos:
@@ -173,6 +206,56 @@ class TestAccesibilidad(unittest.TestCase):
 
         # Sin coincidencia
         self.assertIsNone(tabla.buscar("zzzz_inexistente_12345"))
+
+    def test_is_password_fail_closed_en_edit_control(self):
+        class _RectFalso:
+            left, top, right, bottom = 10, 20, 210, 50
+
+        class _EditRoto:
+            ControlTypeName = "EditControl"
+            IsOffscreen = False
+            BoundingRectangle = _RectFalso()
+            Name = "Clave"
+            IsEnabled = True
+
+            @property
+            def IsPassword(self):
+                raise RuntimeError("COM failure")
+
+            def GetPattern(self, _pid):
+                raise AssertionError("No debe leer ValuePattern si IsPassword falló en EditControl")
+
+            def GetChildren(self):
+                return []
+
+        class _RaizFalsa:
+            def GetChildren(self):
+                return [_EditRoto()]
+
+        class _InitCtx:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        auto_falso = SimpleNamespace(
+            UIAutomationInitializerInThread=_InitCtx,
+            ControlFromHandle=lambda _hwnd: _RaizFalsa(),
+            PatternId=SimpleNamespace(ValuePattern=10002),
+        )
+        with (
+            patch.object(accesibilidad, "asegurar_dpi"),
+            patch.object(accesibilidad, "_buscar_hwnd_win", return_value=12345),
+            patch.object(accesibilidad, "_info_hwnd_win", return_value=("Login", "app.exe", (0, 0, 800, 600))),
+            patch.dict(sys.modules, {"uiautomation": auto_falso}),
+        ):
+            tabla = accesibilidad._inspeccionar_windows("", max_elementos=10)
+        self.assertEqual(len(tabla.elementos), 1)
+        el = tabla.elementos[1]
+        self.assertTrue(el.es_password)
+        self.assertEqual(el.valor, "")
+        self.assertIn("[campo protegido]", tabla.formatear())
 
     @unittest.skipUnless(sys.platform == "win32", "Solo aplica a UI Automation en Windows")
     def test_inspeccionar_ventana_smoke_en_hilo_windows(self):

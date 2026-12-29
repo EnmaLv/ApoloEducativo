@@ -73,6 +73,18 @@ def _recortar(texto: str) -> str:
     return f"{texto[:mitad]}\n[... {len(texto) - MAX_SALIDA} caracteres omitidos ...]\n{texto[-mitad:]}"
 
 
+def _sanitizar_args_log(nombre: str, args: dict) -> dict:
+    """Redacta texto escrito en pantalla para evitar volcar claves o mensajes en logs."""
+    if not isinstance(args, dict):
+        return args
+    if nombre in ("escribir_en_pantalla", "instantaneo:escribir", "escribir") and "texto" in args:
+        copia = dict(args)
+        val = copia.get("texto")
+        copia["texto"] = f"[{len(str(val))} caracteres]"
+        return copia
+    return args
+
+
 MODO_VOZ = """
 
 ## Modo voz activo
@@ -126,10 +138,12 @@ class Agente:
         self.modo_voz = False           # lo activa la sesión de voz
         self.usar_instantaneo = usar_instantaneo
         self.instantaneo = MotorInstantaneo()
+        self.ultimo_origen: str | None = None
 
     def reiniciar(self) -> None:
         self.historial = []
         self.instantaneo = MotorInstantaneo()
+        self.ultimo_origen = None
 
     def _ventana(self) -> list[dict]:
         """Últimos mensajes, cortando siempre en un mensaje del usuario para no
@@ -150,16 +164,12 @@ class Agente:
         datos = accion.datos
         try:
             if tipo == "scroll":
-                _accion_gui.FRENO.armar()
                 _accion_gui.desplazar(dy_lineas=datos["dy"], dx_lineas=datos.get("dx", 0))
             elif tipo == "tecla":
-                _accion_gui.FRENO.armar()
                 _accion_gui.presionar_combinacion(datos["teclas"])
             elif tipo == "clic":
-                _accion_gui.FRENO.armar()
                 _accion_gui.clic_punto(None, None, boton=datos["boton"], doble=datos["doble"])
             elif tipo == "escribir":
-                _accion_gui.FRENO.armar()
                 _accion_gui.escribir_texto(datos["texto"])
             elif tipo == "abrir":
                 destino = datos["destino"]
@@ -186,8 +196,9 @@ class Agente:
         except (OSError, RuntimeError, ValueError) as e:
             return f"No pude ejecutar esa acción: {e}"
 
-        self.avisar(f"instantaneo:{tipo}", str(datos))
-        registrar("instantaneo", accion=tipo, datos=datos)
+        datos_log = _sanitizar_args_log(f"instantaneo:{tipo}", datos)
+        self.avisar(f"instantaneo:{tipo}", str(datos_log))
+        registrar("instantaneo", accion=tipo, datos=datos_log)
         return accion.respuesta
 
     def _usar(self, llamada: dict) -> tuple[str, bytes | None]:
@@ -201,9 +212,8 @@ class Agente:
                 raise ValueError("los argumentos deben ser un objeto")
         except ValueError as e:
             return f"Argumentos inválidos (JSON): {e}", None
-        self.avisar(nombre, ", ".join(f"{k}={str(v)[:70]!r}" for k, v in args.items()))
-        if nombre in _HERRAMIENTAS_GUI:
-            _accion_gui.FRENO.armar()
+        args_log = _sanitizar_args_log(nombre, args)
+        self.avisar(nombre, ", ".join(f"{k}={str(v)[:70]!r}" for k, v in args_log.items()))
         try:
             resultado = h.funcion(self.ctx, **args)
         except TypeError as e:
@@ -216,15 +226,20 @@ class Agente:
             texto_res = str(resultado.get("texto", ""))
         else:
             texto_res, img = str(resultado), None
-        registrar("herramienta", nombre=nombre, args=args, resultado=texto_res[:300])
+        registrar("herramienta", nombre=nombre, args=args_log, resultado=texto_res[:300])
         return _recortar(texto_res), img
 
     def turno(self, texto: str, al_delta: Callable[[str], None] | None = None) -> str:
+        # Armar el freno Esc x2 UNA sola vez al inicio del turno de usuario,
+        # nunca antes de cada herramienta dentro de un lote multi-herramienta.
+        _accion_gui.FRENO.armar()
+
         if self.usar_instantaneo:
             accion = self.instantaneo.interpretar(texto)
             if accion is not None:
                 resp_inst = self.ejecutar_instantaneo(accion)
                 if resp_inst is not None:
+                    self.ultimo_origen = "instantaneo"
                     registrar("usuario", texto=texto)
                     self.historial.append({"role": "user", "content": texto})
                     self.historial.append({
@@ -240,21 +255,35 @@ class Agente:
         registrar("usuario", texto=texto)
         self.historial.append({"role": "user", "content": texto})
         imagenes_pendientes: list[bytes] = []
+        emitio_algun_delta = False
         for _ in range(MAX_PASOS):
             mensajes = [{"role": "system", "content": instrucciones(self.modo_voz)}] + self._ventana()
             if imagenes_pendientes:
                 mensajes.extend(mensaje_imagen_usuario(img) for img in imagenes_pendientes)
                 imagenes_pendientes = []
+            emitio_este_paso = False
+
+            def _on_delta(delta: str) -> None:
+                nonlocal emitio_algun_delta, emitio_este_paso
+                if delta:
+                    emitio_algun_delta = True
+                    emitio_este_paso = True
+                    assert al_delta is not None
+                    al_delta(delta)
+
             if al_delta is not None and hasattr(self.llm, "completar_stream"):
-                respuesta = self.llm.completar_stream(mensajes, herramientas.esquemas(), al_texto=al_delta)
+                respuesta = self.llm.completar_stream(mensajes, herramientas.esquemas(), al_texto=_on_delta)
             else:
                 respuesta = self.llm.completar(mensajes, herramientas.esquemas())
             self.historial.append(respuesta)
+            self.ultimo_origen = respuesta.get("_proveedor") or getattr(self.llm, "ultimo", None)
             llamadas = respuesta.get("tool_calls") or []
             if not llamadas:
                 final = (respuesta.get("content") or "").strip() or "(sin respuesta)"
                 registrar("asistente", texto=final, proveedor=respuesta.get("_proveedor"))
                 return final
+            if al_delta is not None and emitio_este_paso:
+                al_delta("\n")
             for llamada in llamadas:
                 contenido_tool, img = self._usar(llamada)
                 self.historial.append({
@@ -266,5 +295,8 @@ class Agente:
                     imagenes_pendientes.append(img)
         aviso = f"Me detuve: llegué al máximo de {MAX_PASOS} pasos seguidos sin terminar. Dime cómo seguir."
         self.historial.append({"role": "assistant", "content": aviso})
+        self.ultimo_origen = getattr(self.llm, "ultimo", None)
+        if al_delta is not None:
+            al_delta(("\n" if emitio_algun_delta else "") + aviso)
         registrar("limite_pasos")
         return aviso

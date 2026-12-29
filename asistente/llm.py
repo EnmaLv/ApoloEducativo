@@ -49,6 +49,8 @@ def _quitar_imagenes(mensajes: list[dict]) -> list[dict]:
     """Elimina bloques `image_url` para respaldar proveedores solo-texto."""
     salida: list[dict] = []
     for m in mensajes:
+        if m.get("_efimero_imagen"):
+            continue
         contenido = m.get("content")
         if not isinstance(contenido, list) or not any(
             isinstance(item, dict) and item.get("type") == "image_url" for item in contenido
@@ -61,8 +63,6 @@ def _quitar_imagenes(mensajes: list[dict]) -> list[dict]:
             if not (isinstance(item, dict) and item.get("type") == "image_url")
         ]
         if not restantes:
-            if m.get("_efimero_imagen"):
-                continue
             copia = dict(m)
             copia["content"] = ""
             salida.append(copia)
@@ -70,8 +70,6 @@ def _quitar_imagenes(mensajes: list[dict]) -> list[dict]:
 
         if all(isinstance(item, dict) and item.get("type") == "text" for item in restantes):
             texto = "\n".join(str(item.get("text", "")).strip() for item in restantes if str(item.get("text", "")).strip())
-            if not texto and m.get("_efimero_imagen"):
-                continue
             copia = dict(m)
             copia["content"] = texto
             salida.append(copia)
@@ -142,12 +140,16 @@ def _acumular_tool_call(acumulador: dict[int, dict], tc) -> None:
 
     extra_content = getattr(tc, "extra_content", None)
     if extra_content is not None and "extra_content" not in entrada:
+        if hasattr(extra_content, "model_dump"):
+            extra_content = extra_content.model_dump(exclude_none=True)
         entrada["extra_content"] = extra_content
     else:
         model_extra = getattr(tc, "model_extra", None)
         if isinstance(model_extra, dict):
             for k, v in model_extra.items():
                 if v is not None and k not in entrada:
+                    if hasattr(v, "model_dump"):
+                        v = v.model_dump(exclude_none=True)
                     entrada[k] = v
 
 

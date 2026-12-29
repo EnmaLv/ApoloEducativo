@@ -209,7 +209,8 @@ class TestIntegracionSkydive(unittest.TestCase):
         mock_scroll.assert_called_once_with(dy_lineas=-2, dx_lineas=0)
         mock_tecla.assert_called_once_with("ctrl+tab")
         mock_abrir.assert_called_once_with(agente.ctx, "https://youtube.com")
-        self.assertEqual(mock_armar.call_count, 2)
+        self.assertEqual(mock_armar.call_count, 3)
+        self.assertEqual(agente.ultimo_origen, "instantaneo")
         self.assertEqual([a[0] for a in avisos], ["instantaneo:scroll", "instantaneo:tecla", "instantaneo:abrir"])
 
         # Carpeta común del home ("abre descargas") se abre directo con sistema.abrir
@@ -457,6 +458,151 @@ class TestIntegracionSkydive(unittest.TestCase):
         self.assertEqual(ui.cierres, 0)
         self.assertEqual(chat.cierres, 0)
         self.assertFalse(eventos.hay(), "No debe dejar '_fin_live' en la cola si _bucle_eventos_ui nunca inició")
+
+    def test_7_modo_live_cae_a_sesion_voz_cuando_abrir_ws_lanza_oserror(self) -> None:
+        from asistente.voz.live import ClienteGeminiLive
+
+        ui = BurbujaEspia()
+        chat = ChatEspia()
+        sesion_voz_ejecutada = {"ok": False}
+
+        async def abrir_ws_roto(self_cli):
+            raise OSError("network unreachable")
+
+        class SesionVozEspia:
+            def __init__(self, *args, **kwargs):
+                self.ui = kwargs.get("ui")
+
+            def ejecutar(self) -> int:
+                sesion_voz_ejecutada["ok"] = True
+                return 0
+
+        llm = LLMStreamGuion([])
+        agente = Agente(llm, confirmar=lambda _: True)
+
+        with (
+            patch.object(cli, "ya_en_marcha", return_value=None),
+            patch.dict(os.environ, {"GEMINI_API_KEY": "clave-live-falsa"}),
+            patch("asistente.interfaz.puente.crear", return_value=ui),
+            patch("asistente.interfaz.puente.Chat", return_value=chat),
+            patch("asistente.voz.sesion.conectar_entradas"),
+            patch.object(ClienteGeminiLive, "_abrir_ws", abrir_ws_roto),
+            patch("asistente.voz.escuchar.Microfono", MicSimple),
+            patch("asistente.voz.hablar.Voz", VozConCola),
+            patch("asistente.voz.sesion.SesionVoz", SesionVozEspia),
+        ):
+            rc = cli.modo_live(agente, llm, servicio=False)
+
+        self.assertEqual(rc, 0)
+        self.assertTrue(sesion_voz_ejecutada["ok"], "modo_live debió caer limpiamente a SesionVoz ante OSError")
+        self.assertEqual(ui.cierres, 1)
+        self.assertEqual(chat.cierres, 1)
+
+    def test_8_freno_disparado_en_herramienta_1_aborta_herramienta_2_en_lote(self) -> None:
+        paso_dos_herramientas = {
+            "role": "assistant",
+            "content": "",
+            "_proveedor": "falso-stream",
+            "tool_calls": [
+                {
+                    "id": "c1",
+                    "type": "function",
+                    "function": {"name": "hacer_clic", "arguments": json.dumps({"x": 100, "y": 100})},
+                },
+                {
+                    "id": "c2",
+                    "type": "function",
+                    "function": {"name": "presionar_tecla", "arguments": json.dumps({"teclas": "enter"})},
+                },
+            ],
+        }
+        llm = LLMStreamGuion([
+            paso_dos_herramientas,
+            {"role": "assistant", "content": "Detenido por emergencia.", "_proveedor": "falso-stream"},
+        ])
+        agente = Agente(llm, confirmar=lambda _: True, usar_instantaneo=False)
+        herr_pantalla.ULTIMO_FOTOGRAMA = None
+
+        def clic_que_dispara_freno(x, y, boton="izquierdo", doble=False):
+            # Simula que el usuario pulsa Esc x2 durante la herramienta 1
+            accion.FRENO.disparar()
+            return "Clic 1 ejecutado"
+
+        with (
+            patch.object(accion.FRENO, "iniciar"),
+            patch.object(herr_pantalla, "clic_punto", side_effect=clic_que_dispara_freno),
+            patch.object(accion, "_enviar_inputs") as mock_send,
+        ):
+            respuesta = agente.turno("haz clic y luego pulsa enter")
+
+        self.assertEqual(respuesta, "Detenido por emergencia.")
+        self.assertTrue(accion.FRENO.abortado(), "FRENO no debió desarmarse antes de la herramienta 2")
+        resultados_tools = [m["content"] for m in agente.historial if m["role"] == "tool"]
+        self.assertEqual(len(resultados_tools), 2)
+        self.assertIn("Clic 1", resultados_tools[0])
+        self.assertIn("emergencia", resultados_tools[1].lower())
+        mock_send.assert_not_called()
+
+    def test_9_redaccion_texto_escrito_y_streaming_max_pasos(self) -> None:
+        avisos: list[tuple[str, str]] = []
+        registrados: list[tuple[str, dict]] = []
+
+        def fake_registrar(evento: str, **datos):
+            registrados.append((evento, datos))
+
+        # 1) Redacción en escribir_en_pantalla e instantaneo:escribir
+        llm = LLMStreamGuion([
+            _pedir("escribir_en_pantalla", "c1", texto="MiClaveSuperSecreta99"),
+            {"role": "assistant", "content": "Listo.", "_proveedor": "falso-stream"},
+        ])
+        agente = Agente(llm, confirmar=lambda _: True, avisar=lambda n, r: avisos.append((n, r)))
+        with (
+            patch.object(accion.FRENO, "iniciar"),
+            patch.object(herr_pantalla, "escribir_texto", return_value="Escrito."),
+            patch.object(accion, "escribir_texto", return_value="Escrito."),
+            patch("asistente.agente.registrar", side_effect=fake_registrar),
+        ):
+            agente.turno('escribe "SecretoInstantaneo123"')
+            agente.turno("escribe mi clave en el campo")
+
+        todo_avisos = " ".join(r for _, r in avisos)
+        reg_acciones = json.dumps(
+            [(ev, d) for ev, d in registrados if ev in ("instantaneo", "herramienta")],
+            ensure_ascii=False,
+        )
+        self.assertNotIn("SecretoInstantaneo123", todo_avisos)
+        self.assertNotIn("SecretoInstantaneo123", reg_acciones)
+        self.assertNotIn("MiClaveSuperSecreta99", todo_avisos)
+        self.assertNotIn("MiClaveSuperSecreta99", reg_acciones)
+        self.assertIn("[21 caracteres]", todo_avisos)
+        self.assertIn("[21 caracteres]", reg_acciones)
+
+        # 2) Multi-step streaming separa pasos con \n y emite aviso MAX_PASOS a al_delta
+        deltas: list[str] = []
+
+        def paso_con_texto_y_tool(mensajes, esquemas, al_texto):
+            if al_texto:
+                al_texto("Paso intermedio.")
+            return {
+                "role": "assistant",
+                "content": "Paso intermedio.",
+                "_proveedor": "falso-stream",
+                "tool_calls": [
+                    {
+                        "id": "cx",
+                        "type": "function",
+                        "function": {"name": "info_sistema", "arguments": "{}"},
+                    }
+                ],
+            }
+
+        llm_loop = LLMStreamGuion([paso_con_texto_y_tool] * config.MAX_PASOS)
+        agente_loop = Agente(llm_loop, confirmar=lambda _: True, usar_instantaneo=False)
+        resp = agente_loop.turno("repite", al_delta=deltas.append)
+        self.assertIn("máximo", resp)
+        stream_completo = "".join(deltas)
+        self.assertIn("Paso intermedio.\n", stream_completo)
+        self.assertIn("máximo", stream_completo)
 
 
 if __name__ == "__main__":

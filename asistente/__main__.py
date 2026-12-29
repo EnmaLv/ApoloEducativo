@@ -69,15 +69,30 @@ def modo_texto(agente: Agente, llm: CadenaLLM) -> int:
                 print(f"  {NEGRITA}{h.nombre}{FIN}: {h.descripcion}")
             continue
         cabecera_impresa = [False]
+        ultimo_char_nl = [False]
 
         def al_delta(delta: str) -> None:
             if not delta:
                 return
             if not cabecera_impresa[0]:
+                if delta == "\n":
+                    return
                 print(f"\n{NEGRITA}{NOMBRE}{FIN} > ", end="", flush=True)
                 cabecera_impresa[0] = True
             print(delta, end="", flush=True)
+            ultimo_char_nl[0] = delta.endswith("\n")
 
+        avisar_anterior = agente.avisar
+
+        def avisar_texto(nombre: str, resumen: str) -> None:
+            if cabecera_impresa[0]:
+                if not ultimo_char_nl[0]:
+                    print()
+                cabecera_impresa[0] = False
+                ultimo_char_nl[0] = True
+            avisar_anterior(nombre, resumen)
+
+        agente.avisar = avisar_texto
         try:
             if hasattr(llm, "completar_stream"):
                 respuesta = agente.turno(texto, al_delta=al_delta)
@@ -91,7 +106,10 @@ def modo_texto(agente: Agente, llm: CadenaLLM) -> int:
         except KeyboardInterrupt:
             print(f"\n{GRIS}(interrumpido){FIN}")
             continue
-        via = f" {GRIS}[{llm.ultimo}]{FIN}" if llm.ultimo else ""
+        finally:
+            agente.avisar = avisar_anterior
+        origen = getattr(agente, "ultimo_origen", None) or llm.ultimo
+        via = f" {GRIS}[{origen}]{FIN}" if origen else ""
         if cabecera_impresa[0]:
             print(via if via else "")
         else:
@@ -172,8 +190,9 @@ def modo_live(agente: Agente, llm: CadenaLLM, servicio: bool = False) -> int:
 
     otro = ya_en_marcha()
     if otro:
+        cmd_detener = "scripts\\apolo.bat detener" if ES_WINDOWS else "scripts/servicio.sh detener"
         print(f"{AMARILLO}{NOMBRE} ya está escuchando en segundo plano (proceso {otro}). Usa el atajo, "
-              f"o detenlo con: scripts/servicio.sh detener{FIN}")
+              f"o detenlo con: {cmd_detener}{FIN}")
         return 0 if servicio else 1
 
     eventos = Eventos()
@@ -225,8 +244,9 @@ def modo_voz(agente: Agente, llm: CadenaLLM, servicio: bool = False, usar_live: 
 
     otro = ya_en_marcha()
     if otro:
+        cmd_detener = "scripts\\apolo.bat detener" if ES_WINDOWS else "scripts/servicio.sh detener"
         print(f"{AMARILLO}{NOMBRE} ya está escuchando en segundo plano (proceso {otro}). Usa el atajo, "
-              f"o detenlo con: scripts/servicio.sh detener{FIN}")
+              f"o detenlo con: {cmd_detener}{FIN}")
         return 0 if servicio else 1
     try:
         from .interfaz import puente

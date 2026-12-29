@@ -93,6 +93,60 @@ def _codificar_jpeg(imagen, calidad: int) -> bytes:
     return buf.getvalue()
 
 
+def _ajustar_imagen_a_bytes(img_final, calidad_actual: int, max_bytes: int | None):
+    """Comprime y, si hace falta, reduce resolución hasta cumplir `len(jpeg) <= max_bytes`."""
+    jpeg = _codificar_jpeg(img_final, calidad_actual)
+    if max_bytes is None or max_bytes <= 0 or len(jpeg) <= max_bytes:
+        return img_final, jpeg
+
+    # Paso 1: bajar calidad JPEG progresivamente
+    for q_objetivo in (min(calidad_actual - 16, 56), 42, 30, 22):
+        if q_objetivo >= calidad_actual:
+            continue
+        calidad_actual = q_objetivo
+        jpeg = _codificar_jpeg(img_final, calidad_actual)
+        if len(jpeg) <= max_bytes:
+            return img_final, jpeg
+
+    # Paso 2: si aún excede (p. ej. imagen muy ruidosa), reducir resolución
+    intentos = 0
+    while len(jpeg) > max_bytes and min(img_final.size) > 120 and intentos < 8:
+        intentos += 1
+        w, h = img_final.size
+        img_final = img_final.resize(
+            (max(1, round(w * 0.78)), max(1, round(h * 0.78))),
+            Image.Resampling.BILINEAR,
+        )
+        jpeg = _codificar_jpeg(img_final, max(15, calidad_actual - 2 * intentos))
+
+    return img_final, jpeg
+
+
+def ajustar_fotograma_live(fotograma: Fotograma, max_bytes: int = 46_000) -> Fotograma:
+    """Ajusta un `Fotograma` en memoria para cumplir `len(jpeg) <= max_bytes`.
+
+    Actualiza `ancho`, `alto` y `jpeg` manteniendo intactos `origen_x`, `origen_y`,
+    `ancho_real` y `alto_real` para que `a_pantalla(x, y)` siga siendo exacto.
+    """
+    if max_bytes <= 0 or len(fotograma.jpeg) <= max_bytes or Image is None:
+        return fotograma
+    with Image.open(io.BytesIO(fotograma.jpeg)) as abierta:
+        img = abierta.convert("RGB")
+    img_final, jpeg = _ajustar_imagen_a_bytes(img, calidad_actual=65, max_bytes=max_bytes)
+    ancho_final, alto_final = img_final.size
+    return Fotograma(
+        jpeg=jpeg,
+        ancho=ancho_final,
+        alto=alto_final,
+        origen_x=fotograma.origen_x,
+        origen_y=fotograma.origen_y,
+        ancho_real=fotograma.ancho_real,
+        alto_real=fotograma.alto_real,
+        marca=fotograma.marca,
+        miniatura=fotograma.miniatura,
+    )
+
+
 def capturar_pantalla(
     max_lado: int = PANTALLA_MAX_LADO,
     calidad: int = 72,
@@ -139,29 +193,7 @@ def capturar_pantalla(
     else:
         img_final = img
 
-    calidad_actual = int(calidad)
-    jpeg = _codificar_jpeg(img_final, calidad_actual)
-
-    if max_bytes is not None and max_bytes > 0 and len(jpeg) > max_bytes:
-        # Paso 1: bajar calidad JPEG progresivamente
-        for q_objetivo in (min(calidad_actual - 16, 56), 42, 30, 22):
-            if q_objetivo >= calidad_actual:
-                continue
-            calidad_actual = q_objetivo
-            jpeg = _codificar_jpeg(img_final, calidad_actual)
-            if len(jpeg) <= max_bytes:
-                break
-
-        # Paso 2: si aún excede (p. ej. imagen muy ruidosa), reducir resolución
-        intentos = 0
-        while len(jpeg) > max_bytes and min(img_final.size) > 160 and intentos < 4:
-            intentos += 1
-            w, h = img_final.size
-            img_final = img_final.resize(
-                (max(1, round(w * 0.78)), max(1, round(h * 0.78))),
-                Image.Resampling.BILINEAR,
-            )
-            jpeg = _codificar_jpeg(img_final, max(18, calidad_actual - 4 * intentos))
+    img_final, jpeg = _ajustar_imagen_a_bytes(img_final, int(calidad), max_bytes)
 
     ancho_final, alto_final = img_final.size
     return Fotograma(

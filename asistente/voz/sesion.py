@@ -313,7 +313,8 @@ class SesionVoz:
 
         hablado, pantalla = separar(respuesta)
         completo = hablado + (f"\n\n{pantalla}" if pantalla else "")
-        via = f" {GRIS}[{self.llm.ultimo}]{FIN}" if self.llm and self.llm.ultimo else ""
+        origen_modelo = getattr(self.agente, "ultimo_origen", None) or (self.llm.ultimo if self.llm else None)
+        via = f" {GRIS}[{origen_modelo}]{FIN}" if origen_modelo else ""
         self.imprimir(f"\n{NEGRITA}{NOMBRE}{FIN}{via} > {completo}")
         self._guardar("asistente", completo)
         self.chat.enviar(evento="estado", valor="libre")

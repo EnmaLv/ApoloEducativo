@@ -164,7 +164,7 @@ def _borrado_peligroso(comando: str) -> bool:
     destino sea la raíz, un directorio del sistema, el home o uno de sus padres?"""
     for tramo in re.split(r"[;&|\n]+", comando):
         try:
-            partes = shlex.split(tramo)
+            partes = shlex.split(tramo, posix=not ES_WINDOWS)
         except ValueError:
             continue
         while partes and (partes[0] in ("command", "env", "nohup", "exec", "time") or "=" in partes[0]):
@@ -242,7 +242,14 @@ def evaluar_comando(comando: str, terminal: bool = False) -> tuple[Veredicto, st
     if sensible:
         return Veredicto.BLOQUEAR, f"toca datos sensibles ({sensible}): claves, contraseñas o historial"
 
-    if str(RAIZ).lower() in minus and re.search(r"\b(rm|mv|cp|tee|sed|chmod|truncate|dd|ln)\b|>", minus):
+    raiz_norm = str(RAIZ).lower().replace("\\", "/")
+    minus_norm = minus.replace("\\", "/")
+    if raiz_norm in minus_norm and re.search(
+        r"\b(rm|mv|cp|tee|sed|chmod|truncate|dd|ln|"
+        r"remove-item|ri|del|erase|rd|rmdir|move-item|mi|move|ren|rename-item|"
+        r"copy-item|set-content|add-content|out-file|clear-content)\b|>",
+        minus_norm,
+    ):
         return Veredicto.BLOQUEAR, "no modifico mis propios archivos"
 
     if es_runas:
