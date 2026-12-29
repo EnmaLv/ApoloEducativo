@@ -1,0 +1,727 @@
+"""Control GUI dual (UI Automation en segundo plano + SendInput/Linux) con freno Esc x2."""
+from __future__ import annotations
+
+import ctypes
+import shutil
+import struct
+import subprocess
+import threading
+import time
+import unicodedata
+
+from ..config import ES_WINDOWS, entorno_limpio
+from .accesibilidad import ElementoUI
+from .captura import asegurar_dpi
+
+OUR_TAG = 0x05C7D1FE
+
+# Constantes Win32 SendInput
+_INPUT_MOUSE = 0
+_INPUT_KEYBOARD = 1
+
+_MOUSEEVENTF_MOVE = 0x0001
+_MOUSEEVENTF_LEFTDOWN = 0x0002
+_MOUSEEVENTF_LEFTUP = 0x0004
+_MOUSEEVENTF_RIGHTDOWN = 0x0008
+_MOUSEEVENTF_RIGHTUP = 0x0010
+_MOUSEEVENTF_MIDDLEDOWN = 0x0020
+_MOUSEEVENTF_MIDDLEUP = 0x0040
+_MOUSEEVENTF_WHEEL = 0x0800
+_MOUSEEVENTF_HWHEEL = 0x1000
+_MOUSEEVENTF_VIRTUALDESK = 0x4000
+_MOUSEEVENTF_ABSOLUTE = 0x8000
+
+_KEYEVENTF_EXTENDEDKEY = 0x0001
+_KEYEVENTF_KEYUP = 0x0002
+_KEYEVENTF_UNICODE = 0x0004
+
+_SM_XVIRTUALSCREEN = 76
+_SM_YVIRTUALSCREEN = 77
+_SM_CXVIRTUALSCREEN = 78
+_SM_CYVIRTUALSCREEN = 79
+_WHEEL_DELTA = 120
+_VK_ESCAPE = 0x1B
+
+_ULONG_PTR = ctypes.c_uint64 if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_uint32
+
+
+class _MOUSEINPUT(ctypes.Structure):
+    _fields_ = [
+        ("dx", ctypes.c_long),
+        ("dy", ctypes.c_long),
+        ("mouseData", ctypes.c_uint32),
+        ("dwFlags", ctypes.c_uint32),
+        ("time", ctypes.c_uint32),
+        ("dwExtraInfo", _ULONG_PTR),
+    ]
+
+
+class _KEYBDINPUT(ctypes.Structure):
+    _fields_ = [
+        ("wVk", ctypes.c_uint16),
+        ("wScan", ctypes.c_uint16),
+        ("dwFlags", ctypes.c_uint32),
+        ("time", ctypes.c_uint32),
+        ("dwExtraInfo", _ULONG_PTR),
+    ]
+
+
+class _HARDWAREINPUT(ctypes.Structure):
+    _fields_ = [
+        ("uMsg", ctypes.c_uint32),
+        ("wParamL", ctypes.c_uint16),
+        ("wParamH", ctypes.c_uint16),
+    ]
+
+
+class _INPUT_UNION(ctypes.Union):
+    _fields_ = [
+        ("mi", _MOUSEINPUT),
+        ("ki", _KEYBDINPUT),
+        ("hi", _HARDWAREINPUT),
+    ]
+
+
+class _INPUT(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_uint32),
+        ("u", _INPUT_UNION),
+    ]
+
+
+class AccionAbortada(RuntimeError):
+    """Se lanza cuando la persona activa la parada de emergencia (Esc dos veces)."""
+
+
+class FrenoEmergencia:
+    """Detecta doble pulsación de Esc en < 1.0 s para abortar acciones GUI al instante."""
+
+    def __init__(self, ventana_segundos: float = 1.0, intervalo: float = 0.025) -> None:
+        self.ventana_segundos = float(ventana_segundos)
+        self.intervalo = float(intervalo)
+        self._lock = threading.Lock()
+        self._abortado = False
+        self._ultimo_esc: float | None = None
+        self._esc_abajo = False
+        self._detener = threading.Event()
+        self._hilo: threading.Thread | None = None
+
+    def iniciar(self) -> None:
+        """Arranca el hilo monitor de Esc en segundo plano (solo Windows, idempotente)."""
+        if not ES_WINDOWS:
+            return
+        with self._lock:
+            if self._hilo is not None and self._hilo.is_alive():
+                return
+            self._detener.clear()
+            self._hilo = threading.Thread(
+                target=self._bucle_monitor,
+                name="apolo-freno-esc",
+                daemon=True,
+            )
+            self._hilo.start()
+
+    def detener(self) -> None:
+        self._detener.set()
+
+    def _bucle_monitor(self) -> None:
+        try:
+            user32 = ctypes.windll.user32
+        except AttributeError:
+            return
+        while not self._detener.is_set():
+            try:
+                estado = user32.GetAsyncKeyState(_VK_ESCAPE)
+                abajo = bool(estado & 0x8000)
+                self._procesar_estado_esc(abajo)
+            except Exception:
+                pass
+            time.sleep(self.intervalo)
+
+    def _procesar_estado_esc(self, abajo: bool, ahora: float | None = None) -> bool:
+        """Detecta flanco ascendente de Esc (suelto -> pulsado)."""
+        disparado = False
+        with self._lock:
+            flanco = abajo and not self._esc_abajo
+            self._esc_abajo = abajo
+        if flanco:
+            disparado = self.registrar_escape(ahora=ahora)
+        return disparado
+
+    def registrar_escape(self, ahora: float | None = None) -> bool:
+        """Registra una pulsación de Esc; devuelve True si completa el doble Esc < 1 s."""
+        instante = time.monotonic() if ahora is None else float(ahora)
+        with self._lock:
+            if self._ultimo_esc is not None and 0.0 <= (instante - self._ultimo_esc) <= self.ventana_segundos:
+                self._abortado = True
+                self._ultimo_esc = None
+                return True
+            self._ultimo_esc = instante
+            return False
+
+    def armar(self) -> None:
+        """Limpia un disparo previo al iniciar un turno nuevo y asegura el monitor activo."""
+        with self._lock:
+            self._abortado = False
+            self._ultimo_esc = None
+        self.iniciar()
+
+    def reiniciar(self) -> None:
+        """Alias de `armar()`."""
+        self.armar()
+
+    def disparar(self) -> None:
+        with self._lock:
+            self._abortado = True
+
+    def abortado(self) -> bool:
+        with self._lock:
+            return self._abortado
+
+    def verificar(self) -> None:
+        if self.abortado():
+            raise AccionAbortada("Detenido por emergencia (Esc dos veces).")
+
+
+FRENO = FrenoEmergencia()
+
+
+# ---------------------------------------------------------------------------
+# Mapa de teclas y análisis de combinaciones
+# ---------------------------------------------------------------------------
+
+_MODIFICADORES: dict[str, tuple[str, int, str]] = {
+    "ctrl": ("ctrl", 0x11, "ctrl"),
+    "control": ("ctrl", 0x11, "ctrl"),
+    "alt": ("alt", 0x12, "alt"),
+    "menu": ("alt", 0x12, "alt"),
+    "shift": ("shift", 0x10, "shift"),
+    "mayus": ("shift", 0x10, "shift"),
+    "mayuscula": ("shift", 0x10, "shift"),
+    "win": ("win", 0x5B, "super"),
+    "super": ("win", 0x5B, "super"),
+    "meta": ("win", 0x5B, "super"),
+    "windows": ("win", 0x5B, "super"),
+}
+
+# alias -> (nombre_canonico, vk_windows, nombre_xdotool)
+_TECLAS: dict[str, tuple[str, int, str]] = {
+    "enter": ("enter", 0x0D, "Return"),
+    "intro": ("enter", 0x0D, "Return"),
+    "return": ("enter", 0x0D, "Return"),
+    "esc": ("esc", 0x1B, "Escape"),
+    "escape": ("esc", 0x1B, "Escape"),
+    "space": ("space", 0x20, "space"),
+    "espacio": ("space", 0x20, "space"),
+    "tab": ("tab", 0x09, "Tab"),
+    "tabulador": ("tab", 0x09, "Tab"),
+    "backspace": ("backspace", 0x08, "BackSpace"),
+    "borrar": ("backspace", 0x08, "BackSpace"),
+    "retroceso": ("backspace", 0x08, "BackSpace"),
+    "delete": ("delete", 0x2E, "Delete"),
+    "del": ("delete", 0x2E, "Delete"),
+    "supr": ("delete", 0x2E, "Delete"),
+    "suprimir": ("delete", 0x2E, "Delete"),
+    "insert": ("insert", 0x2D, "Insert"),
+    "ins": ("insert", 0x2D, "Insert"),
+    "up": ("up", 0x26, "Up"),
+    "arriba": ("up", 0x26, "Up"),
+    "down": ("down", 0x28, "Down"),
+    "abajo": ("down", 0x28, "Down"),
+    "left": ("left", 0x25, "Left"),
+    "izquierda": ("left", 0x25, "Left"),
+    "right": ("right", 0x27, "Right"),
+    "derecha": ("right", 0x27, "Right"),
+    "home": ("home", 0x24, "Home"),
+    "inicio": ("home", 0x24, "Home"),
+    "end": ("end", 0x23, "End"),
+    "fin": ("end", 0x23, "End"),
+    "pageup": ("pageup", 0x21, "Prior"),
+    "repg": ("pageup", 0x21, "Prior"),
+    "pgup": ("pageup", 0x21, "Prior"),
+    "pagedown": ("pagedown", 0x22, "Next"),
+    "avpg": ("pagedown", 0x22, "Next"),
+    "pgdn": ("pagedown", 0x22, "Next"),
+    "plus": ("plus", 0xBB, "plus"),
+    "+": ("plus", 0xBB, "plus"),
+    "=": ("plus", 0xBB, "equal"),
+    "mas": ("plus", 0xBB, "plus"),
+    "minus": ("minus", 0xBD, "minus"),
+    "-": ("minus", 0xBD, "minus"),
+    "menos": ("minus", 0xBD, "minus"),
+    "volumemute": ("volumemute", 0xAD, "XF86AudioMute"),
+    "mute": ("volumemute", 0xAD, "XF86AudioMute"),
+    "silenciar": ("volumemute", 0xAD, "XF86AudioMute"),
+    "volumedown": ("volumedown", 0xAE, "XF86AudioLowerVolume"),
+    "volumeup": ("volumeup", 0xAF, "XF86AudioRaiseVolume"),
+    "playpause": ("playpause", 0xB3, "XF86AudioPlay"),
+    "f1": ("f1", 0x70, "F1"),
+    "f2": ("f2", 0x71, "F2"),
+    "f3": ("f3", 0x72, "F3"),
+    "f4": ("f4", 0x73, "F4"),
+    "f5": ("f5", 0x74, "F5"),
+    "f6": ("f6", 0x75, "F6"),
+    "f7": ("f7", 0x76, "F7"),
+    "f8": ("f8", 0x77, "F8"),
+    "f9": ("f9", 0x78, "F9"),
+    "f10": ("f10", 0x79, "F10"),
+    "f11": ("f11", 0x7A, "F11"),
+    "f12": ("f12", 0x7B, "F12"),
+}
+
+_VK_EXTENDIDAS = {
+    0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2D, 0x2E, 0x5B, 0xAD, 0xAE, 0xAF, 0xB3
+}
+
+
+def _normalizar_tecla(texto: str) -> str:
+    descompuesto = unicodedata.normalize("NFD", texto.strip())
+    sin_tildes = "".join(c for c in descompuesto if unicodedata.category(c) != "Mn")
+    return sin_tildes.lower().strip()
+
+
+def parsear_combinacion(teclas: str) -> tuple[list[tuple[str, int, str]], tuple[str, int, str]]:
+    """Convierte 'ctrl+shift+tab' o 'alt+izquierda' en (modificadores, tecla_principal).
+
+    Cada tupla es `(nombre_canonico, vk_windows, nombre_xdotool)`.
+    """
+    bruto = (teclas or "").strip()
+    if not bruto:
+        raise ValueError("Combinación de teclas vacía.")
+
+    if bruto == "+":
+        partes = ["plus"]
+    else:
+        preparado = bruto.replace("++", "+plus")
+        if preparado.endswith("+"):
+            preparado = preparado[:-1] + "+plus"
+        partes = [p.strip() for p in preparado.split("+") if p.strip()]
+
+    if not partes:
+        raise ValueError("Combinación de teclas vacía.")
+
+    mods: list[tuple[str, int, str]] = []
+    mods_vistos: set[str] = set()
+    principales: list[tuple[str, int, str]] = []
+
+    for i, parte in enumerate(partes):
+        clave = _normalizar_tecla(parte)
+        es_ultimo = i == len(partes) - 1
+        if clave in _MODIFICADORES and not (es_ultimo and not principales):
+            mod = _MODIFICADORES[clave]
+            if mod[0] not in mods_vistos:
+                mods_vistos.add(mod[0])
+                mods.append(mod)
+            continue
+
+        if clave in _TECLAS:
+            principales.append(_TECLAS[clave])
+        elif clave in _MODIFICADORES:
+            principales.append(_MODIFICADORES[clave])
+        elif len(clave) == 1 and ("a" <= clave <= "z" or "0" <= clave <= "9"):
+            principales.append((clave, ord(clave.upper()), clave))
+        else:
+            raise ValueError(f"Tecla no reconocida: '{parte}'.")
+
+    if len(principales) != 1:
+        raise ValueError(f"La combinación '{teclas}' debe tener exactamente una tecla principal.")
+
+    return mods, principales[0]
+
+
+# ---------------------------------------------------------------------------
+# Primitivas de envío Win32 / Linux
+# ---------------------------------------------------------------------------
+
+def _enviar_inputs(eventos: list[_INPUT]) -> int:
+    if not eventos:
+        return 0
+    arr = (_INPUT * len(eventos))(*eventos)
+    return int(ctypes.windll.user32.SendInput(len(eventos), ctypes.byref(arr), ctypes.sizeof(_INPUT)))
+
+
+def _evento_tecla(vk: int, arriba: bool = False) -> _INPUT:
+    flags = _KEYEVENTF_KEYUP if arriba else 0
+    if vk in _VK_EXTENDIDAS:
+        flags |= _KEYEVENTF_EXTENDEDKEY
+    ev = _INPUT()
+    ev.type = _INPUT_KEYBOARD
+    ev.u.ki = _KEYBDINPUT(wVk=vk, wScan=0, dwFlags=flags, time=0, dwExtraInfo=OUR_TAG)
+    return ev
+
+
+def _evento_unicode(codigo_utf16: int, arriba: bool = False) -> _INPUT:
+    flags = _KEYEVENTF_UNICODE | (_KEYEVENTF_KEYUP if arriba else 0)
+    ev = _INPUT()
+    ev.type = _INPUT_KEYBOARD
+    ev.u.ki = _KEYBDINPUT(wVk=0, wScan=codigo_utf16, dwFlags=flags, time=0, dwExtraInfo=OUR_TAG)
+    return ev
+
+
+def _evento_raton(dx: int = 0, dy: int = 0, datos: int = 0, flags: int = 0) -> _INPUT:
+    ev = _INPUT()
+    ev.type = _INPUT_MOUSE
+    ev.u.mi = _MOUSEINPUT(
+        dx=int(dx),
+        dy=int(dy),
+        mouseData=ctypes.c_uint32(int(datos)).value,
+        dwFlags=int(flags),
+        time=0,
+        dwExtraInfo=OUR_TAG,
+    )
+    return ev
+
+
+def _normalizar_coord_win(x: int, y: int) -> tuple[int, int]:
+    asegurar_dpi()
+    user32 = ctypes.windll.user32
+    vx = int(user32.GetSystemMetrics(_SM_XVIRTUALSCREEN))
+    vy = int(user32.GetSystemMetrics(_SM_YVIRTUALSCREEN))
+    vw = max(2, int(user32.GetSystemMetrics(_SM_CXVIRTUALSCREEN)))
+    vh = max(2, int(user32.GetSystemMetrics(_SM_CYVIRTUALSCREEN)))
+    nx = round((int(x) - vx) * 65535 / (vw - 1))
+    ny = round((int(y) - vy) * 65535 / (vh - 1))
+    return max(0, min(65535, nx)), max(0, min(65535, ny))
+
+
+def _correr_linux(argv: list[str]) -> bool:
+    try:
+        r = subprocess.run(
+            argv,
+            env=entorno_limpio(),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+            check=False,
+        )
+        return r.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+# ---------------------------------------------------------------------------
+# Acciones GUI de alto nivel
+# ---------------------------------------------------------------------------
+
+def mover_cursor(x: int, y: int) -> None:
+    """Mueve el cursor a píxeles físicos `(x, y)`."""
+    FRENO.verificar()
+    if ES_WINDOWS:
+        FRENO.iniciar()
+        nx, ny = _normalizar_coord_win(x, y)
+        _enviar_inputs([
+            _evento_raton(
+                dx=nx,
+                dy=ny,
+                flags=_MOUSEEVENTF_MOVE | _MOUSEEVENTF_ABSOLUTE | _MOUSEEVENTF_VIRTUALDESK,
+            )
+        ])
+        return
+
+    if shutil.which("ydotool"):
+        _correr_linux(["ydotool", "mousemove", "--absolute", "-x", str(int(x)), "-y", str(int(y))])
+    elif shutil.which("xdotool"):
+        _correr_linux(["xdotool", "mousemove", str(int(x)), str(int(y))])
+    else:
+        raise RuntimeError("No hay herramienta disponible (ydotool/xdotool) para mover el cursor.")
+
+
+def _normalizar_boton(boton: str) -> str:
+    b = _normalizar_tecla(boton or "izquierdo")
+    mapa = {
+        "izquierdo": "izquierdo", "left": "izquierdo", "primario": "izquierdo",
+        "derecho": "derecho", "right": "derecho", "secundario": "derecho",
+        "medio": "medio", "middle": "medio", "central": "medio",
+    }
+    if b not in mapa:
+        raise ValueError(f"Botón de ratón no reconocido: '{boton}'.")
+    return mapa[b]
+
+
+def clic_punto(
+    x: int | None = None,
+    y: int | None = None,
+    boton: str = "izquierdo",
+    doble: bool = False,
+) -> str:
+    """Hace clic en `(x, y)` físico o en la posición actual del cursor si son `None`."""
+    FRENO.verificar()
+    b = _normalizar_boton(boton)
+
+    if x is not None and y is not None:
+        mover_cursor(int(x), int(y))
+        time.sleep(0.015)
+
+    FRENO.verificar()
+    if ES_WINDOWS:
+        FRENO.iniciar()
+        flags_map = {
+            "izquierdo": (_MOUSEEVENTF_LEFTDOWN, _MOUSEEVENTF_LEFTUP),
+            "derecho": (_MOUSEEVENTF_RIGHTDOWN, _MOUSEEVENTF_RIGHTUP),
+            "medio": (_MOUSEEVENTF_MIDDLEDOWN, _MOUSEEVENTF_MIDDLEUP),
+        }
+        down, up = flags_map[b]
+        veces = 2 if doble else 1
+        for i in range(veces):
+            FRENO.verificar()
+            _enviar_inputs([_evento_raton(flags=down), _evento_raton(flags=up)])
+            if i == 0 and doble:
+                time.sleep(0.05)
+    else:
+        cod_xdo = {"izquierdo": "1", "medio": "2", "derecho": "3"}[b]
+        cod_ydo = {"izquierdo": "0xC0", "derecho": "0xC1", "medio": "0xC2"}[b]
+        if shutil.which("ydotool"):
+            cmd = ["ydotool", "click"] + ([cod_ydo, cod_ydo] if doble else [cod_ydo])
+            if not _correr_linux(cmd):
+                raise RuntimeError("ydotool falló al ejecutar el clic.")
+        elif shutil.which("xdotool"):
+            cmd = ["xdotool", "click", "--repeat", "2" if doble else "1", cod_xdo]
+            if not _correr_linux(cmd):
+                raise RuntimeError("xdotool falló al ejecutar el clic.")
+        else:
+            raise RuntimeError("No hay herramienta disponible (ydotool/xdotool) para hacer clic.")
+
+    prefijo = "Doble clic" if doble else "Clic"
+    donde = f"en ({int(x)}, {int(y)})" if (x is not None and y is not None) else "en la posición actual"
+    return f"{prefijo} {b} {donde}."
+
+
+def clic_elemento(
+    el: ElementoUI,
+    modo: str = "auto",
+    boton: str = "izquierdo",
+    doble: bool = False,
+) -> str:
+    """Hace clic sobre `ElementoUI`: intenta UIA en segundo plano y cae a `clic_punto` si falla."""
+    FRENO.verificar()
+    b = _normalizar_boton(boton)
+    es_campo = el.rol in ("Campo de texto", "Lista desplegable")
+
+    if (
+        ES_WINDOWS
+        and modo in ("auto", "background")
+        and b == "izquierdo"
+        and not doble
+        and el._nativo is not None
+        and not el.es_password
+        and not (es_campo and modo == "auto")
+    ):
+        try:
+            import uiautomation as auto
+
+            with auto.UIAutomationInitializerInThread():
+                ctrl = el._nativo
+                if es_campo:
+                    ctrl.SetFocus()
+                    return f'Enfocado en segundo plano #{el.id} "{el.nombre}".'
+
+                inv = ctrl.GetPattern(auto.PatternId.InvokePattern)
+                if inv is not None:
+                    inv.Invoke()
+                    return f'Clic en segundo plano sobre #{el.id} "{el.nombre}".'
+
+                sel = ctrl.GetPattern(auto.PatternId.SelectionItemPattern)
+                if sel is not None:
+                    sel.Select()
+                    return f'Seleccionado en segundo plano #{el.id} "{el.nombre}".'
+
+                tog = ctrl.GetPattern(auto.PatternId.TogglePattern)
+                if tog is not None:
+                    tog.Toggle()
+                    return f'Alternado en segundo plano #{el.id} "{el.nombre}".'
+
+                leg = ctrl.GetPattern(auto.PatternId.LegacyIAccessiblePattern)
+                if leg is not None:
+                    leg.DoDefaultAction()
+                    return f'Acción en segundo plano sobre #{el.id} "{el.nombre}".'
+        except Exception:
+            pass
+
+    cx, cy = el.centro()
+    res = clic_punto(cx, cy, boton=b, doble=doble)
+    return f'{res.rstrip(".")} sobre #{el.id} "{el.nombre}".'
+
+
+def presionar_combinacion(teclas: str) -> str:
+    """Pulsa un atajo o tecla ('enter', 'ctrl+t', 'alt+izquierda') liberando siempre los modificadores."""
+    FRENO.verificar()
+    mods, principal = parsear_combinacion(teclas)
+
+    if ES_WINDOWS:
+        FRENO.iniciar()
+        presionados: list[int] = []
+        try:
+            for _nombre, vk, _xdo in mods:
+                FRENO.verificar()
+                presionados.append(vk)
+                _enviar_inputs([_evento_tecla(vk, arriba=False)])
+            FRENO.verificar()
+            _enviar_inputs([
+                _evento_tecla(principal[1], arriba=False),
+                _evento_tecla(principal[1], arriba=True),
+            ])
+        finally:
+            for vk in reversed(presionados):
+                try:
+                    _enviar_inputs([_evento_tecla(vk, arriba=True)])
+                except Exception:
+                    pass
+    else:
+        combo = "+".join([m[2] for m in mods] + [principal[2]])
+        if shutil.which("xdotool"):
+            if not _correr_linux(["xdotool", "key", "--clearmodifiers", combo]):
+                raise RuntimeError(f"xdotool falló al pulsar '{combo}'.")
+        elif shutil.which("wtype"):
+            argv = ["wtype"]
+            for m in mods:
+                argv += ["-M", m[2]]
+            argv += ["-k", principal[2]]
+            for m in reversed(mods):
+                argv += ["-m", m[2]]
+            if not _correr_linux(argv):
+                raise RuntimeError(f"wtype falló al pulsar '{combo}'.")
+        else:
+            raise RuntimeError("No hay herramienta disponible (xdotool/wtype) para pulsar teclas.")
+
+    etiqueta = "+".join([m[0] for m in mods] + [principal[0]])
+    return f"Tecla pulsada: {etiqueta}."
+
+
+def escribir_texto(
+    texto: str,
+    el: ElementoUI | None = None,
+    limpiar: bool = False,
+    enter: bool = False,
+    modo: str = "auto",
+) -> str:
+    """Escribe texto Unicode en la ventana activa o sobre `el`, con opción de limpiar y pulsar Enter."""
+    FRENO.verificar()
+    escrito_via_uia = False
+
+    if el is not None:
+        if (
+            ES_WINDOWS
+            and modo in ("auto", "background")
+            and limpiar
+            and el._nativo is not None
+            and not el.es_password
+        ):
+            try:
+                import uiautomation as auto
+
+                with auto.UIAutomationInitializerInThread():
+                    vp = el._nativo.GetPattern(auto.PatternId.ValuePattern)
+                    if vp is not None and not getattr(vp, "IsReadOnly", False):
+                        vp.SetValue(texto)
+                        try:
+                            el._nativo.SetFocus()
+                        except Exception:
+                            pass
+                        escrito_via_uia = True
+            except Exception:
+                escrito_via_uia = False
+
+        if not escrito_via_uia:
+            clic_punto(*el.centro())
+            time.sleep(0.04)
+
+    if not escrito_via_uia:
+        if limpiar:
+            presionar_combinacion("ctrl+a")
+            time.sleep(0.02)
+            presionar_combinacion("backspace")
+            time.sleep(0.02)
+
+        if texto:
+            if ES_WINDOWS:
+                FRENO.iniciar()
+                limpio = texto.replace("\r\n", "\n").replace("\r", "\n")
+                bruto = limpio.encode("utf-16-le")
+                unidades = struct.unpack(f"<{len(bruto) // 2}H", bruto)
+                for idx, unidad in enumerate(unidades):
+                    if idx % 20 == 0:
+                        FRENO.verificar()
+                    if unidad == 0x000A:
+                        _enviar_inputs([
+                            _evento_tecla(0x0D, arriba=False),
+                            _evento_tecla(0x0D, arriba=True),
+                        ])
+                    else:
+                        _enviar_inputs([
+                            _evento_unicode(unidad, arriba=False),
+                            _evento_unicode(unidad, arriba=True),
+                        ])
+                    time.sleep(0.004)
+            else:
+                if shutil.which("wtype"):
+                    if not _correr_linux(["wtype", "--", texto]):
+                        raise RuntimeError("wtype falló al escribir texto.")
+                elif shutil.which("xdotool"):
+                    if not _correr_linux(["xdotool", "type", "--clearmodifiers", "--", texto]):
+                        raise RuntimeError("xdotool falló al escribir texto.")
+                else:
+                    raise RuntimeError("No hay herramienta disponible (wtype/xdotool) para escribir.")
+
+    if enter:
+        FRENO.verificar()
+        time.sleep(0.03)
+        presionar_combinacion("enter")
+
+    if el is not None and el.es_password:
+        sufijo = " y Enter pulsado." if enter else "."
+        return f"Texto escrito en campo protegido{sufijo}"
+
+    sufijo = " y Enter pulsado." if enter else "."
+    destino = f' en #{el.id} "{el.nombre}"' if el is not None else ""
+    return f"Texto escrito ({len(texto)} caracteres){destino}{sufijo}"
+
+
+def desplazar(
+    dy_lineas: int = -4,
+    dx_lineas: int = 0,
+    x: int | None = None,
+    y: int | None = None,
+) -> str:
+    """Desplaza la rueda del ratón (`dy_lineas` > 0 sube, < 0 baja; `dx_lineas` horizontal)."""
+    FRENO.verificar()
+    if x is not None and y is not None:
+        mover_cursor(int(x), int(y))
+        time.sleep(0.015)
+
+    FRENO.verificar()
+    if ES_WINDOWS:
+        FRENO.iniciar()
+        eventos: list[_INPUT] = []
+        if dy_lineas != 0:
+            eventos.append(_evento_raton(datos=int(dy_lineas) * _WHEEL_DELTA, flags=_MOUSEEVENTF_WHEEL))
+        if dx_lineas != 0:
+            eventos.append(_evento_raton(datos=int(dx_lineas) * _WHEEL_DELTA, flags=_MOUSEEVENTF_HWHEEL))
+        if eventos:
+            _enviar_inputs(eventos)
+    else:
+        if shutil.which("ydotool"):
+            if dy_lineas != 0:
+                _correr_linux(["ydotool", "mousemove", "-w", "-x", "0", "-y", str(int(dy_lineas))])
+            if dx_lineas != 0:
+                _correr_linux(["ydotool", "mousemove", "-w", "-x", str(int(dx_lineas)), "-y", "0"])
+        elif shutil.which("xdotool"):
+            if dy_lineas != 0:
+                btn = "4" if dy_lineas > 0 else "5"
+                _correr_linux(["xdotool", "click", "--repeat", str(abs(int(dy_lineas))), btn])
+            if dx_lineas != 0:
+                btn = "7" if dx_lineas > 0 else "6"
+                _correr_linux(["xdotool", "click", "--repeat", str(abs(int(dx_lineas))), btn])
+        else:
+            raise RuntimeError("No hay herramienta disponible (ydotool/xdotool) para desplazar.")
+
+    partes: list[str] = []
+    if dy_lineas < 0:
+        partes.append(f"hacia abajo ({abs(dy_lineas)})")
+    elif dy_lineas > 0:
+        partes.append(f"hacia arriba ({dy_lineas})")
+    if dx_lineas < 0:
+        partes.append(f"a la izquierda ({abs(dx_lineas)})")
+    elif dx_lineas > 0:
+        partes.append(f"a la derecha ({dx_lineas})")
+    resumen = " y ".join(partes) if partes else "sin cambio"
+    return f"Desplazamiento realizado {resumen}."
