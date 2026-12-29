@@ -10,9 +10,14 @@ load_dotenv(RAIZ / ".env")
 
 NOMBRE = os.getenv("ASISTENTE_NOMBRE", "Apolo")
 HOME = Path.home()
+ES_WINDOWS = sys.platform == "win32"
 
 # Datos del asistente (registro, respaldos). Fuera del repositorio a propósito.
-DIR_DATOS = Path(os.getenv("XDG_DATA_HOME", HOME / ".local/share")) / "apolo"
+if ES_WINDOWS:
+    _BASE_DATOS = Path(os.getenv("LOCALAPPDATA") or (HOME / "AppData/Local"))
+else:
+    _BASE_DATOS = Path(os.getenv("XDG_DATA_HOME", HOME / ".local/share"))
+DIR_DATOS = _BASE_DATOS / "apolo"
 DIR_RESPALDOS = DIR_DATOS / "respaldos"
 ARCHIVO_REGISTRO = DIR_DATOS / "registro.jsonl"
 ARCHIVO_PERSONALIDAD = RAIZ / "personalidad.md"

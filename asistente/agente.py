@@ -10,11 +10,12 @@ seguridad.py.
 import getpass
 import json
 import os
+import platform
 import time
 from typing import Callable
 
 from . import herramientas
-from .config import ARCHIVO_PERSONALIDAD, HOME, MAX_MENSAJES, MAX_PASOS, MAX_SALIDA, NOMBRE
+from .config import ARCHIVO_PERSONALIDAD, ES_WINDOWS, HOME, MAX_MENSAJES, MAX_PASOS, MAX_SALIDA, NOMBRE
 from .herramientas import REGISTRO, Contexto
 from .registro import registrar
 
@@ -43,10 +44,18 @@ MODO_VOZ = """
 def instrucciones(modo_voz: bool = False) -> str:
     """Personalidad (archivo editable por el equipo) + datos reales de la sesión."""
     base = ARCHIVO_PERSONALIDAD.read_text(encoding="utf-8").replace("{NOMBRE}", NOMBRE)
+    if ES_WINDOWS:
+        entorno_so = (
+            f"Sistema operativo: Windows {platform.release()} ({platform.version()})\n"
+            "- Nota de entorno: Estás ejecutándose en Windows (no en GNU/Linux). "
+            "Adapta tus respuestas, rutas y comandos a Windows/PowerShell/winget."
+        )
+    else:
+        entorno_so = f"Escritorio: {os.getenv('XDG_CURRENT_DESKTOP', 'desconocido')} ({os.getenv('XDG_SESSION_TYPE', '?')})"
     datos = [
         f"Fecha y hora: {time.strftime('%A %d/%m/%Y %H:%M')}",
         f"Usuario: {getpass.getuser()}  |  Carpeta personal: {HOME}",
-        f"Escritorio: {os.getenv('XDG_CURRENT_DESKTOP', 'desconocido')} ({os.getenv('XDG_SESSION_TYPE', '?')})",
+        entorno_so,
     ]
     from .herramientas import hyprland
     if hyprland.en_hyprland():

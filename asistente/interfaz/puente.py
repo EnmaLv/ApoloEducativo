@@ -19,10 +19,10 @@ import threading
 import time
 from pathlib import Path
 
-from ..config import NOMBRE, entorno_limpio
+from ..config import ES_WINDOWS, NOMBRE, entorno_limpio
 
-PROGRAMA = Path(__file__).with_name("burbuja.py")
-PROGRAMA_CHAT = Path(__file__).with_name("chat.py")
+PROGRAMA = Path(__file__).with_name("burbuja_win.py" if ES_WINDOWS else "burbuja.py")
+PROGRAMA_CHAT = Path(__file__).with_name("chat_win.py" if ES_WINDOWS else "chat.py")
 PAQUETES = {
     "pacman": "sudo pacman -S --needed python-gobject python-cairo gtk3 gtk-layer-shell",
     "apt": "sudo apt install python3-gi python3-gi-cairo gir1.2-gtk-3.0 gir1.2-gtklayershell-0.1",
@@ -32,6 +32,8 @@ GRIS, FIN = "\033[90m", "\033[0m"
 
 def sesion_grafica_viva() -> bool:
     """¿Sigue existiendo el escritorio en el que arrancó el asistente?"""
+    if ES_WINDOWS:
+        return True
     wayland = os.getenv("WAYLAND_DISPLAY")
     if wayland:
         ruta = Path(wayland) if wayland.startswith("/") else Path(os.getenv("XDG_RUNTIME_DIR", "/tmp")) / wayland
@@ -61,7 +63,10 @@ class Burbuja(SinInterfaz):
 
     def _arrancar(self) -> None:
         self.ultimo_intento = time.monotonic()
-        candidatos = [os.getenv("INTERFAZ_PYTHON"), "/usr/bin/python3", "/usr/bin/python", sys.executable]
+        if ES_WINDOWS:
+            candidatos = [os.getenv("INTERFAZ_PYTHON"), sys.executable]
+        else:
+            candidatos = [os.getenv("INTERFAZ_PYTHON"), "/usr/bin/python3", "/usr/bin/python", sys.executable]
         for python in dict.fromkeys(c for c in candidatos if c and Path(c).exists()):
             try:
                 # Los errores de la burbuja van al mismo sitio que los del asistente
@@ -131,14 +136,15 @@ def crear(al_clic=None, al_fin_sesion=None, al_chat=None) -> SinInterfaz:
     """Arranca la burbuja. Devuelve SinInterfaz (y explica por qué) si no se puede."""
     if os.getenv("INTERFAZ", "1") == "0":
         return SinInterfaz()
-    if not (os.getenv("WAYLAND_DISPLAY") or os.getenv("DISPLAY")):
+    if not ES_WINDOWS and not (os.getenv("WAYLAND_DISPLAY") or os.getenv("DISPLAY")):
         print(f"{GRIS}(sin sesión gráfica: no hay burbuja){FIN}")
         return SinInterfaz()
     burbuja = Burbuja(al_clic, al_fin_sesion, al_chat)
     gestor = "pacman" if Path("/usr/bin/pacman").exists() else "apt"
     if not burbuja.activa:
+        extra = "pip install customtkinter" if ES_WINDOWS else PAQUETES[gestor]
         print(f"{GRIS}(no pude abrir la burbuja; el motivo está en las líneas de arriba. "
-              f"Si faltan paquetes: {PAQUETES[gestor]}){FIN}")
+              f"Si faltan paquetes: {extra}){FIN}")
         burbuja.cerrada = True
         return SinInterfaz()
     if burbuja.modo == "ventana":
@@ -168,9 +174,12 @@ class Chat:
         if self.abierta:
             self.enviar(evento="mostrar")
             return True
-        if not (os.getenv("WAYLAND_DISPLAY") or os.getenv("DISPLAY")):
+        if not ES_WINDOWS and not (os.getenv("WAYLAND_DISPLAY") or os.getenv("DISPLAY")):
             return False
-        candidatos = [os.getenv("INTERFAZ_PYTHON"), "/usr/bin/python3", "/usr/bin/python", sys.executable]
+        if ES_WINDOWS:
+            candidatos = [os.getenv("INTERFAZ_PYTHON"), sys.executable]
+        else:
+            candidatos = [os.getenv("INTERFAZ_PYTHON"), "/usr/bin/python3", "/usr/bin/python", sys.executable]
         for python in dict.fromkeys(c for c in candidatos if c and Path(c).exists()):
             try:
                 proceso = subprocess.Popen(

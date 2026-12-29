@@ -8,32 +8,48 @@ import signal
 import subprocess
 from pathlib import Path
 
-from ..config import (ADMIN, ARCHIVO_TERMINAL, DIR_DATOS, HISTORIAL_TERMINAL, HOME, NOMBRE, TIEMPO_COMANDO,
-                      entorno_limpio)
+from ..config import (ADMIN, ARCHIVO_TERMINAL, DIR_DATOS, ES_WINDOWS, HISTORIAL_TERMINAL, HOME, NOMBRE,
+                      TIEMPO_COMANDO, entorno_limpio)
 from ..registro import registrar
 from ..seguridad import MOTIVO_ADMIN, Veredicto, evaluar_comando, evaluar_ruta
 from . import herramienta
+
+
+def _shell_windows() -> str:
+    return shutil.which("pwsh") or shutil.which("powershell") or "powershell"
 
 
 def correr(argv_o_texto, shell: bool = False, tiempo: int = TIEMPO_COMANDO) -> tuple[int, str]:
     """Ejecuta un proceso con límite de tiempo y sin las claves de API en su entorno.
     Si se pasa del tiempo se mata el grupo entero (el comando y sus hijos)."""
     try:
-        p = subprocess.Popen(
-            argv_o_texto, shell=shell, cwd=HOME, env=entorno_limpio(), text=True,
-            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            start_new_session=True, executable="/bin/bash" if shell else None,
-        )
+        if ES_WINDOWS:
+            cmd = [_shell_windows(), "-NoProfile", "-Command", argv_o_texto] if shell else argv_o_texto
+            p = subprocess.Popen(
+                cmd, shell=False, cwd=HOME, env=entorno_limpio(), text=True,
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                errors="replace",
+            )
+        else:
+            p = subprocess.Popen(
+                argv_o_texto, shell=shell, cwd=HOME, env=entorno_limpio(), text=True,
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                start_new_session=True, executable="/bin/bash" if shell else None,
+            )
     except (OSError, ValueError) as e:
         return 127, f"no se pudo ejecutar: {e}"
     try:
         salida, _ = p.communicate(timeout=tiempo)
         return p.returncode, salida or ""
     except subprocess.TimeoutExpired:
-        try:
-            os.killpg(p.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+        if ES_WINDOWS:
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        else:
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
         p.communicate()
         return 124, f"cancelado: superó {tiempo} s"
 
@@ -85,7 +101,27 @@ read -n 1 -s -r -p " Pulsa una tecla para cerrar."
 '''
 
 
+GUION_TERMINAL_WIN = r'''
+Write-Host "$env:ASISTENTE_NOMBRE va a ejecutar:`n`n    $env:ASISTENTE_ORDEN`n" -ForegroundColor White
+Remove-Item -Force -ErrorAction SilentlyContinue "$env:ASISTENTE_SALIDA.codigo"
+$codigo = 0
+try {
+    & ([ScriptBlock]::Create($env:ASISTENTE_ORDEN)) 2>&1 | Tee-Object -FilePath $env:ASISTENTE_SALIDA
+    if ($null -ne $LASTEXITCODE) { $codigo = $LASTEXITCODE } elseif (-not $?) { $codigo = 1 }
+} catch {
+    $_ | Out-String | Tee-Object -FilePath $env:ASISTENTE_SALIDA -Append
+    $codigo = 1
+}
+Set-Content -Path "$env:ASISTENTE_SALIDA.codigo" -Value $codigo
+if ($codigo -eq 0) { Write-Host "`nTerminó bien." -ForegroundColor Green } else { Write-Host "`nTerminó con error $codigo." -ForegroundColor Red }
+Write-Host -NoNewline "Pulsa una tecla para cerrar."
+$null = $Host.UI.RawUI.ReadKey("NoEcho,IncludeKeyDown")
+'''
+
+
 def terminal_disponible() -> list[str] | None:
+    if ES_WINDOWS:
+        return [_shell_windows()]
     preferida = os.getenv("TERMINAL", "").strip()
     orden = sorted(TERMINALES, key=lambda t: (t[0] != preferida,
                                               t[0] != ("konsole" if "KDE" in os.getenv("XDG_CURRENT_DESKTOP", "") else "kitty")))
@@ -118,8 +154,13 @@ def ejecutar_en_terminal(ctx, comando: str) -> str:
     entorno = entorno_limpio() | {"ASISTENTE_ORDEN": comando, "ASISTENTE_NOMBRE": NOMBRE,
                                   "ASISTENTE_SALIDA": str(ARCHIVO_TERMINAL)}
     try:
-        subprocess.Popen([*terminal, "bash", "-c", GUION_TERMINAL], cwd=HOME, env=entorno, start_new_session=True,
-                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if ES_WINDOWS:
+            creacion = getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
+            subprocess.Popen([*terminal, "-NoProfile", "-Command", GUION_TERMINAL_WIN],
+                             cwd=HOME, env=entorno, creationflags=creacion)
+        else:
+            subprocess.Popen([*terminal, "bash", "-c", GUION_TERMINAL], cwd=HOME, env=entorno, start_new_session=True,
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except OSError as e:
         return f"No pude abrir la terminal: {e}"
     return ("Se abrió una terminal con el comando; ahí se ve el avance y, si hace falta, pide la contraseña. "
@@ -135,7 +176,12 @@ def ejecutar_en_terminal(ctx, comando: str) -> str:
 def resultado_terminal(ctx) -> str:
     if not ARCHIVO_TERMINAL.exists():
         return "No hay ningún comando lanzado en una terminal (o todavía no ha empezado a escribir nada)."
-    salida = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]|\r", "", ARCHIVO_TERMINAL.read_text(errors="replace"))[-2500:]
+    crudo = ARCHIVO_TERMINAL.read_bytes()
+    if crudo.startswith((b"\xff\xfe", b"\xfe\xff")):
+        texto = crudo.decode("utf-16", errors="replace")
+    else:
+        texto = crudo.decode("utf-8-sig", errors="replace")
+    salida = re.sub(r"\x1b(?:\[[0-9;?]*[A-Za-z]|\][^\x07\x1b]*(?:\x07|\x1b\\))|\r", "", texto)[-2500:]
     codigo = Path(f"{ARCHIVO_TERMINAL}.codigo")
     estado = (f"terminó con código {codigo.read_text().strip()} (0 = bien)" if codigo.exists()
               else "sigue en marcha o esperando a la persona (por ejemplo, la contraseña)")
@@ -148,6 +194,13 @@ SECRETO = re.compile(r"(?i)((?:pass(?:word|wd)?|token|secret|api[_-]?key|clave|c
 
 def _leer_historial_shell() -> tuple[str, list[str]]:
     """Devuelve (nombre de la shell, comandos del más viejo al más nuevo)."""
+    if ES_WINDOWS:
+        appdata = Path(os.getenv("APPDATA") or (HOME / "AppData/Roaming"))
+        ps_hist = appdata / "Microsoft/Windows/PowerShell/PSReadLine/ConsoleHost_history.txt"
+        if not ps_hist.is_file():
+            return "", []
+        lineas = ps_hist.read_bytes()[-60000:].decode("utf-8", errors="replace").splitlines()
+        return "powershell", [l.strip() for l in lineas if l.strip()]
     candidatos = [("fish", HOME / ".local/share/fish/fish_history"), ("zsh", HOME / ".zsh_history"),
                   ("bash", HOME / ".bash_history")]
     existentes = [(n, r) for n, r in candidatos if r.is_file()]
@@ -190,10 +243,34 @@ def ultimos_comandos(ctx, cuantos: int = 5) -> str:
 
 @herramienta(
     "info_sistema",
-    "Datos reales del equipo: distribución, kernel, escritorio, CPU, memoria, disco y tiempo encendido.",
+    "Datos reales del equipo: sistema operativo, CPU, memoria, disco y tiempo encendido.",
 )
 def info_sistema(ctx) -> str:
     datos = {}
+    if ES_WINDOWS:
+        import ctypes
+        datos["Sistema"] = platform.platform()
+        datos["CPU"] = platform.processor() or os.getenv("PROCESSOR_IDENTIFIER", "desconocido")
+        try:
+            class _MEM(ctypes.Structure):
+                _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
+                            ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+                            ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+                            ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
+                            ("sullAvailExtendedVirtual", ctypes.c_ulonglong)]
+            mem = _MEM(dwLength=ctypes.sizeof(_MEM))
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(mem)):
+                total, libre = mem.ullTotalPhys / (1024 ** 3), mem.ullAvailPhys / (1024 ** 3)
+                datos["Memoria"] = f"{total - libre:.1f} GB usados de {total:.1f} GB"
+            ms = ctypes.windll.kernel32.GetTickCount64()
+            seg = ms // 1000
+            datos["Encendido"] = f"{seg // 3600} h {(seg % 3600) // 60} min"
+        except Exception:
+            pass
+        d = shutil.disk_usage(HOME)
+        datos["Disco (usuario)"] = f"{d.used / 1e9:.0f} GB usados de {d.total / 1e9:.0f} GB"
+        return "\n".join(f"{k}: {v}" for k, v in datos.items())
+
     try:
         for linea in Path("/etc/os-release").read_text().splitlines():
             if linea.startswith("PRETTY_NAME="):
@@ -221,9 +298,29 @@ def info_sistema(ctx) -> str:
     return "\n".join(f"{k}: {v}" for k, v in datos.items())
 
 
+def _aplicaciones_windows() -> list[dict]:
+    """Lee accesos directos (.lnk) del Menú Inicio de Windows."""
+    apps, vistos = [], set()
+    carpetas = [
+        Path(os.getenv("APPDATA") or (HOME / "AppData/Roaming")) / "Microsoft/Windows/Start Menu/Programs",
+        Path(os.getenv("ProgramData") or "C:/ProgramData") / "Microsoft/Windows/Start Menu/Programs",
+    ]
+    for base in carpetas:
+        if not base.is_dir():
+            continue
+        for f in sorted(base.rglob("*.lnk")):
+            clave = f.stem.lower()
+            if clave in vistos or "uninstall" in clave or "desinstalar" in clave:
+                continue
+            vistos.add(clave)
+            apps.append({"id": f.stem, "nombre": f.stem, "nombre_es": "", "generico": "", "exec": str(f)})
+    return apps
+
+
 def _aplicaciones() -> list[dict]:
-    """Lee los lanzadores .desktop: solo se pueden abrir programas que el
-    sistema ya ofrece en su menú, no binarios arbitrarios."""
+    """Lee los lanzadores .desktop (Linux) o accesos directos (Windows)."""
+    if ES_WINDOWS:
+        return _aplicaciones_windows()
     apps, vistos = [], set()
     dirs = [HOME / ".local/share/applications", Path("/usr/share/applications"),
             Path("/var/lib/flatpak/exports/share/applications"),
@@ -280,9 +377,12 @@ def abrir_aplicacion(ctx, nombre: str) -> str:
     if len(candidatas) > 1 and puntos(mejor) == puntos(candidatas[1]) < 3:
         return "Hay varias coincidencias, pregunta cuál: " + ", ".join(a["nombre"] for a in candidatas[:6])
     try:
-        argv = [a for a in shlex.split(mejor["exec"]) if not (a.startswith("%") and len(a) == 2)]
-        subprocess.Popen(argv, cwd=HOME, env=entorno_limpio(), start_new_session=True,
-                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if ES_WINDOWS:
+            os.startfile(mejor["exec"])
+        else:
+            argv = [a for a in shlex.split(mejor["exec"]) if not (a.startswith("%") and len(a) == 2)]
+            subprocess.Popen(argv, cwd=HOME, env=entorno_limpio(), start_new_session=True,
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except (OSError, ValueError) as e:
         return f"No se pudo abrir {mejor['nombre']}: {e}"
     registrar("abrir_aplicacion", app=mejor["id"])
@@ -294,15 +394,9 @@ GESTORES = ["dolphin", "nautilus", "thunar", "nemo", "pcmanfm-qt", "pcmanfm", "c
 
 
 def gestor_archivos() -> str | None:
-    """Programa con el que mostrar una carpeta.
-
-    No basta con xdg-open: en muchos escritorios sin configurar, el programa
-    "predeterminado" para carpetas acaba siendo una terminal (kitty se registra
-    para ese tipo) y la carpeta se abre como una consola. Orden:
-      1. GESTOR_ARCHIVOS en .env, si se quiere forzar uno.
-      2. El predeterminado del sistema, solo si de verdad es un gestor de archivos.
-      3. El primero de la lista que esté instalado.
-    """
+    """Programa con el que mostrar una carpeta."""
+    if ES_WINDOWS:
+        return None
     elegido = os.getenv("GESTOR_ARCHIVOS", "").strip()
     if elegido and shutil.which(elegido):
         return elegido
@@ -343,9 +437,12 @@ def abrir(ctx, destino: str) -> str:
                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             registrar("abrir", destino=objetivo, con=gestor)
             return f"Carpeta abierta en el gestor de archivos ({gestor}): {objetivo}"
-    if not shutil.which("xdg-open"):
+    if not ES_WINDOWS and not shutil.which("xdg-open"):
         return "Falta xdg-open (paquete xdg-utils)."
-    subprocess.Popen(["xdg-open", objetivo], cwd=HOME, env=entorno_limpio(), start_new_session=True,
-                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if ES_WINDOWS:
+        os.startfile(objetivo)
+    else:
+        subprocess.Popen(["xdg-open", objetivo], cwd=HOME, env=entorno_limpio(), start_new_session=True,
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     registrar("abrir", destino=objetivo)
     return f"Abierto: {objetivo}"

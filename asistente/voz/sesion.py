@@ -24,7 +24,7 @@ import threading
 import time
 from collections import deque
 
-from ..config import ARCHIVO_PID, DIR_DATOS, NOMBRE, VOZ_CONFIRMAR
+from ..config import ARCHIVO_PID, DIR_DATOS, ES_WINDOWS, NOMBRE, VOZ_CONFIRMAR
 from ..llm import ErrorLLM
 from ..registro import registrar
 from . import ErrorSinMicrofono, ErrorVoz
@@ -61,6 +61,64 @@ class Eventos:
         return None
 
 
+def _conectar_windows(eventos: Eventos) -> None:
+    """En Windows: atajos globales nativos (RegisterHotKey) + socket local para scripts."""
+    import ctypes
+    from ctypes import wintypes
+    import socket
+
+    ARCHIVO_PUERTO = DIR_DATOS / "puerto"
+
+    def servidor_local():
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(5)
+        ARCHIVO_PUERTO.write_text(str(srv.getsockname()[1]))
+        atexit.register(lambda: ARCHIVO_PUERTO.unlink(missing_ok=True))
+        while True:
+            try:
+                conn, _ = srv.accept()
+                with conn:
+                    orden = conn.recv(64).decode("utf-8", errors="ignore").strip()
+                if orden in ("voz", "abrir_chat", "salir"):
+                    eventos.poner(orden)
+            except OSError:
+                return
+
+    def atajos_globales():
+        user32 = ctypes.windll.user32
+        MOD_ALT, MOD_SHIFT, MOD_NOREPEAT = 0x0001, 0x0004, 0x4000
+        VK_SPACE = 0x20
+        WM_HOTKEY = 0x0312
+        # Alt+Espacio -> hablar / burbuja ; Alt+Shift+Espacio -> abrir chat
+        ok_voz = user32.RegisterHotKey(None, 1, MOD_ALT | MOD_NOREPEAT, VK_SPACE)
+        ok_chat = user32.RegisterHotKey(None, 2, MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, VK_SPACE)
+        if ok_voz:
+            print(f"{GRIS}(atajo global: Alt+Espacio para hablar | Alt+Shift+Espacio para el chat){FIN}")
+        else:
+            print(f"{GRIS}(no se pudo registrar Alt+Espacio; quizá otro programa lo usa){FIN}")
+        if not ok_voz and not ok_chat:
+            return
+        msg = wintypes.MSG()
+        try:
+            while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+                if msg.message == WM_HOTKEY:
+                    if msg.wParam == 1:
+                        eventos.poner("voz")
+                    elif msg.wParam == 2:
+                        eventos.poner("abrir_chat")
+        finally:
+            if ok_voz:
+                user32.UnregisterHotKey(None, 1)
+            if ok_chat:
+                user32.UnregisterHotKey(None, 2)
+
+    signal.signal(signal.SIGTERM, lambda *_: eventos.poner("salir"))
+    threading.Thread(target=servidor_local, daemon=True).start()
+    threading.Thread(target=atajos_globales, daemon=True).start()
+
+
 def conectar_entradas(eventos: Eventos, teclado: bool = True) -> None:
     """Conecta a la cola el teclado de la terminal (si lo hay) y las señales:
     SIGUSR1 = el atajo pide la palabra; SIGUSR2 = abrir el chat; SIGTERM = cerrar con orden."""
@@ -70,24 +128,28 @@ def conectar_entradas(eventos: Eventos, teclado: bool = True) -> None:
             eventos.poner("texto", linea) if linea else eventos.poner("voz")
         eventos.poner("salir")
 
-    # La señal solo escribe un byte en una tubería; un hilo normal lo convierte
-    # en evento. Así el manejador de la señal no toca nada delicado.
-    lectura, escritura = os.pipe()
-    signal.signal(signal.SIGUSR1, lambda *_: os.write(escritura, b"v"))
-    signal.signal(signal.SIGUSR2, lambda *_: os.write(escritura, b"c"))
-    signal.signal(signal.SIGTERM, lambda *_: os.write(escritura, b"s"))
+    DIR_DATOS.mkdir(parents=True, exist_ok=True)
+    if ES_WINDOWS:
+        _conectar_windows(eventos)
+    else:
+        # La señal solo escribe un byte en una tubería; un hilo normal lo convierte
+        # en evento. Así el manejador de la señal no toca nada delicado.
+        lectura, escritura = os.pipe()
+        signal.signal(signal.SIGUSR1, lambda *_: os.write(escritura, b"v"))
+        signal.signal(signal.SIGUSR2, lambda *_: os.write(escritura, b"c"))
+        signal.signal(signal.SIGTERM, lambda *_: os.write(escritura, b"s"))
 
-    def senales():
-        while True:
-            byte = os.read(lectura, 1)
-            if not byte:
-                return
-            eventos.poner({b"v": "voz", b"c": "abrir_chat"}.get(byte, "salir"))
+        def senales():
+            while True:
+                byte = os.read(lectura, 1)
+                if not byte:
+                    return
+                eventos.poner({b"v": "voz", b"c": "abrir_chat"}.get(byte, "salir"))
+
+        threading.Thread(target=senales, daemon=True).start()
 
     if teclado:
         threading.Thread(target=leer_teclado, daemon=True).start()
-    threading.Thread(target=senales, daemon=True).start()
-    DIR_DATOS.mkdir(parents=True, exist_ok=True)
     ARCHIVO_PID.write_text(str(os.getpid()))
     atexit.register(lambda: ARCHIVO_PID.unlink(missing_ok=True))
 

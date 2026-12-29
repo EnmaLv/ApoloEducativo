@@ -10,7 +10,7 @@ import os
 import sys
 
 from .agente import Agente
-from .config import ARCHIVO_HISTORIAL, ARCHIVO_PID, ARCHIVO_REGISTRO, NOMBRE, VOZ_NOMBRE, VOZ_STT, VOZ_TTS
+from .config import ARCHIVO_HISTORIAL, ARCHIVO_PID, ARCHIVO_REGISTRO, ES_WINDOWS, NOMBRE, VOZ_NOMBRE, VOZ_STT, VOZ_TTS
 from .historial import Historial
 from .herramientas import REGISTRO
 from .llm import CadenaLLM, ErrorLLM
@@ -84,10 +84,15 @@ def ya_en_marcha() -> int | None:
     """Devuelve el número de proceso de otro asistente en modo voz, si lo hay."""
     try:
         pid = int(ARCHIVO_PID.read_text())
+        if pid == os.getpid():
+            return None
+        if ES_WINDOWS:
+            os.kill(pid, 0)
+            return pid
         orden = open(f"/proc/{pid}/cmdline", "rb").read()
     except (OSError, ValueError):
         return None
-    return pid if pid != os.getpid() and b"asistente" in orden else None
+    return pid if b"asistente" in orden else None
 
 
 def modo_voz(agente: Agente, llm: CadenaLLM, servicio: bool = False) -> int:

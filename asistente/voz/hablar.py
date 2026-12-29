@@ -14,7 +14,7 @@ import time
 import wave
 from pathlib import Path
 
-from ..config import NOMBRE, VOZ_NOMBRE, VOZ_PIPER_MODELO, VOZ_TTS, VOZ_VELOCIDAD
+from ..config import ES_WINDOWS, NOMBRE, VOZ_NOMBRE, VOZ_PIPER_MODELO, VOZ_TTS, VOZ_VELOCIDAD
 from ..registro import registrar
 from . import ErrorVoz
 from .texto import para_hablar
@@ -85,6 +85,70 @@ class Voz:
                 self._avisado = True
             return True
 
+    def _decir_edge_win(self, texto: str, parar) -> bool:
+        """Reproducción nativa en Windows: decodifica MP3 en memoria con miniaudio
+        y lo reproduce por el dispositivo de salida predeterminado vía sounddevice."""
+        import edge_tts
+
+        trozos: list[bytes] = []
+
+        async def descargar():
+            com = edge_tts.Communicate(texto, VOZ_NOMBRE, rate=VOZ_VELOCIDAD)
+            async for parte in com.stream():
+                if parte["type"] == "audio":
+                    trozos.append(parte["data"])
+
+        try:
+            asyncio.run(descargar())
+        except Exception as e:
+            raise ErrorVoz(f"edge-tts falló ({type(e).__name__}: {str(e)[:120]}).") from e
+        datos = b"".join(trozos)
+        if not datos:
+            raise ErrorVoz("edge-tts no generó audio.")
+
+        try:
+            import miniaudio
+            import numpy as np
+            import sounddevice as sd
+
+            dec = miniaudio.decode(datos, output_format=miniaudio.SampleFormat.SIGNED16)
+            muestras = np.frombuffer(dec.samples, dtype=np.int16)
+            if dec.nchannels > 1:
+                muestras = muestras.reshape(-1, dec.nchannels)
+            duracion = len(muestras) / float(dec.sample_rate)
+            sd.play(muestras, samplerate=dec.sample_rate, blocking=False)
+            inicio = time.monotonic()
+            while time.monotonic() - inicio < duracion:
+                if parar():
+                    sd.stop()
+                    return False
+                time.sleep(0.05)
+            sd.wait()
+            return True
+        except ImportError:
+            # Respaldo con MCI (winmm.dll) si faltara miniaudio
+            import ctypes
+            archivo = Path(tempfile.gettempdir()) / f"apolo-voz-{int(time.time() * 1000)}.mp3"
+            archivo.write_bytes(datos)
+            mci = ctypes.windll.winmm.mciSendStringW
+            alias = f"apolo_{int(time.time() * 1000) % 100000}"
+            buf = ctypes.create_unicode_buffer(128)
+            try:
+                if mci(f'open "{archivo}" type mpegvideo alias {alias}', None, 0, None) != 0:
+                    raise ErrorVoz("Windows MCI no pudo abrir el audio MP3.")
+                mci(f"play {alias}", None, 0, None)
+                while True:
+                    if parar():
+                        mci(f"stop {alias}", None, 0, None)
+                        return False
+                    mci(f"status {alias} mode", buf, 128, None)
+                    if buf.value.lower() != "playing":
+                        return True
+                    time.sleep(0.05)
+            finally:
+                mci(f"close {alias}", None, 0, None)
+                archivo.unlink(missing_ok=True)
+
     def _decir_edge(self, texto: str, parar) -> bool:
         try:
             import edge_tts
@@ -92,6 +156,8 @@ class Voz:
             raise ErrorVoz("falta edge-tts: pip install -r requirements.txt") from e
         reproductor = _disponible(EN_FLUJO)
         if not reproductor:
+            if ES_WINDOWS:
+                return self._decir_edge_win(texto, parar)
             raise ErrorVoz("no hay reproductor de audio: sudo pacman -S mpv")
         self.proceso = subprocess.Popen(reproductor, stdin=subprocess.PIPE,
                                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

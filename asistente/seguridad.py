@@ -24,7 +24,7 @@ import shlex
 from enum import Enum
 from pathlib import Path
 
-from .config import ADMIN, HOME, RAIZ
+from .config import ADMIN, ES_WINDOWS, HOME, RAIZ
 
 
 class Veredicto(Enum):
@@ -62,6 +62,14 @@ BLOQUEADOS = [
     (r"\bapt(-get)?\b.*\b(remove|purge|autoremove)\b.*\b(systemd|libc6|bash|apt|dpkg|sudo|linux-image\S*|base-files)\b(\s|$)",
      "desinstalar paquetes esenciales del sistema"),
     (r"\b(nc|ncat|netcat|socat)\b.*\s-e\b", "abrir una shell remota"),
+    # Equivalentes peligrosos en Windows / PowerShell / cmd
+    (r"\b(format|diskpart|bcdedit|cipher\s+/w)\b", "herramienta que destruye o altera discos o arranque"),
+    (r"\b(del|erase|rd|rmdir)\b[^;&|]*\s/[sq][^;&|]*\s([a-z]:\\|/|~|\$home|\.)(\s|$)",
+     "borrado recursivo del disco o de la carpeta personal"),
+    (r"\bremove-item\b[^;&|]*(-recurse|-r)\b[^;&|]*\s([a-z]:\\|/|~|\$home|\$env:userprofile|\.)(\s|$)",
+     "borrado recursivo del disco o de la carpeta personal"),
+    (r"\b(irm|iwr|invoke-restmethod|invoke-webrequest|curl|wget)\b[^;&]*\|\s*(iex|invoke-expression)\b",
+     "descargar y ejecutar código de internet"),
 ]
 
 # Rutas con secretos: no se leen, no se escriben, no se mencionan en comandos.
@@ -74,8 +82,10 @@ SENSIBLES = [
     "id_rsa", "id_ed25519", "id_ecdsa", ".bash_history", ".zsh_history",
     ".local/share/fish/fish_history", "/etc/shadow", "/etc/gshadow", "/etc/sudoers",
     "/environ",  # /proc/<pid>/environ: ahí están las claves de API del propio asistente
+    "appdata/local/google/chrome/user data", "appdata/local/microsoft/edge/user data",
+    "appdata/roaming/mozilla/firefox", "consolehost_history.txt",
 ]
-NOMBRES_SENSIBLES = re.compile(r"(^|/)\.env(\.[\w.-]+)?$|\.(pem|key|kdbx|p12|pfx)$", re.I)
+NOMBRES_SENSIBLES = re.compile(r"(^|[/\\])\.env(\.[\w.-]+)?$|\.(pem|key|kdbx|p12|pfx)$", re.I)
 
 # --- 2. Solo lectura: se ejecutan sin preguntar ------------------------------
 # None = cualquier argumento. Conjunto = el primer argumento debe estar ahí.
@@ -114,15 +124,20 @@ SOLO_LECTURA = {
     "brightnessctl": {"g", "get", "m", "max", "i", "info", "-l"},
     "upower": None, "fastfetch": None, "neofetch": None, "python": {"--version", "-V"},
     "node": {"--version", "-v"}, "xdg-user-dir": None, "locale": None, "timedatectl": {"status", "show"},
+    # Solo lectura en Windows / PowerShell
+    "dir": None, "where": None, "systeminfo": None, "tasklist": None, "ipconfig": None, "ver": None,
+    "get-process": None, "get-service": None, "get-childitem": None, "get-content": None,
+    "get-computerinfo": None, "winget": {"list", "search", "show", "--version"},
 }
 
 # Si aparece cualquiera de estos caracteres el comando ya no es "simple":
 # puede encadenar, redirigir o sustituir, así que va a confirmación.
-METACARACTERES = re.compile(r"[;&|<>`$(){}\n\\]")
+# En Windows '\' es separador de rutas, no escape de shell.
+METACARACTERES = re.compile(r"[;&|<>`$(){}\n]" if ES_WINDOWS else r"[;&|<>`$(){}\n\\]")
 
 
 def _menciona_sensible(texto: str) -> str | None:
-    t = texto.lower()
+    t = texto.lower().replace("\\", "/")
     for s in SENSIBLES:
         if s.lower() in t:
             return s
@@ -151,7 +166,7 @@ def _borrado_peligroso(comando: str) -> bool:
         if not any(re.fullmatch(r"-[a-zA-Z]*[rRf][a-zA-Z]*|--recursive|--force", b) for b in banderas):
             continue
         for destino in (a for a in partes[1:] if not a.startswith("-")):
-            d = re.sub(r"\$\{?HOME\}?", str(HOME), destino)
+            d = re.sub(r"\$\{?HOME\}?", lambda _: str(HOME), destino)
             if d.rstrip("/*") in ("", ".", "..", "~") or d in ("*", "./*"):
                 return True
             ruta = Path(d).expanduser()
@@ -160,7 +175,7 @@ def _borrado_peligroso(comando: str) -> bool:
                 ruta = ruta.resolve()
             except (OSError, RuntimeError):
                 return True
-            if ruta == HOME or ruta in HOME.parents or str(ruta) in RAICES:
+            if ruta == HOME or ruta in HOME.parents or str(ruta) in RAICES or d.rstrip("/") in RAICES:
                 return True
     return False
 
@@ -222,22 +237,23 @@ def evaluar_comando(comando: str, terminal: bool = False) -> tuple[Veredicto, st
         return Veredicto.CONFIRMAR, "usa encadenamiento o redirección de shell"
 
     try:
-        partes = shlex.split(comando)
+        partes = shlex.split(comando, posix=not ES_WINDOWS)
     except ValueError:
         return Veredicto.BLOQUEAR, "comillas sin cerrar"
     if not partes:
         return Veredicto.BLOQUEAR, "comando vacío"
 
-    programa, args = Path(partes[0]).name, partes[1:]
+    programa, args = Path(partes[0]).name.lower(), partes[1:]
     # Solo el nombre a secas o su ruta estándar: "./ls" o "/tmp/ls" no cuentan.
-    if programa in SOLO_LECTURA and partes[0] in (programa, f"/usr/bin/{programa}", f"/bin/{programa}"):
+    rutas_std = (programa,) if ES_WINDOWS else (programa, f"/usr/bin/{programa}", f"/bin/{programa}")
+    if programa in SOLO_LECTURA and partes[0].lower() in rutas_std:
         regla = SOLO_LECTURA[programa]
         if regla is None:
             return Veredicto.PERMITIR, "solo lectura"
         if callable(regla):
             if regla(args):
                 return Veredicto.PERMITIR, "solo lectura"
-        elif args and args[0] in regla:
+        elif args and args[0].lower() in regla:
             return Veredicto.PERMITIR, "solo lectura"
 
     return Veredicto.CONFIRMAR, "puede modificar el sistema"
@@ -250,7 +266,12 @@ def evaluar_ruta(ruta: str, escritura: bool = False) -> tuple[bool, str, Path | 
     los archivos del propio asistente si es para escribir.
     """
     try:
-        p = Path(ruta).expanduser()
+        if ruta == "~":
+            p = HOME
+        elif ruta.startswith(("~/", "~\\")):
+            p = HOME / ruta[2:]
+        else:
+            p = Path(ruta).expanduser()
         if not p.is_absolute():
             p = HOME / p
         p = p.resolve()

@@ -6,6 +6,10 @@ numpy>=1.26
 sounddevice>=0.4      # micrófono; necesita el paquete del sistema "portaudio"
 edge-tts>=7.2         # voz del asistente; necesita un reproductor, p. ej. "mpv"
 
+# Solo Windows (en Linux no se instalan)
+customtkinter>=5.2; sys_platform == "win32"
+miniaudio>=1.61; sys_platform == "win32"
+
 # Opcionales, para funcionar sin internet (pesan más):
 # faster-whisper      # reconocimiento local  -> VOZ_STT=local
 # piper-tts           # voz local             -> VOZ_TTS=piper y VOZ_PIPER_MODELO=...
