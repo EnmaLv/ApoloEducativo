@@ -68,6 +68,7 @@ class Fotograma:
     alto_real: int
     marca: float
     miniatura: bytes
+    escala_1000: bool = False
 
     @property
     def escala_x(self) -> float:
@@ -78,7 +79,11 @@ class Fotograma:
         return (self.alto_real / self.alto) if self.alto > 0 else 1.0
 
     def a_pantalla(self, x_img: int | float, y_img: int | float) -> tuple[int, int]:
-        """Convierte coordenadas (x, y) del JPEG a píxeles físicos de pantalla."""
+        """Convierte coordenadas (x, y) del JPEG (o grilla 0..1000) a píxeles físicos de pantalla."""
+        if self.escala_1000:
+            px = self.origen_x + round(float(x_img) * self.ancho_real / 1000.0)
+            py = self.origen_y + round(float(y_img) * self.alto_real / 1000.0)
+            return (px, py)
         if self.ancho <= 0 or self.alto <= 0:
             return (self.origen_x + round(x_img), self.origen_y + round(y_img))
         px = self.origen_x + round(float(x_img) * self.ancho_real / self.ancho)
@@ -148,6 +153,7 @@ def ajustar_fotograma_live(fotograma: Fotograma, max_bytes: int = 46_000) -> Fot
         alto_real=fotograma.alto_real,
         marca=fotograma.marca,
         miniatura=fotograma.miniatura,
+        escala_1000=fotograma.escala_1000,
     )
 
 
@@ -156,6 +162,7 @@ def capturar_pantalla(
     calidad: int = 72,
     region: tuple[int, int, int, int] | None = None,
     max_bytes: int | None = None,
+    escala_1000: bool = False,
 ) -> Fotograma:
     """Captura el monitor principal (o `region=(x, y, ancho, alto)`) como `Fotograma`.
 
@@ -210,6 +217,7 @@ def capturar_pantalla(
         alto_real=alto_real,
         marca=time.monotonic(),
         miniatura=miniatura,
+        escala_1000=bool(escala_1000),
     )
 
 

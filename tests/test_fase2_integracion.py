@@ -51,15 +51,18 @@ HOME = Path(TMP)
 
 
 class RegistroHerramientasFase2Tests(unittest.TestCase):
-    def test_23_herramientas_registradas_incluyendo_drive_visible(self):
+    def test_27_herramientas_registradas_incluyendo_drive_visible(self):
         herramientas.cargar()
         esperadas = {
-            # archivos (5)
+            # archivos (8)
             "buscar_archivos",
             "leer_archivo",
             "reemplazar_en_archivo",
             "crear_archivo",
             "deshacer_ultimo_cambio",
+            "listar_carpeta",
+            "mover_archivos",
+            "organizar_carpeta",
             # sistema (7)
             "ejecutar_comando",
             "ejecutar_en_terminal",
@@ -68,7 +71,7 @@ class RegistroHerramientasFase2Tests(unittest.TestCase):
             "info_sistema",
             "abrir_aplicacion",
             "abrir",
-            # pantalla (9)
+            # pantalla (10)
             "ver_pantalla",
             "enfocar_ventana",
             "hacer_clic",
@@ -78,14 +81,15 @@ class RegistroHerramientasFase2Tests(unittest.TestCase):
             "arrastrar_en_pantalla",
             "mover_raton",
             "buscar_en_navegador",
+            "crear_mapa_mental_paint",
             # seguimiento (2)
             "iniciar_seguimiento_en_vivo",
             "detener_seguimiento_en_vivo",
         }
-        self.assertEqual(len(esperadas), 23)
+        self.assertEqual(len(esperadas), 27)
         self.assertTrue(esperadas.issubset(set(REGISTRO.keys())))
         if not hyprland.en_hyprland():
-            self.assertEqual(len(REGISTRO), 23)
+            self.assertEqual(set(REGISTRO.keys()), esperadas)
 
     def test_flujo_skydive_youtube_visible_sin_capturas(self):
         from asistente import config

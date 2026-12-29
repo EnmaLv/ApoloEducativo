@@ -97,6 +97,28 @@ _ALIAS_ROLES_ESTRICTO: dict[str, set[str]] = {
 
 _ALIAS_CONTENIDO = {"video", "resultado", "resultados", "tarjeta", "cancion", "noticia", "item", "elemento"}
 
+_ENLACES_NAVEGACION_IGNORAR = frozenset({
+    "pagina principal de youtube",
+    "youtube home",
+    "inicio",
+    "home",
+    "shorts",
+    "suscripciones",
+    "subscriptions",
+    "historial",
+    "history",
+    "saltar navegacion",
+    "skip navigation",
+    "iniciar sesion",
+    "sign in",
+    "explorar",
+    "mas de youtube",
+    "biblioteca",
+    "tu canal",
+    "ver mas tarde",
+    "videos que me gustan",
+})
+
 _ALIAS_VENTANAS: dict[str, tuple[str, ...]] = {
     "bloc de notas": ("bloc de notas", "notepad"),
     "notepad": ("notepad", "bloc de notas"),
@@ -278,15 +300,38 @@ class TablaElementos:
             if primero_resto == "elemento":
                 return ordenados[indice] if indice < len(ordenados) else None
 
+            top_v = self.rect_ventana[1] if self.rect_ventana else 0
+            left_v = self.rect_ventana[0] if self.rect_ventana else 0
+            ancho_v = self.rect_ventana[2] if self.rect_ventana else 0
+
             enlaces = [
                 e for e in ordenados
                 if _normalizar(e.rol) in {"enlace", "elemento"} and len(e.nombre.strip()) >= 3
             ]
             if enlaces:
-                # Si hay resultados descriptivos (p. ej. títulos de video), preferirlos sobre enlaces de 1-2 chars
-                descriptivos = [e for e in enlaces if len(e.nombre.strip()) >= 6]
-                candidatos = descriptivos if len(descriptivos) > indice else enlaces
-                return candidatos[indice] if indice < len(candidatos) else None
+                def _es_nav_ignorar(el: ElementoUI) -> bool:
+                    if el.nombre.endswith((" (barra de tareas)", " (escritorio)")):
+                        return True
+                    n = _normalizar(el.nombre)
+                    return n in _ENLACES_NAVEGACION_IGNORAR or n.startswith("pagina principal")
+
+                enlaces_sin_nav = [e for e in enlaces if not _es_nav_ignorar(e)]
+                enlaces_contenido = [
+                    e for e in enlaces_sin_nav
+                    if not (
+                        (self.rect_ventana is not None and (e.rect[1] - top_v) < 135)
+                        or (ancho_v >= 900 and (e.rect[0] - left_v) < 210 and e.rect[2] < 240)
+                    )
+                ]
+                if len(enlaces_contenido) > indice:
+                    descriptivos = [e for e in enlaces_contenido if len(e.nombre.strip()) >= 8]
+                    candidatos = descriptivos if len(descriptivos) > indice else enlaces_contenido
+                    return candidatos[indice]
+                if enlaces_sin_nav:
+                    descriptivos_fb = [e for e in enlaces_sin_nav if len(e.nombre.strip()) >= 6]
+                    candidatos = descriptivos_fb if len(descriptivos_fb) > indice else enlaces_sin_nav
+                    return candidatos[indice] if indice < len(candidatos) else None
+                return None
             return ordenados[indice] if indice < len(ordenados) else None
 
         # 3) Ordinal + palabras clave libres: "segundo tutorial rust"
@@ -379,7 +424,10 @@ class TablaElementos:
                 if hits_comb > 0:
                     cobertura = hits_comb / len(q_tokens)
                     cobertura_nombre = hits_nombre / len(q_tokens)
-                    puntaje = 45.0 * cobertura + 20.0 * cobertura_nombre
+                    if len(q_tokens) >= 2 and cobertura < 0.55:
+                        puntaje = 0.0
+                    else:
+                        puntaje = 45.0 * cobertura + 20.0 * cobertura_nombre
 
             if puntaje > 0:
                 if el.habilitado:
@@ -390,7 +438,7 @@ class TablaElementos:
                     mejor_puntaje = puntaje
                     mejor = el
 
-        return mejor if mejor_puntaje > 0 else None
+        return mejor if mejor_puntaje >= 42.0 else None
 
 
 # ---------------------------------------------------------------------------
@@ -1143,6 +1191,93 @@ def _inspeccionar_hwnd_win(
         elementos=elementos,
         truncada=truncada,
     )
+
+
+def inspeccionar_lienzo_paint() -> tuple[tuple[int, int, int, int] | None, str]:
+    """Detecta el rectángulo físico del lienzo blanco de Paint y su estado de herramienta activa."""
+    if not ES_WINDOWS:
+        return (None, "")
+
+    hwnd = _buscar_hwnd_win("Paint")
+    if not hwnd:
+        return (None, "")
+
+    try:
+        import uiautomation as auto
+    except ImportError:
+        return (None, "")
+
+    rect_lienzo: tuple[int, int, int, int] | None = None
+    rect_scroll: tuple[int, int, int, int] | None = None
+    estado_herramienta = ""
+
+    try:
+        with auto.UIAutomationInitializerInThread():
+            raiz = auto.ControlFromHandle(ctypes.c_void_p(_normalizar_handle(hwnd)))
+            if raiz is None:
+                return (None, "")
+            cola = collections.deque([(raiz, 0)])
+            visitados = 0
+            while cola and visitados < 120:
+                ctrl, profundidad = cola.popleft()
+                visitados += 1
+                if profundidad > 0:
+                    try:
+                        tipo = ctrl.ControlTypeName or ""
+                    except Exception:
+                        tipo = ""
+                    try:
+                        clase = ctrl.ClassName or ""
+                    except Exception:
+                        clase = ""
+                    try:
+                        nombre = (ctrl.Name or "").strip()
+                    except Exception:
+                        nombre = ""
+
+                    n_norm = _normalizar(nombre)
+                    if tipo == "GroupControl" and (
+                        clase == "NamedContainerAutomationPeer"
+                        or "canvas" in n_norm
+                        or "lienzo" in n_norm
+                    ):
+                        if nombre and not estado_herramienta:
+                            estado_herramienta = nombre
+                        try:
+                            r = ctrl.BoundingRectangle
+                            rx, ry = int(r.left), int(r.top)
+                            rw, rh = int(r.right - r.left), int(r.bottom - r.top)
+                        except Exception:
+                            rx = ry = rw = rh = 0
+                        if rw > 100 and rh > 100 and rx > -16000 and ry > -16000:
+                            rect_lienzo = (rx, ry, rw, rh)
+                            estado_herramienta = nombre or estado_herramienta
+                            break
+                    elif (
+                        rect_scroll is None
+                        and tipo == "PaneControl"
+                        and clase == "ScrollViewer"
+                    ):
+                        try:
+                            r = ctrl.BoundingRectangle
+                            rx, ry = int(r.left), int(r.top)
+                            rw, rh = int(r.right - r.left), int(r.bottom - r.top)
+                        except Exception:
+                            rx = ry = rw = rh = 0
+                        if rw > 100 and rh > 100 and rx > -16000 and ry > -16000:
+                            rect_scroll = (rx, ry, rw, rh)
+
+                if profundidad < 7:
+                    try:
+                        hijos = ctrl.GetChildren()
+                    except Exception:
+                        hijos = []
+                    for hijo in hijos:
+                        cola.append((hijo, profundidad + 1))
+    except Exception:
+        pass
+
+    return (rect_lienzo or rect_scroll, estado_herramienta)
 
 
 # ---------------------------------------------------------------------------

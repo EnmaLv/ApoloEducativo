@@ -1,6 +1,7 @@
 """Herramientas de Apolo para ver y controlar cualquier ventana o aplicación en pantalla."""
 from __future__ import annotations
 
+import math
 import time
 import urllib.parse
 
@@ -13,6 +14,7 @@ from ..escritorio.accesibilidad import (
     enfocar_ventana as _enfocar_ventana_so,
     enfocar_ventana_y_pestana,
     es_ventana_navegador,
+    inspeccionar_lienzo_paint,
     inspeccionar_ventana,
     ventana_activa_es_propia,
     ventana_esta_en_frente,
@@ -78,6 +80,35 @@ def _resolver_objetivo(objetivo: str, ventana: str = "") -> tuple[ElementoUI | N
     return encontrado, tabla
 
 
+def _capturar_con_escala_1000(**kwargs) -> Fotograma:
+    try:
+        return capturar_pantalla(escala_1000=True, **kwargs)
+    except TypeError:
+        return capturar_pantalla(**kwargs)
+
+
+def _asegurar_herramienta_dibujo_paint(ventana: str = "") -> None:
+    """Si Paint quedó en modo Select/Selección, cambia a lápiz o pincel antes de arrastrar."""
+    en_paint = "paint" in _normalizar(ventana) or (
+        ULTIMA_TABLA is not None and "paint" in _normalizar(ULTIMA_TABLA.ventana_titulo)
+    )
+    if not en_paint:
+        return
+    _rect_l, estado_p = inspeccionar_lienzo_paint()
+    est_norm = _normalizar(estado_p)
+    if "select" in est_norm or "seleccion" in est_norm:
+        tp = inspeccionar_ventana("Paint")
+        herr_dibujo = (
+            tp.buscar("Pencil")
+            or tp.buscar("Lápiz")
+            or tp.buscar("Brushes")
+            or tp.buscar("Pinceles")
+        )
+        if herr_dibujo is not None:
+            clic_elemento(herr_dibujo)
+            time.sleep(0.05)
+
+
 @herramienta(
     "ver_pantalla",
     "Observa la ventana activa (o la indicada en `ventana`), devuelve la lista numerada #1..#N "
@@ -112,7 +143,7 @@ def ver_pantalla(ctx, ventana: str = "", incluir_imagen: bool = True) -> str | d
 
     if incluir_imagen:
         try:
-            fotograma = capturar_pantalla()
+            fotograma = _capturar_con_escala_1000()
             ULTIMO_FOTOGRAMA = fotograma
             texto = (
                 f"{resumen}\n"
@@ -120,6 +151,11 @@ def ver_pantalla(ctx, ventana: str = "", incluir_imagen: bool = True) -> str | d
                 f"(pantalla física: {fotograma.ancho_real}x{fotograma.alto_real} px, "
                 f"origen {fotograma.origen_x},{fotograma.origen_y})."
             )
+            if getattr(fotograma, "escala_1000", False):
+                texto += (
+                    " Coordenadas (x, y) en escala 0..1000 sobre la captura "
+                    "(0,0 arriba-izquierda; 500,500 centro; 1000,1000 abajo-derecha)."
+                )
             registrar(
                 "pantalla_ver",
                 ventana=tabla.ventana_titulo[:80],
@@ -205,8 +241,14 @@ def enfocar_ventana(ctx, ventana: str = "", pestana: str = "") -> str:
             "type": "string",
             "description": "ID '#N', nombre, título parcial o posición ordinal ('primer video', 'segundo botón').",
         },
-        "x": {"type": "integer", "description": "Coordenada X en la última captura (si no se usa `objetivo`)."},
-        "y": {"type": "integer", "description": "Coordenada Y en la última captura (si no se usa `objetivo`)."},
+        "x": {
+            "type": "integer",
+            "description": "Coordenada X en escala 0 a 1000 de la pantalla (0,0 esquina superior izquierda; 1000,1000 esquina inferior derecha).",
+        },
+        "y": {
+            "type": "integer",
+            "description": "Coordenada Y en escala 0 a 1000 de la pantalla (0,0 esquina superior izquierda; 1000,1000 esquina inferior derecha).",
+        },
         "boton": {
             "type": "string",
             "enum": ["izquierdo", "derecho", "medio"],
@@ -228,17 +270,18 @@ def hacer_clic(
     try:
         if objetivo and objetivo.strip():
             el, tabla = _resolver_objetivo(objetivo, ventana=ventana)
-            if el is None:
+            if el is not None:
+                es_tb_esc = el.nombre.endswith((" (barra de tareas)", " (escritorio)"))
+                _preparar_foco_accion(ventana, es_barra_o_escritorio=es_tb_esc)
+                res = clic_elemento(el, boton=boton, doble=doble)
+                registrar("pantalla_clic", objetivo=objetivo[:80], id=el.id, boton=boton, doble=doble)
+                return res
+            if x is None or y is None:
                 titulo = tabla.ventana_titulo or "la ventana activa"
                 return (
                     f'No encontré el elemento "{objetivo}" en "{titulo}". '
                     "Usa ver_pantalla para inspeccionar los controles disponibles."
                 )
-            es_tb_esc = el.nombre.endswith((" (barra de tareas)", " (escritorio)"))
-            _preparar_foco_accion(ventana, es_barra_o_escritorio=es_tb_esc)
-            res = clic_elemento(el, boton=boton, doble=doble)
-            registrar("pantalla_clic", objetivo=objetivo[:80], id=el.id, boton=boton, doble=doble)
-            return res
 
         if x is not None and y is not None:
             _preparar_foco_accion(ventana)
@@ -396,8 +439,18 @@ def _a_pantalla(x: int | float, y: int | float) -> tuple[int, int]:
     if ULTIMO_FOTOGRAMA is not None:
         f = ULTIMO_FOTOGRAMA
         fx, fy = float(x), float(y)
-        # Guarda para coordenadas ya expresadas en píxeles nativos de pantalla
-        if (
+        if getattr(f, "escala_1000", False):
+            if (
+                (fx > 1050 or fy > 1050)
+                and (0 <= fx <= f.ancho_real * 1.02 and 0 <= fy <= f.alto_real * 1.02)
+            ):
+                px = f.origen_x + round(fx)
+                py = f.origen_y + round(fy)
+            else:
+                px = f.origen_x + round(fx * f.ancho_real / 1000.0)
+                py = f.origen_y + round(fy * f.alto_real / 1000.0)
+        elif (
+            # Guarda para coordenadas ya expresadas en píxeles nativos de pantalla
             f.ancho > 0
             and f.alto > 0
             and (fx > f.ancho * 1.05 or fy > f.alto * 1.05)
@@ -426,10 +479,10 @@ def _a_pantalla(x: int | float, y: int | float) -> tuple[int, int]:
     "separados con `trazos=[[[x1,y1],[x2,y2],...], [[x3,y3],[x4,y4],...]]` levantando el lápiz entre cada trazo "
     "para dibujar figuras de varias partes en Paint/pizarras, mover controles deslizantes o arrastrar elementos.",
     {
-        "x1": {"type": "integer", "description": "Coordenada X inicial en la última captura."},
-        "y1": {"type": "integer", "description": "Coordenada Y inicial en la última captura."},
-        "x2": {"type": "integer", "description": "Coordenada X final en la última captura."},
-        "y2": {"type": "integer", "description": "Coordenada Y final en la última captura."},
+        "x1": {"type": "integer", "description": "Coordenada X inicial en escala 0 a 1000 de la pantalla (0,0 esquina superior izquierda; 1000,1000 esquina inferior derecha)."},
+        "y1": {"type": "integer", "description": "Coordenada Y inicial en escala 0 a 1000 de la pantalla (0,0 esquina superior izquierda; 1000,1000 esquina inferior derecha)."},
+        "x2": {"type": "integer", "description": "Coordenada X final en escala 0 a 1000 de la pantalla (0,0 esquina superior izquierda; 1000,1000 esquina inferior derecha)."},
+        "y2": {"type": "integer", "description": "Coordenada Y final en escala 0 a 1000 de la pantalla (0,0 esquina superior izquierda; 1000,1000 esquina inferior derecha)."},
         "desde_objetivo": {
             "type": "string",
             "description": "ID '#N' o nombre del elemento origen (alternativa a x1, y1).",
@@ -440,7 +493,7 @@ def _a_pantalla(x: int | float, y: int | float) -> tuple[int, int]:
         },
         "puntos": {
             "type": "array",
-            "description": "Lista de puntos [[x1, y1], [x2, y2], ...] en la última captura para dibujar un trazo continuo.",
+            "description": "Lista de puntos [[x1, y1], [x2, y2], ...] en escala 0 a 1000 de la pantalla (0,0 esquina superior izquierda; 1000,1000 esquina inferior derecha) para dibujar un trazo continuo.",
             "items": {
                 "type": "array",
                 "items": {"type": "number"},
@@ -450,7 +503,7 @@ def _a_pantalla(x: int | float, y: int | float) -> tuple[int, int]:
         },
         "trazos": {
             "type": "array",
-            "description": "Lista de varios trazos separados [[[x1,y1],[x2,y2],...], [[x3,y3],[x4,y4],...]] en la última captura; levanta el ratón entre cada trazo para dibujar figuras de varias partes en Paint sin conectarlas por error.",
+            "description": "Lista de varios trazos separados [[[x1,y1],[x2,y2],...], [[x3,y3],[x4,y4],...]] en escala 0 a 1000 de la pantalla (0,0 esquina superior izquierda; 1000,1000 esquina inferior derecha); levanta el ratón entre cada trazo para dibujar figuras de varias partes en Paint sin conectarlas por error.",
             "items": {
                 "type": "array",
                 "items": {
@@ -502,6 +555,7 @@ def arrastrar_en_pantalla(
                     pts_t.append(_a_pantalla(p[0], p[1]))
                 trazos_fisicos.append(pts_t)
             _preparar_foco_accion(ventana)
+            _asegurar_herramienta_dibujo_paint(ventana)
             fn_trazos = getattr(_accion_mod, "dibujar_trazos", None)
             if callable(fn_trazos):
                 res = fn_trazos(trazos_fisicos, boton=boton)
@@ -523,6 +577,7 @@ def arrastrar_en_pantalla(
                     return "Cada punto de `puntos` debe ser una pareja [x, y]."
                 pts_fisicos.append(_a_pantalla(p[0], p[1]))
             _preparar_foco_accion(ventana)
+            _asegurar_herramienta_dibujo_paint(ventana)
             res = dibujar_trazo(pts_fisicos, boton=boton)
             registrar("pantalla_arrastrar", modo="trazo", puntos=len(pts_fisicos), boton=boton)
             return res
@@ -556,6 +611,7 @@ def arrastrar_en_pantalla(
             return "Indica también el destino (x2, y2) o `hasta_objetivo`."
 
         _preparar_foco_accion(ventana)
+        _asegurar_herramienta_dibujo_paint(ventana)
         pasos_seg = max(1, min(100, int(pasos)))
         res = arrastrar_punto(px1, py1, px2, py2, boton=boton, pasos=pasos_seg)
         registrar(
@@ -590,8 +646,14 @@ def _deslizar_o_mover(px: int, py: int) -> None:
             "type": "string",
             "description": "ID '#N', nombre, título parcial o posición ordinal ('primer video', 'Buscar').",
         },
-        "x": {"type": "integer", "description": "Coordenada X en la última captura (si no se usa `objetivo`)."},
-        "y": {"type": "integer", "description": "Coordenada Y en la última captura (si no se usa `objetivo`)."},
+        "x": {
+            "type": "integer",
+            "description": "Coordenada X en escala 0 a 1000 de la pantalla (0,0 esquina superior izquierda; 1000,1000 esquina inferior derecha).",
+        },
+        "y": {
+            "type": "integer",
+            "description": "Coordenada Y en escala 0 a 1000 de la pantalla (0,0 esquina superior izquierda; 1000,1000 esquina inferior derecha).",
+        },
         "ventana": {"type": "string", "description": "Ventana objetivo opcional si no es la activa."},
     },
 )
@@ -605,16 +667,17 @@ def mover_raton(
     try:
         if objetivo and objetivo.strip():
             el, tabla = _resolver_objetivo(objetivo, ventana=ventana)
-            if el is None:
+            if el is not None:
+                px, py = el.centro()
+                _deslizar_o_mover(px, py)
+                registrar("pantalla_mover", objetivo=objetivo[:80], id=el.id, x=px, y=py)
+                return f'Cursor movido a #{el.id} "{el.nombre}" ({px}, {py}).'
+            if x is None or y is None:
                 titulo = tabla.ventana_titulo or "la ventana activa"
                 return (
                     f'No encontré el elemento "{objetivo}" en "{titulo}". '
                     "Usa ver_pantalla para inspeccionar los controles disponibles."
                 )
-            px, py = el.centro()
-            _deslizar_o_mover(px, py)
-            registrar("pantalla_mover", objetivo=objetivo[:80], id=el.id, x=px, y=py)
-            return f'Cursor movido a #{el.id} "{el.nombre}" ({px}, {py}).'
 
         if x is not None and y is not None:
             px, py = _a_pantalla(x, y)
@@ -901,5 +964,284 @@ def buscar_en_navegador(ctx, consulta: str, sitio: str = "") -> str:
         )
         sufijo = f" en {sitio.strip()}." if sitio and sitio.strip() else "."
         return f'Búsqueda realizada: "{consulta}"{sufijo}\n{tabla_final.formatear(limite=35)}'
+    except (AccionAbortada, ValueError, TypeError, RuntimeError) as e:
+        return str(e)
+
+
+_COLORES_PAINT: dict[str, tuple[str, ...]] = {
+    "red": ("Red", "Rojo"),
+    "rojo": ("Red", "Rojo"),
+    "dark red": ("Dark red", "Rojo oscuro", "Red", "Rojo"),
+    "rojo oscuro": ("Dark red", "Rojo oscuro", "Red", "Rojo"),
+    "indigo": ("Indigo", "Índigo", "Blue-gray", "Azul grisáceo", "Blue", "Azul"),
+    "azul": ("Indigo", "Índigo", "Blue", "Azul", "Turquoise", "Turquesa"),
+    "blue": ("Indigo", "Índigo", "Blue", "Azul", "Turquoise", "Turquesa"),
+    "green": ("Green", "Verde"),
+    "verde": ("Green", "Verde"),
+    "orange": ("Orange", "Naranja"),
+    "naranja": ("Orange", "Naranja"),
+    "purple": ("Purple", "Púrpura", "Morado", "Lavender", "Lavanda"),
+    "morado": ("Purple", "Púrpura", "Morado", "Lavender", "Lavanda"),
+    "purpura": ("Purple", "Púrpura", "Morado", "Lavender", "Lavanda"),
+    "turquoise": ("Turquoise", "Turquesa", "Light turquoise", "Cyan"),
+    "turquesa": ("Turquoise", "Turquesa", "Light turquoise", "Cyan"),
+    "gold": ("Gold", "Oro", "Yellow", "Amarillo"),
+    "oro": ("Gold", "Oro", "Yellow", "Amarillo"),
+    "yellow": ("Yellow", "Amarillo", "Gold", "Oro"),
+    "amarillo": ("Yellow", "Amarillo", "Gold", "Oro"),
+    "gray": ("Gray", "Gris", "Gray-50%", "Gray-25%", "Black", "Negro"),
+    "gris": ("Gray", "Gris", "Gray-50%", "Gray-25%", "Black", "Negro"),
+    "black": ("Black", "Negro"),
+    "negro": ("Black", "Negro"),
+}
+
+_PALETA_DEFECTO_PAINT: tuple[str, ...] = ("Indigo", "Green", "Orange", "Purple", "Turquoise", "Dark red")
+
+
+def _buscar_herr_paint(tabla_p: TablaElementos, *candidatos: str) -> ElementoUI | None:
+    """Busca un botón/herramienta nativo de Paint priorizando coincidencia exacta normalizada."""
+    if tabla_p is None or not tabla_p.elementos:
+        return None
+    objetivos = [_normalizar(c) for c in candidatos if c and c.strip()]
+    if not objetivos:
+        return None
+    for obj in objetivos:
+        for el in tabla_p.elementos.values():
+            if el.nombre.endswith((" (barra de tareas)", " (escritorio)")):
+                continue
+            if _normalizar(el.nombre) == obj:
+                return el
+    for cand in candidatos:
+        if not cand or not cand.strip():
+            continue
+        el = tabla_p.buscar(cand)
+        if el is not None and not el.nombre.endswith((" (barra de tareas)", " (escritorio)")):
+            return el
+    return None
+
+
+@herramienta(
+    "crear_mapa_mental_paint",
+    "Crea un mapa mental, mapa conceptual o diagrama limpio en Microsoft Paint usando sus herramientas nativas "
+    "(Formas: rectángulo redondeado y líneas conectoras, paleta de Colores y herramienta Texto 'A') dentro del "
+    "lienzo blanco detectado.",
+    {
+        "tema_central": {
+            "type": "string",
+            "description": "Título corto del nodo central (ej. 'IA Moderna').",
+        },
+        "nodos": {
+            "type": "array",
+            "description": "Lista de 2 a 6 ramas conectadas al tema central.",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "titulo": {"type": "string", "description": "Título corto de la rama."},
+                    "color": {
+                        "type": "string",
+                        "description": "Color opcional (Indigo, Red, Green, Orange, Purple, Turquoise, Gold).",
+                    },
+                    "destacado": {
+                        "type": "boolean",
+                        "description": "Si es true, dibuja doble borde resaltado.",
+                    },
+                },
+                "required": ["titulo"],
+            },
+        },
+        "limpiar_antes": {
+            "type": "boolean",
+            "description": "Si es true (por defecto), limpia el lienzo antes de dibujar el mapa.",
+        },
+    },
+    ["tema_central", "nodos"],
+)
+def crear_mapa_mental_paint(
+    ctx,
+    tema_central: str,
+    nodos: list[dict],
+    limpiar_antes: bool = True,
+) -> str:
+    global ULTIMA_TABLA
+    tema_limpio = str(tema_central or "").strip()[:34]
+    if not tema_limpio:
+        return "Indica un `tema_central` para crear el mapa mental."
+
+    ramas: list[dict] = []
+    for item in (nodos or [])[:6]:
+        if isinstance(item, dict):
+            tit = str(item.get("titulo") or item.get("title") or "").strip()[:34]
+            if not tit:
+                continue
+            ramas.append({
+                "titulo": tit,
+                "color": str(item.get("color") or "").strip(),
+                "destacado": bool(item.get("destacado", False)),
+            })
+        elif isinstance(item, str) and item.strip():
+            ramas.append({"titulo": item.strip()[:34], "color": "", "destacado": False})
+
+    if not ramas:
+        return "Indica al menos 2 ramas en `nodos` para crear el mapa mental."
+
+    try:
+        _accion_mod.FRENO.verificar()
+        if not _enfocar_ventana_so("Paint"):
+            sistema.abrir_aplicacion(ctx, "Paint")
+            time.sleep(0.8)
+            _accion_mod.FRENO.verificar()
+            _enfocar_ventana_so("Paint")
+
+        tabla_p = inspeccionar_ventana("Paint")
+        ULTIMA_TABLA = tabla_p
+
+        rect_lienzo, _ = inspeccionar_lienzo_paint()
+        if not rect_lienzo or rect_lienzo[0] < 0 or rect_lienzo[1] < 0:
+            time.sleep(0.15)
+            tabla_p = inspeccionar_ventana("Paint")
+            ULTIMA_TABLA = tabla_p
+            rect_lienzo, _ = inspeccionar_lienzo_paint()
+        if (
+            rect_lienzo
+            and rect_lienzo[0] >= 0
+            and rect_lienzo[1] >= 0
+            and rect_lienzo[2] >= 300
+            and rect_lienzo[3] >= 240
+        ):
+            lx, ly, lw, lh = rect_lienzo
+        else:
+            lx, ly, lw, lh = (260, 210, 1380, 720)
+
+        def _clic_herr_paint(*candidatos: str) -> bool:
+            el = _buscar_herr_paint(tabla_p, *candidatos)
+            if el is None:
+                return False
+            _accion_mod.FRENO.verificar()
+            clic_elemento(el)
+            time.sleep(0.05)
+            return True
+
+        if limpiar_antes:
+            _accion_mod.FRENO.verificar()
+            clic_punto(lx + lw // 2, ly + lh // 2)
+            presionar_combinacion("ctrl+a")
+            time.sleep(0.05)
+            presionar_combinacion("delete")
+            time.sleep(0.06)
+
+        cx = lx + lw // 2
+        cy = ly + lh // 2
+        cw = min(230, max(140, lw // 5))
+        ch = min(84, max(54, lh // 7))
+        cx1, cy1 = cx - cw // 2, cy - ch // 2
+        cx2, cy2 = cx + cw // 2, cy + ch // 2
+
+        bw = min(210, max(130, lw // 6))
+        bh = min(74, max(48, lh // 8))
+        rx = lw * 0.31
+        ry = lh * 0.31
+
+        angulos_por_n = {
+            1: [0],
+            2: [-180, 0],
+            3: [-145, -35, 90],
+            4: [-145, -35, 145, 35],
+            5: [-145, -35, 0, 145, 35],
+            6: [-145, -35, 180, 0, 145, 35],
+        }
+        angulos = angulos_por_n.get(len(ramas), [-145, -35, 180, 0, 145, 35][:len(ramas)])
+
+        min_cx = lx + 25 + bw // 2
+        max_cx = lx + lw - 25 - bw // 2
+        min_cy = ly + 25 + bh // 2
+        max_cy = ly + lh - 25 - bh // 2
+
+        nodos_geo: list[dict] = []
+        for idx, rama in enumerate(ramas):
+            rad = math.radians(angulos[idx])
+            nx = max(min_cx, min(max_cx, round(cx + rx * math.cos(rad))))
+            ny = max(min_cy, min(max_cy, round(cy + ry * math.sin(rad))))
+            bx1, by1 = nx - bw // 2, ny - bh // 2
+            bx2, by2 = nx + bw // 2, ny + bh // 2
+            color_def = _PALETA_DEFECTO_PAINT[idx % len(_PALETA_DEFECTO_PAINT)]
+            color_req = rama["color"] or color_def
+            col_aliases = _COLORES_PAINT.get(_normalizar(color_req), (color_req, color_def))
+            nodos_geo.append({
+                "titulo": rama["titulo"],
+                "destacado": rama["destacado"],
+                "col_aliases": col_aliases,
+                "nx": nx,
+                "ny": ny,
+                "rect": (bx1, by1, bx2, by2),
+            })
+
+        # 1) Líneas conectoras con herramienta nativa Line
+        _clic_herr_paint("Line", "Línea")
+        _clic_herr_paint("Gray", "Gris", "Black", "Negro")
+        for ng in nodos_geo:
+            dx = ng["nx"] - cx
+            dy = ng["ny"] - cy
+            dist = math.hypot(dx, dy) or 1.0
+            ux, uy = dx / dist, dy / dist
+            t_c = min(
+                (cw / 2.0) / abs(ux) if abs(ux) > 1e-6 else 1e9,
+                (ch / 2.0) / abs(uy) if abs(uy) > 1e-6 else 1e9,
+            )
+            t_b = min(
+                (bw / 2.0) / abs(ux) if abs(ux) > 1e-6 else 1e9,
+                (bh / 2.0) / abs(uy) if abs(uy) > 1e-6 else 1e9,
+            )
+            sx = round(cx + ux * (t_c + 2))
+            sy = round(cy + uy * (t_c + 2))
+            ex = round(ng["nx"] - ux * (t_b + 2))
+            ey = round(ng["ny"] - uy * (t_b + 2))
+            _accion_mod.FRENO.verificar()
+            arrastrar_punto(sx, sy, ex, ey, pasos=10)
+            _clic_herr_paint("Line", "Línea")
+
+        # 2) Cajas de nodos con Rounded rectangle y paleta de colores
+        _clic_herr_paint("Rounded rectangle", "Rectángulo redondeado", "Rectangle", "Rectángulo")
+        _clic_herr_paint("Red", "Rojo")
+        _accion_mod.FRENO.verificar()
+        arrastrar_punto(cx1, cy1, cx2, cy2, pasos=10)
+        _clic_herr_paint("Red", "Rojo")
+        _accion_mod.FRENO.verificar()
+        arrastrar_punto(cx1 - 4, cy1 - 4, cx2 + 4, cy2 + 4, pasos=10)
+        _clic_herr_paint("Red", "Rojo")
+
+        for ng in nodos_geo:
+            bx1, by1, bx2, by2 = ng["rect"]
+            col_aliases = ng["col_aliases"]
+            _clic_herr_paint(*col_aliases)
+            _accion_mod.FRENO.verificar()
+            arrastrar_punto(bx1, by1, bx2, by2, pasos=10)
+            _clic_herr_paint(*col_aliases)
+            if ng["destacado"]:
+                _accion_mod.FRENO.verificar()
+                arrastrar_punto(bx1 - 4, by1 - 4, bx2 + 4, by2 + 4, pasos=10)
+                _clic_herr_paint(*col_aliases)
+
+        # 3) Etiquetas nítidas con herramienta nativa Text ('A')
+        _clic_herr_paint("Text", "Texto")
+        cajas_texto: list[tuple[str, int, int, int, int, tuple[str, ...]]] = [
+            (tema_limpio, cx1, cy1, cx2, cy2, ("Red", "Rojo")),
+        ]
+        for ng in nodos_geo:
+            bx1, by1, bx2, by2 = ng["rect"]
+            cajas_texto.append((ng["titulo"], bx1, by1, bx2, by2, ng["col_aliases"]))
+
+        for texto_nodo, x1, y1, x2, y2, col_aliases in cajas_texto:
+            _accion_mod.FRENO.verificar()
+            _clic_herr_paint(*col_aliases)
+            arrastrar_punto(x1 + 10, y1 + 14, x2 - 10, y2 - 8, pasos=6)
+            time.sleep(0.08)
+            escribir_texto(str(texto_nodo).strip()[:34], enter=False)
+            time.sleep(0.05)
+            _clic_herr_paint("Text", "Texto")
+
+        # 4) Dejar Paint listo en modo pincel/lápiz (nunca en Select ni Text)
+        _clic_herr_paint("Brushes", "Pinceles", "Pencil", "Lápiz")
+        registrar("paint_mapa_mental", nodos=len(ramas))
+        return f'Mapa mental "{tema_limpio}" creado en Paint con {len(ramas)} ramas usando formas, colores y texto.'
     except (AccionAbortada, ValueError, TypeError, RuntimeError) as e:
         return str(e)

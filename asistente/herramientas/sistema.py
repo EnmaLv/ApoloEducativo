@@ -719,9 +719,14 @@ def _abrir_por_buscador_linux(nombre: str) -> str | None:
         return None
 
 
+_RECIEN_ABIERTAS: dict[str, float] = {}
+_VENTANA_DEDUP_APERTURA_S = 6.0
+
+
 @herramienta(
     "abrir_aplicacion",
     "Abre un programa gráfico instalado (por ejemplo firefox, dolphin, kitty). "
+    "Si ya está abierto lo trae al frente para no abrir copias repetidas. "
     "Si no hay coincidencia devuelve nombres parecidos.",
     {
         "nombre": {"type": "string", "description": "Nombre del programa."},
@@ -730,14 +735,52 @@ def _abrir_por_buscador_linux(nombre: str) -> str | None:
             "enum": ["buscador", "directo"],
             "description": "Por defecto 'buscador' abre el buscador de Windows visiblemente, escribe el nombre y pulsa la aplicación; 'directo' la lanza en segundo plano.",
         },
+        "nueva_ventana": {
+            "type": "boolean",
+            "description": "False por defecto: si la aplicación ya está abierta, simplemente la trae al frente en vez de abrir copias repetidas. Pon true solo si pidieron expresamente otra ventana nueva.",
+        },
     },
     ["nombre"],
 )
-def abrir_aplicacion(ctx, nombre: str, modo: str = "") -> str:
+def abrir_aplicacion(ctx, nombre: str, modo: str = "", nueva_ventana: bool = False) -> str:
     from ..escritorio import accion as _act
 
     modo_arg = (modo or "").strip().lower()
     modo_ef = (modo_arg or getattr(config, "ABRIR_MODO", "buscador") or "buscador").strip().lower()
+    clave_dedup = _normalizar_nombre_app(nombre)
+    es_entorno_real = (
+        modo_arg == ""
+        and not _es_mock_o_falso(subprocess.Popen, "subprocess")
+        and (not hasattr(os, "startfile") or not _es_mock_o_falso(os.startfile, "builtins"))
+    )
+
+    if (not nueva_ventana) and clave_dedup and (es_entorno_real or modo_arg == "reutilizar"):
+        from ..escritorio import accesibilidad as _acc
+
+        nombres_busqueda = [nombre.strip()]
+        if clave_dedup in _APPS_NATIVAS_WIN:
+            etiqueta_nativa = _APPS_NATIVAS_WIN[clave_dedup][0]
+            if etiqueta_nativa and etiqueta_nativa not in nombres_busqueda:
+                nombres_busqueda.append(etiqueta_nativa)
+
+        ultimo_lanzamiento = _RECIEN_ABIERTAS.get(clave_dedup)
+        if ultimo_lanzamiento is not None and (time.monotonic() - ultimo_lanzamiento) < _VENTANA_DEDUP_APERTURA_S:
+            for cand in nombres_busqueda:
+                if _acc.enfocar_ventana(cand):
+                    break
+            return f"Ya está abriéndose o en primer plano: {nombre}"
+
+        if ES_WINDOWS and len(clave_dedup) >= 3:
+            enumerar = getattr(_acc, "_enumerar_ventanas_win", None)
+            if callable(enumerar):
+                for cand in nombres_busqueda:
+                    ventanas_abiertas = enumerar(cand)
+                    if ventanas_abiertas:
+                        _acc.enfocar_ventana(cand)
+                        _RECIEN_ABIERTAS[clave_dedup] = time.monotonic()
+                        registrar("abrir_aplicacion", app=clave_dedup, via="enfocado_existente")
+                        return f"Enfocado (ya estaba abierto): {ventanas_abiertas[0][1][:80]}"
+
     try:
         if (
             ES_WINDOWS
@@ -752,6 +795,8 @@ def abrir_aplicacion(ctx, nombre: str, modo: str = "") -> str:
         ):
             res_buscador = _abrir_por_buscador_windows(nombre)
             if res_buscador is not None:
+                if clave_dedup:
+                    _RECIEN_ABIERTAS[clave_dedup] = time.monotonic()
                 return res_buscador
         elif (
             (not ES_WINDOWS)
@@ -760,6 +805,8 @@ def abrir_aplicacion(ctx, nombre: str, modo: str = "") -> str:
         ):
             res_buscador = _abrir_por_buscador_linux(nombre)
             if res_buscador is not None:
+                if clave_dedup:
+                    _RECIEN_ABIERTAS[clave_dedup] = time.monotonic()
                 return res_buscador
         if not _es_mock_o_falso(subprocess.Popen, "subprocess") and (
             not hasattr(os, "startfile") or not _es_mock_o_falso(os.startfile, "builtins")
@@ -789,6 +836,8 @@ def abrir_aplicacion(ctx, nombre: str, modo: str = "") -> str:
                 _esperar_ventana_nueva_win(hwnd_antes, timeout_s=0.7)
                 from ..escritorio import accesibilidad as _acc
                 _acc.enfocar_ventana(etiqueta)
+                if clave_dedup:
+                    _RECIEN_ABIERTAS[clave_dedup] = time.monotonic()
             registrar("abrir_aplicacion", app=argv[0])
             return f"Abierto: {etiqueta}"
 
@@ -811,10 +860,14 @@ def abrir_aplicacion(ctx, nombre: str, modo: str = "") -> str:
                 _esperar_ventana_nueva_win(hwnd_antes, timeout_s=0.7)
                 from ..escritorio import accesibilidad as _acc
                 _acc.enfocar_ventana(mejor["nombre"])
+                if clave_dedup:
+                    _RECIEN_ABIERTAS[clave_dedup] = time.monotonic()
         else:
             argv = [a for a in shlex.split(mejor["exec"]) if not (a.startswith("%") and len(a) == 2)]
             subprocess.Popen(argv, cwd=HOME, env=entorno_limpio(), start_new_session=True,
                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if not _es_mock_o_falso(subprocess.Popen, "subprocess") and clave_dedup:
+                _RECIEN_ABIERTAS[clave_dedup] = time.monotonic()
     except (OSError, ValueError) as e:
         return f"No se pudo abrir {mejor['nombre']}: {e}"
     registrar("abrir_aplicacion", app=mejor["id"])

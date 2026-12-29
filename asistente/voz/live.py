@@ -82,6 +82,7 @@ _HERRAMIENTAS_GUI = frozenset({
     "abrir_aplicacion",
     "ver_pantalla",
     "enfocar_ventana",
+    "crear_mapa_mental_paint",
 })
 _HERRAMIENTAS_REFRESCO_VISION = frozenset({
     "hacer_clic",
@@ -94,6 +95,18 @@ _HERRAMIENTAS_REFRESCO_VISION = frozenset({
     "abrir",
     "abrir_aplicacion",
     "enfocar_ventana",
+    "crear_mapa_mental_paint",
+})
+_HERRAMIENTAS_SIN_REPETIR_TURNO = frozenset({
+    "abrir_aplicacion",
+    "hacer_clic",
+    "presionar_tecla",
+    "escribir_en_pantalla",
+    "buscar_en_navegador",
+    "enfocar_ventana",
+    "crear_mapa_mental_paint",
+    "organizar_carpeta",
+    "mover_archivos",
 })
 _MARCADORES_CUOTA_O_CLAVE = (
     "429",
@@ -132,12 +145,28 @@ _INSTRUCCION_LIVE = """
   (nunca uses solo `ver_pantalla` creyendo que eso enfoca la ventana, ni hagas
   clic en el botón de menú interno llamado "Brave" o "Chrome" de la esquina
   superior derecha).
-- En Paint: verifica primero en la captura dónde está el recuadro BLANCO del
-  lienzo (no dibujes sobre el fondo oscuro exterior), selecciona
-  herramienta/color si hace falta y usa `arrastrar_en_pantalla` con
-  `trazos=[[[x1,y1],[x2,y2],...], [[x3,y3],[x4,y4],...]]` para levantar el lápiz
-  entre cada parte separada del dibujo (por ejemplo punta, cuerpo, ventana,
-  aleta izquierda, aleta derecha y llamas) en orden limpio.
+- En Paint:
+  - Si te piden un mapa mental, mapa conceptual o diagrama en Paint, usa SIEMPRE
+    `crear_mapa_mental_paint(tema_central=..., nodos=[...])` que utiliza las
+    herramientas nativas de Paint (`Rounded rectangle`, `Line`, paleta de
+    Colores y herramienta `Text` 'A'). También puedes hacer clic directo en los
+    botones nativos `Text`, `Rounded rectangle`, `Oval`, `Line` y Colores de
+    Paint; NUNCA digas que en Paint solo puedes dibujar con el lápiz.
+  - Para dibujos libres en Paint: verifica primero en la captura dónde está el
+    recuadro BLANCO del lienzo (no dibujes sobre el fondo oscuro exterior),
+    selecciona herramienta/color si hace falta y usa `arrastrar_en_pantalla` con
+    `trazos=[[[x1,y1],[x2,y2],...], [[x3,y3],[x4,y4],...]]` para levantar el
+    lápiz entre cada parte separada del dibujo en orden limpio.
+- Para organizar el Escritorio o carpetas del usuario en subcarpetas (por tipo o
+  categoría), usa directamente `organizar_carpeta`, `mover_archivos` y
+  `listar_carpeta`; NUNCA digas que no tienes permiso para organizar el
+  Escritorio.
+- Para minimizar todas las ventanas, pulsa `win+m` UNA sola vez (NUNCA envíes
+  `win+d` en bucle ni repitas la misma acción varias veces seguidas).
+- Cuando pases coordenadas visuales `(x, y)` a `hacer_clic`, `mover_raton` o
+  `arrastrar_en_pantalla`, usa SIEMPRE la escala normalizada `0..1000` (`0,0`
+  esquina superior izquierda; `500,500` centro; `1000,1000` esquina inferior
+  derecha).
 - Al activar `iniciar_seguimiento_en_vivo` para dictado o resumen, pásale
   `ventana` (ej. `ventana='Notepad'`), di solo 'Adelante.' y guarda SILENCIO
   ABSOLUTO mientras la persona dicta.
@@ -986,6 +1015,8 @@ class SesionLive:
         self._ignorar_tids_seguimiento: set[str] = set()
         self._ignorar_proximo_final_sin_tid: bool = False
         self._parcial_en_vuelo: bool = False
+        self._conteo_herramientas_turno: dict[str, int] = {}
+        self._total_herramientas_turno: int = 0
 
     def _limpiar_claves(self, texto: str) -> str:
         if not texto or not self.claves:
@@ -1028,6 +1059,8 @@ class SesionLive:
                 f"\n- Resolución exacta del fotograma de visión actual: "
                 f"{fotograma_ref.ancho}x{fotograma_ref.alto} px."
             )
+            if getattr(fotograma_ref, "escala_1000", False):
+                prompt += " Usa coordenadas normalizadas 0..1000 (0,0 arriba-izquierda; 1000,1000 abajo-derecha)."
         mensajes: list[dict] = []
         if self.historial is not None:
             try:
@@ -1173,6 +1206,34 @@ class SesionLive:
                 return
 
             args_dict = args or {}
+            firma = f"{nombre}:{json.dumps(args_dict, sort_keys=True, ensure_ascii=False, default=str)}"
+            if nombre in _HERRAMIENTAS_SIN_REPETIR_TURNO and self._conteo_herramientas_turno.get(firma, 0) >= 1:
+                if self._cliente is cliente_origen:
+                    try:
+                        await cliente_origen.enviar_resultado_herramienta(
+                            call_id,
+                            nombre,
+                            "Esta misma acción ya se ejecutó en este turno; no la repitas en bucle. Comprueba con ver_pantalla o responde brevemente al usuario.",
+                            es_error=False,
+                        )
+                    except (ConnectionClosed, OSError, ErrorVoz):
+                        pass
+                return
+            if self._total_herramientas_turno >= 10:
+                if self._cliente is cliente_origen:
+                    try:
+                        await cliente_origen.enviar_resultado_herramienta(
+                            call_id,
+                            nombre,
+                            "Límite de acciones seguidas por turno alcanzado; responde brevemente al usuario.",
+                            es_error=False,
+                        )
+                    except (ConnectionClosed, OSError, ErrorVoz):
+                        pass
+                return
+            self._conteo_herramientas_turno[firma] = self._conteo_herramientas_turno.get(firma, 0) + 1
+            self._total_herramientas_turno += 1
+
             args_log = _sanitizar_args_log(nombre, args_dict)
             resumen_args = ", ".join(f"{k}={str(v)[:70]!r}" for k, v in args_log.items())
             if hasattr(self.agente, "avisar") and callable(self.agente.avisar):
@@ -1368,6 +1429,8 @@ class SesionLive:
                     return
 
             via = "chat" if tipo == "chat" else "terminal"
+            self._conteo_herramientas_turno.clear()
+            self._total_herramientas_turno = 0
             FRENO.armar()
             self._guardar("usuario", texto, via=via)
             if self._reproductor is not None:
@@ -1453,12 +1516,22 @@ class SesionLive:
                 activo = self.escuchando or ((time.monotonic() - self._marca_ultima_herramienta) <= 4.0)
                 if activo or forzado:
                     try:
-                        actual = await asyncio.to_thread(
-                            self.capturar_fn,
-                            max_lado=PANTALLA_MAX_LADO,
-                            calidad=65,
-                            max_bytes=MAX_JPEG_LIVE,
-                        )
+                        def _capturar_live():
+                            try:
+                                return self.capturar_fn(
+                                    max_lado=PANTALLA_MAX_LADO,
+                                    calidad=65,
+                                    max_bytes=MAX_JPEG_LIVE,
+                                    escala_1000=True,
+                                )
+                            except TypeError:
+                                return self.capturar_fn(
+                                    max_lado=PANTALLA_MAX_LADO,
+                                    calidad=65,
+                                    max_bytes=MAX_JPEG_LIVE,
+                                )
+
+                        actual = await asyncio.to_thread(_capturar_live)
                     except Exception:
                         actual = None
 
@@ -1620,6 +1693,8 @@ class SesionLive:
                             self._reproductor.vaciar()
 
                         if ev.final:
+                            self._conteo_herramientas_turno.clear()
+                            self._total_herramientas_turno = 0
                             if tid:
                                 self._ignorar_tids_seguimiento.discard(tid)
                             else:
@@ -1719,6 +1794,8 @@ class SesionLive:
         self._ignorar_tids_seguimiento.clear()
         self._ignorar_proximo_final_sin_tid = False
         self._parcial_en_vuelo = False
+        self._conteo_herramientas_turno.clear()
+        self._total_herramientas_turno = 0
         self._ultimo_fotograma_enviado = None
         self._marca_ultima_herramienta = 0.0
         self._marca_ultimo_envio_vision = 0.0

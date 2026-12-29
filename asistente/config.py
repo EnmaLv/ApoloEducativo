@@ -93,7 +93,7 @@ VOZ_CONFIRMAR = os.getenv("VOZ_CONFIRMAR", "voz")            # voz | teclado
 # Modo de voz y visión en tiempo real (Skydive / Gemini Live)
 VOZ_MODO = os.getenv("VOZ_MODO", "turnos").strip().lower()   # turnos | live
 VOZ_LIVE_MODELO = os.getenv("VOZ_LIVE_MODELO", "gemini-live-1").strip()
-VOZ_LIVE_PENSAMIENTO = (os.getenv("VOZ_LIVE_PENSAMIENTO") or "minimal").strip().lower()
+VOZ_LIVE_PENSAMIENTO = (os.getenv("VOZ_LIVE_PENSAMIENTO") or "low").strip().lower()
 LIVE_VISION = os.getenv("LIVE_VISION", "1") != "0"
 LIVE_FPS = float(os.getenv("LIVE_FPS") or "1.0")
 PANTALLA_MAX_LADO = int(os.getenv("PANTALLA_MAX_LADO") or "1280")

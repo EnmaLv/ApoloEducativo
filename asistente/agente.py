@@ -33,6 +33,7 @@ _HERRAMIENTAS_GUI = frozenset({
     "mover_raton",
     "buscar_en_navegador",
     "enfocar_ventana",
+    "crear_mapa_mental_paint",
     "ver_pantalla",
 })
 
@@ -64,6 +65,9 @@ def _carpeta_comun(destino: str) -> Path | None:
     if not candidatos:
         return None
     for nombre in candidatos:
+        ruta_od = HOME / "OneDrive" / nombre
+        if ruta_od.is_dir():
+            return ruta_od
         ruta = HOME / nombre
         if ruta.is_dir():
             return ruta

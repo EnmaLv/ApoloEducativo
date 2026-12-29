@@ -1043,6 +1043,188 @@ class TestFlujosVisiblesSkydive(unittest.TestCase):
         self.assertEqual(res, "Seguimiento iniciado.")
         self.assertEqual(orden, [("enfocar", "Notepad"), ("iniciar", "dictar", "dictado_vivo")])
 
+    def test_clic_google_haz_una_pregunta_rechaza_falso_positivo_y_usa_escala_1000(self) -> None:
+        tabla_google = TablaElementos(
+            ventana_titulo="Google - Brave",
+            proceso="brave.exe",
+            rect_ventana=(0, 0, 1920, 1080),
+            elementos={
+                25: ElementoUI(
+                    25,
+                    "Botón",
+                    "Botón de Modo IA, pulsa Intro para preguntar al Modo IA",
+                    "",
+                    (1823, 43, 40, 40),
+                ),
+                30: ElementoUI(
+                    30,
+                    "Enlace",
+                    "FORMULARIO - Google Drive",
+                    "",
+                    (400, 300, 260, 36),
+                ),
+            },
+        )
+        # Falsos positivos parciales de 1 palabra deben rechazarse
+        self.assertIsNone(tabla_google.buscar("Haz una pregunta"))
+        self.assertIsNone(tabla_google.buscar("¡Han hackeado a Google!"))
+
+        foto_1000 = Fotograma(
+            jpeg=b"\xff\xd8FAKE",
+            ancho=1280,
+            alto=720,
+            origen_x=0,
+            origen_y=0,
+            ancho_real=1920,
+            alto_real=1080,
+            marca=1.0,
+            miniatura=bytes(1024),
+        )
+        foto_1000.escala_1000 = True
+        herr_pantalla.ULTIMA_TABLA = tabla_google
+        herr_pantalla.ULTIMO_FOTOGRAMA = foto_1000
+
+        with (
+            patch.object(herr_pantalla, "inspeccionar_ventana", return_value=tabla_google),
+            patch.object(herr_pantalla, "ventana_activa_es_propia", return_value=False),
+            patch.object(herr_pantalla, "clic_elemento") as mock_ce,
+            patch.object(herr_pantalla, "clic_punto", return_value="Clic OK") as mock_cp,
+            patch.object(herr_pantalla, "_deslizar_o_mover") as mock_mv,
+            patch.object(herr_pantalla, "registrar"),
+        ):
+            res_clic = herr_pantalla.hacer_clic(self.ctx, objetivo="Haz una pregunta", x=250, y=820)
+            res_mov = herr_pantalla.mover_raton(self.ctx, objetivo="Haz una pregunta", x=250, y=820)
+
+        self.assertEqual(res_clic, "Clic OK")
+        mock_ce.assert_not_called()
+        mock_cp.assert_called_once_with(480, 886, boton="izquierdo", doble=False)
+        mock_mv.assert_called_once_with(480, 886)
+        self.assertIn("(480, 886)", res_mov)
+
+    def test_primer_video_youtube_ignora_logo_pagina_principal(self) -> None:
+        tabla_yt = TablaElementos(
+            ventana_titulo="python - YouTube - Brave",
+            proceso="brave.exe",
+            rect_ventana=(0, 0, 1920, 1080),
+            elementos={
+                45: ElementoUI(45, "Enlace", "Página principal de YouTube", "", (57, 89, 120, 40)),
+                46: ElementoUI(46, "Enlace", "Shorts", "", (20, 220, 180, 40)),
+                47: ElementoUI(47, "Enlace", "Suscripciones", "", (20, 270, 180, 40)),
+                48: ElementoUI(48, "Enlace", "Tendencias musicales", "", (20, 320, 180, 40)),
+                49: ElementoUI(49, "Enlace", "Cómo programar un agente en Python desde cero", "", (320, 240, 420, 60)),
+                50: ElementoUI(50, "Enlace", "Arquitectura de modelos multimodales 2026", "", (320, 360, 420, 60)),
+            },
+        )
+        herr_pantalla.ULTIMA_TABLA = tabla_yt
+
+        with (
+            patch.object(herr_pantalla, "ventana_activa_es_propia", return_value=False),
+            patch.object(herr_pantalla, "clic_elemento", return_value="Clic OK") as mock_ce,
+            patch.object(herr_pantalla, "registrar"),
+        ):
+            res = herr_pantalla.hacer_clic(self.ctx, objetivo="primer video")
+
+        self.assertEqual(res, "Clic OK")
+        mock_ce.assert_called_once()
+        self.assertEqual(mock_ce.call_args.args[0].id, 49)
+        self.assertEqual(mock_ce.call_args.args[0].nombre, "Cómo programar un agente en Python desde cero")
+
+    def test_crear_mapa_mental_paint_usa_formas_colores_y_texto_y_auto_sale_de_select(self) -> None:
+        tabla_paint = TablaElementos(
+            ventana_titulo="Untitled - Paint",
+            proceso="mspaint.exe",
+            rect_ventana=(0, 0, 1920, 1080),
+            elementos={
+                1: ElementoUI(1, "Botón", "Pencil", "", (300, 100, 30, 30)),
+                2: ElementoUI(2, "Botón", "Brushes", "", (340, 100, 36, 30)),
+                3: ElementoUI(3, "Botón", "Text", "", (380, 100, 30, 30)),
+                4: ElementoUI(4, "Botón", "Line", "", (440, 100, 30, 30)),
+                5: ElementoUI(5, "Botón", "Rounded rectangle", "", (480, 100, 30, 30)),
+                6: ElementoUI(6, "Botón", "Red", "", (600, 100, 24, 24)),
+                7: ElementoUI(7, "Botón", "Indigo", "", (630, 100, 24, 24)),
+                8: ElementoUI(8, "Botón", "Green", "", (660, 100, 24, 24)),
+                9: ElementoUI(9, "Botón", "Orange", "", (690, 100, 24, 24)),
+                10: ElementoUI(10, "Botón", "Gray", "", (720, 100, 24, 24)),
+            },
+        )
+        canvas_rect = (255, 200, 1154, 565)
+        clics_el: list[str] = []
+        arrastres: list[tuple[int, int, int, int]] = []
+        textos: list[str] = []
+        teclas: list[str] = []
+
+        with (
+            patch.object(herr_pantalla, "_enfocar_ventana_so", return_value=True),
+            patch.object(herr_pantalla, "inspeccionar_ventana", return_value=tabla_paint),
+            patch.object(herr_pantalla, "inspeccionar_lienzo_paint", return_value=(canvas_rect, "Using Select tool on Canvas")),
+            patch.object(herr_pantalla, "clic_elemento", side_effect=lambda el, **kw: (clics_el.append(el.nombre), "ok")[1]),
+            patch.object(herr_pantalla, "clic_punto", return_value="ok"),
+            patch.object(herr_pantalla, "presionar_combinacion", side_effect=lambda t: (teclas.append(t), "ok")[1]),
+            patch.object(
+                herr_pantalla,
+                "arrastrar_punto",
+                side_effect=lambda x1, y1, x2, y2, **kw: (arrastres.append((x1, y1, x2, y2)), "ok")[1],
+            ),
+            patch.object(herr_pantalla, "escribir_texto", side_effect=lambda txt, **kw: (textos.append(txt), "ok")[1]),
+            patch.object(herr_pantalla.time, "sleep"),
+            patch.object(herr_pantalla, "registrar"),
+        ):
+            res_mapa = herr_pantalla.crear_mapa_mental_paint(
+                self.ctx,
+                tema_central="IA Moderna",
+                nodos=[
+                    {"titulo": "LLMs", "color": "Indigo", "destacado": True},
+                    {"titulo": "Visión", "color": "Green"},
+                    {"titulo": "Agentes", "color": "Orange"},
+                ],
+                limpiar_antes=True,
+            )
+
+        self.assertIn('Mapa mental "IA Moderna" creado en Paint con 3 ramas', res_mapa)
+        self.assertEqual(teclas, ["ctrl+a", "delete"])
+        for esperado in ("Line", "Gray", "Rounded rectangle", "Red", "Indigo", "Green", "Orange", "Text"):
+            self.assertIn(esperado, clics_el)
+        self.assertEqual(clics_el[-1], "Brushes")
+        self.assertEqual(textos, ["IA Moderna", "LLMs", "Visión", "Agentes"])
+        self.assertGreaterEqual(len(arrastres), 10)
+        lx, ly, lw, lh = canvas_rect
+        for x1, y1, x2, y2 in arrastres:
+            self.assertGreaterEqual(min(x1, x2), lx)
+            self.assertLessEqual(max(x1, x2), lx + lw)
+            self.assertGreaterEqual(min(y1, y2), ly)
+            self.assertLessEqual(max(y1, y2), ly + lh)
+
+        # B) Auto-brush guard en arrastrar_en_pantalla cuando Paint quedó en Select
+        foto_1000 = Fotograma(
+            jpeg=b"\xff\xd8FAKE",
+            ancho=1280,
+            alto=720,
+            origen_x=0,
+            origen_y=0,
+            ancho_real=1920,
+            alto_real=1080,
+            marca=1.0,
+            miniatura=bytes(1024),
+        )
+        foto_1000.escala_1000 = True
+        herr_pantalla.ULTIMA_TABLA = tabla_paint
+        herr_pantalla.ULTIMO_FOTOGRAMA = foto_1000
+
+        orden_guard: list[str] = []
+        with (
+            patch.object(herr_pantalla, "ventana_activa_es_propia", return_value=False),
+            patch.object(herr_pantalla, "inspeccionar_lienzo_paint", return_value=(canvas_rect, "Using Select tool on Canvas")),
+            patch.object(herr_pantalla, "inspeccionar_ventana", return_value=tabla_paint),
+            patch.object(herr_pantalla, "clic_elemento", side_effect=lambda el, **kw: (orden_guard.append(f"clic:{el.nombre}"), "ok")[1]),
+            patch.object(herr_pantalla, "dibujar_trazo", side_effect=lambda pts, **kw: (orden_guard.append("dibujar"), "Trazo OK")[1]),
+            patch.object(herr_pantalla.time, "sleep"),
+            patch.object(herr_pantalla, "registrar"),
+        ):
+            res_arr = herr_pantalla.arrastrar_en_pantalla(self.ctx, puntos=[[300, 300], [500, 500]])
+
+        self.assertEqual(res_arr, "Trazo OK")
+        self.assertEqual(orden_guard, ["clic:Pencil", "dibujar"])
+
 
 class TestWave11BSerializacionLive(unittest.IsolatedAsyncioTestCase):
     async def test_sesion_live_serializa_herramientas_y_aborta_lote_con_freno(self) -> None:
@@ -1154,6 +1336,63 @@ class TestWave11BSerializacionLive(unittest.IsolatedAsyncioTestCase):
                 REGISTRO["hacer_clic"] = orig_clic
             if orig_arr is not None:
                 REGISTRO["arrastrar_en_pantalla"] = orig_arr
+            with patch.object(accion.FRENO, "iniciar"):
+                accion.FRENO.armar()
+
+    async def test_live_cortacircuitos_impide_repetir_misma_herramienta_en_bucle(self) -> None:
+        from asistente.voz.live import EventoLive, SesionLive
+        from asistente.voz.sesion import Eventos
+        from test_live import CapturadorFalso, ClienteLiveFalso, ReproductorFalso
+
+        ejecuciones: list[str] = []
+        orig_abrir_app = REGISTRO.get("abrir_aplicacion")
+        try:
+            @herramienta("abrir_aplicacion", "Prueba cortacircuitos duplicados")
+            def _abrir_app_fake(ctx, nombre: str = "") -> str:
+                ejecuciones.append(nombre)
+                return f"Abierto: {nombre}"
+
+            cli = ClienteLiveFalso()
+            eventos = Eventos()
+            sesion = SesionLive(
+                agente=types.SimpleNamespace(avisar=lambda *a: None, turno=lambda t: "ok"),
+                eventos=eventos,
+                api_key="clave-test",
+                vision=False,
+                imprimir=lambda *_: None,
+                cliente_factory=lambda: cli,
+                reproductor_factory=ReproductorFalso,
+                capturador_factory=CapturadorFalso,
+            )
+
+            async def guion():
+                await asyncio.sleep(0.02)
+                # Misma herramienta + mismos args dos veces en el mismo turno -> solo corre 1 vez
+                cli.inyectar(EventoLive(tipo="herramienta", call_id="dup-1", nombre="abrir_aplicacion", args={"nombre": "Antigravity"}))
+                cli.inyectar(EventoLive(tipo="herramienta", call_id="dup-2", nombre="abrir_aplicacion", args={"nombre": "Antigravity"}))
+                await asyncio.sleep(0.08)
+                # Nuevo turno de usuario resetea el cortacircuitos
+                cli.inyectar(EventoLive(tipo="transcripcion_usuario", texto="abre Antigravity de nuevo", final=True, transcript_id="u-nuevo"))
+                await asyncio.sleep(0.03)
+                cli.inyectar(EventoLive(tipo="herramienta", call_id="dup-3", nombre="abrir_aplicacion", args={"nombre": "Antigravity"}))
+                await asyncio.sleep(0.08)
+                eventos.poner("salir")
+
+            with patch.object(accion.FRENO, "iniciar"):
+                t = asyncio.create_task(guion())
+                rc = await sesion.ejecutar_async()
+                await t
+
+            self.assertEqual(rc, 0)
+            self.assertEqual(ejecuciones, ["Antigravity", "Antigravity"])
+            por_id = {cid: (res, err) for cid, _n, res, err in cli.resultados_herramientas}
+            self.assertEqual(por_id["dup-1"], ("Abierto: Antigravity", False))
+            self.assertFalse(por_id["dup-2"][1])
+            self.assertIn("ya se ejecutó en este turno", por_id["dup-2"][0])
+            self.assertEqual(por_id["dup-3"], ("Abierto: Antigravity", False))
+        finally:
+            if orig_abrir_app is not None:
+                REGISTRO["abrir_aplicacion"] = orig_abrir_app
             with patch.object(accion.FRENO, "iniciar"):
                 accion.FRENO.armar()
 
