@@ -1,0 +1,1282 @@
+"""Motor Skydive Live en tiempo real sobre Gemini Live Interactions API (v1beta).
+
+Conecta directamente por WebSocket bidireccional a
+`wss://generativelanguage.googleapis.com/v1beta/interactions/live`:
+
+  - Audio de entrada PCM 16 kHz mono en tiempo real desde el micrófono.
+  - Audio de salida PCM 24 kHz mono en tiempo real con vaciado instantáneo (< 1 ms)
+    al detectar interrupción (*barge-in*) del usuario o del atajo global.
+  - Visión de pantalla *change-gated* (<= 1 FPS, JPEG compacto <= 46 KB) que solo
+    transmite fotogramas cuando la pantalla cambia o tras una acción GUI.
+  - Ejecución en vivo de las herramientas registradas en Apolo (`REGISTRO`), con
+    integración con `Burbuja`, `Chat`, `Historial`, `registrar` y `FRENO` (`Esc x2`).
+"""
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import os
+import ssl
+import threading
+import time
+import urllib.parse
+from collections.abc import AsyncIterator, Callable
+from dataclasses import dataclass, field
+
+from ..agente import _recortar, instrucciones
+from ..config import (
+    LIVE_FPS,
+    LIVE_VISION,
+    NOMBRE,
+    PANTALLA_MAX_LADO,
+    VOZ_DISPOSITIVO,
+    VOZ_LIVE_MODELO,
+)
+from ..escritorio.accion import FRENO, AccionAbortada
+from ..escritorio.captura import Fotograma, capturar_pantalla, diferencia
+from ..herramientas import REGISTRO, Contexto, esquemas
+from ..herramientas import pantalla as _herr_pantalla
+from ..llm import ErrorLLM
+from ..registro import registrar
+from . import ErrorSinMicrofono, ErrorVoz
+from .sesion import AMARILLO, FIN, GRIS, NEGRITA, ROJO, VERDE, Eventos, _SinBurbuja, _SinChat
+from .texto import interpretar_confirmacion
+
+try:
+    import certifi
+except ImportError:  # pragma: no cover - dependencia opcional en entornos mínimos
+    certifi = None  # type: ignore[assignment]
+
+try:
+    from websockets.asyncio.client import connect as _ws_connect
+    from websockets.exceptions import ConnectionClosed
+except ImportError:  # pragma: no cover - dependencia opcional en entornos mínimos
+    _ws_connect = None  # type: ignore[assignment]
+
+    class ConnectionClosed(Exception):  # type: ignore[no-redef]
+        """Marcador cuando `websockets` no está instalado."""
+
+
+URL_LIVE_DEFECTO = "wss://generativelanguage.googleapis.com/v1beta/interactions/live"
+FRECUENCIA_ENTRADA = 16_000
+FRECUENCIA_SALIDA = 24_000
+KEEPALIVE_S = 0.15
+MAX_JPEG_LIVE = 46_000
+UMBRAL_CAMBIO_FRAME = 0.012
+
+_NIVELES_PENSAMIENTO = frozenset({"minimal", "low", "medium", "high"})
+_HERRAMIENTAS_GUI = frozenset({
+    "hacer_clic",
+    "escribir_en_pantalla",
+    "presionar_tecla",
+    "desplazar_pantalla",
+    "ver_pantalla",
+})
+_HERRAMIENTAS_REFRESCO_VISION = frozenset({
+    "hacer_clic",
+    "escribir_en_pantalla",
+    "presionar_tecla",
+    "desplazar_pantalla",
+    "abrir",
+    "abrir_aplicacion",
+})
+
+_INSTRUCCION_LIVE = """
+
+## Modo Skydive Live activo
+- Estás en una conversación de voz bidireccional en tiempo real y puedes ver
+  fotogramas recientes de la pantalla cuando la visión está activa.
+- Responde siempre en español natural y ultra conciso (una frase breve directa al
+  grano), sin formato Markdown, sin listas ni símbolos.
+- Cuando necesites actuar en el equipo o en la pantalla, invoca las herramientas
+  directamente y confirma brevemente lo que hiciste."""
+
+
+def ws_url(base_url: str | None = None) -> str:
+    """Convierte una URL HTTP/HTTPS/WS de Gemini a `wss://.../v1beta/interactions/live`."""
+    bruta = (base_url or "").strip()
+    if not bruta:
+        return URL_LIVE_DEFECTO
+    parsed = urllib.parse.urlparse(bruta)
+    esquema = {
+        "https": "wss",
+        "http": "ws",
+        "wss": "wss",
+        "ws": "ws",
+    }.get(parsed.scheme.lower(), "wss")
+    if not parsed.netloc:
+        return URL_LIVE_DEFECTO
+    ruta = parsed.path.rstrip("/")
+    ruta_final = ruta if ruta.endswith("/interactions/live") else "/v1beta/interactions/live"
+    return urllib.parse.urlunparse((esquema, parsed.netloc, ruta_final, "", parsed.query, ""))
+
+
+def _convertir_herramientas(esquemas_herramientas: list[dict]) -> list[dict]:
+    """Convierte esquemas OpenAI-style al formato plano de Live Interactions."""
+    resultado: list[dict] = []
+    for item in esquemas_herramientas or []:
+        if not isinstance(item, dict):
+            continue
+        if item.get("type") == "function" and isinstance(item.get("function"), dict):
+            fn = item["function"]
+            nombre = fn.get("name")
+            if not nombre:
+                continue
+            resultado.append({
+                "type": "function",
+                "name": nombre,
+                "description": fn.get("description", ""),
+                "parameters": fn.get("parameters", {"type": "object", "properties": {}}),
+            })
+        elif item.get("type") == "function" and item.get("name"):
+            resultado.append({
+                "type": "function",
+                "name": item["name"],
+                "description": item.get("description", ""),
+                "parameters": item.get("parameters", {"type": "object", "properties": {}}),
+            })
+        elif item.get("type"):
+            resultado.append(dict(item))
+    return resultado
+
+
+def crear_evento_inicio(
+    modelo: str,
+    instrucciones_sistema: str,
+    esquemas_herramientas: list[dict],
+    voz: str | None = None,
+    nivel_pensamiento: str = "low",
+) -> dict:
+    """Construye el evento `interaction.create` compatible con Gemini Live `v1beta`."""
+    es_duplex = "duplex" in (modelo or "").lower()
+    nivel = (nivel_pensamiento or "low").strip().lower()
+    if nivel not in _NIVELES_PENSAMIENTO:
+        nivel = "low"
+    if es_duplex and nivel == "minimal":
+        nivel = "low"
+
+    gen_config: dict = {
+        "thinking_level": nivel,
+        "audio_config": {"input_stream": f"audio/pcm;rate={FRECUENCIA_ENTRADA}"},
+    }
+    if voz and str(voz).strip():
+        gen_config["speech_config"] = [{"voice": str(voz).strip()}]
+
+    evento: dict = {
+        "event_type": "interaction.create",
+        "model": modelo,
+        "store": False,
+        "system_instruction": instrucciones_sistema,
+        "generation_config": gen_config,
+    }
+    herramientas_live = _convertir_herramientas(esquemas_herramientas)
+    if herramientas_live:
+        evento["tools"] = herramientas_live
+    return evento
+
+
+def _extraer_eventos(mensaje: str | bytes) -> list[dict]:
+    """Desempaqueta un mensaje JSON del servidor (evento único o lote `events`)."""
+    if isinstance(mensaje, (bytes, bytearray)):
+        texto = mensaje.decode("utf-8", errors="replace")
+    else:
+        texto = str(mensaje)
+    try:
+        datos = json.loads(texto)
+    except ValueError:
+        return []
+    if isinstance(datos, dict) and isinstance(datos.get("events"), list):
+        return [e for e in datos["events"] if isinstance(e, dict)]
+    if isinstance(datos, dict):
+        return [datos]
+    return []
+
+
+def _texto_error(ev: dict) -> str:
+    err = ev.get("error")
+    if isinstance(err, dict):
+        codigo = err.get("code") or err.get("status") or ""
+        detalle = err.get("message") or ""
+        if codigo and detalle:
+            return f"{codigo}: {detalle}"
+        return str(detalle or codigo or json.dumps(err, ensure_ascii=False))
+    return str(err or ev.get("message") or "Error desconocido en Gemini Live")
+
+
+def _extraer_interaction_id(ev: dict) -> str:
+    inter = ev.get("interaction")
+    if isinstance(inter, dict) and inter.get("id"):
+        return str(inter["id"])
+    iid = ev.get("id") or ev.get("interaction_id")
+    return str(iid) if iid else ""
+
+
+@dataclass
+class EventoLive:
+    """Evento normalizado emitido por `ClienteGeminiLive.eventos()`."""
+
+    tipo: str
+    audio: bytes = b""
+    texto: str = ""
+    final: bool = False
+    call_id: str = ""
+    nombre: str = ""
+    args: dict = field(default_factory=dict)
+
+
+class ClienteGeminiLive:
+    """Cliente WebSocket asíncrono para Gemini Live Interactions API (`v1beta`)."""
+
+    def __init__(
+        self,
+        api_key: str,
+        modelo: str = VOZ_LIVE_MODELO,
+        base_url: str = URL_LIVE_DEFECTO,
+        conector=_ws_connect,
+        voz: str | None = None,
+        nivel_pensamiento: str = "low",
+        intervalo_keepalive: float = KEEPALIVE_S,
+        timeout_inicio: float = 30.0,
+    ) -> None:
+        self._api_key = (api_key or "").strip()
+        self.modelo = (modelo or VOZ_LIVE_MODELO).strip()
+        self.url = ws_url(base_url)
+        self._conector = conector
+        self.voz = voz
+        self.nivel_pensamiento = nivel_pensamiento
+        self.intervalo_keepalive = max(0.01, float(intervalo_keepalive))
+        self.timeout_inicio = float(timeout_inicio)
+
+        self.interaction_id: str = ""
+        self._ws = None
+        self._cerrado = False
+        self._reconectando = False
+        self._envio_lock = asyncio.Lock()
+        self._tarea_keepalive: asyncio.Task | None = None
+        self._ultimo_audio_enviado: float = 0.0
+        # 150 ms de silencio PCM16 mono a 16 kHz = 2400 muestras * 2 bytes = 4800 bytes
+        self._silencio_keepalive = bytes(int(FRECUENCIA_ENTRADA * KEEPALIVE_S) * 2)
+
+        self._eventos_pendientes: list[dict] = []
+        self._llamadas_vistas: set[str] = set()
+        self._fuentes_transcripcion: dict[str, str] = {}
+        self._texto_transcripcion: dict[str, str] = {}
+        self._texto_interim: dict[str, str] = {}
+
+    @property
+    def es_duplex(self) -> bool:
+        return "duplex" in self.modelo.lower()
+
+    def _limpiar_secreto(self, texto: str) -> str:
+        if self._api_key and self._api_key in texto:
+            return texto.replace(self._api_key, "[clave-oculta]")
+        return texto
+
+    async def _abrir_ws(self):
+        if self._conector is None:
+            raise ErrorVoz("Falta la librería 'websockets' para iniciar el modo Live.")
+        kwargs: dict = {
+            "additional_headers": {"x-goog-api-key": self._api_key},
+            "max_size": 16 << 20,
+        }
+        if self.url.startswith("wss://"):
+            kwargs["ssl"] = (
+                ssl.create_default_context(cafile=certifi.where())
+                if certifi is not None
+                else ssl.create_default_context()
+            )
+        return await self._conector(self.url, **kwargs)
+
+    async def _enviar_json(self, payload: dict) -> None:
+        async with self._envio_lock:
+            ws = self._ws
+            if ws is None or self._cerrado:
+                return
+            await ws.send(json.dumps(payload, ensure_ascii=False))
+
+    async def _esperar_handshake(self, timeout: float) -> None:
+        limite = time.monotonic() + max(0.05, float(timeout))
+        while True:
+            restante = limite - time.monotonic()
+            if restante <= 0:
+                raise ErrorVoz("Tiempo agotado esperando confirmación inicial de Gemini Live.")
+            ws = self._ws
+            if ws is None:
+                raise ErrorVoz("La conexión WebSocket se cerró antes de iniciar la sesión.")
+            try:
+                crudo = await asyncio.wait_for(ws.recv(), timeout=restante)
+            except asyncio.TimeoutError as exc:
+                raise ErrorVoz("Tiempo agotado esperando confirmación inicial de Gemini Live.") from exc
+            eventos = _extraer_eventos(crudo)
+            for idx, ev in enumerate(eventos):
+                et = ev.get("event_type", "")
+                if et in ("interaction.created", "interaction.connected"):
+                    iid = _extraer_interaction_id(ev)
+                    if iid:
+                        self.interaction_id = iid
+                    if idx + 1 < len(eventos):
+                        self._eventos_pendientes.extend(eventos[idx + 1:])
+                    return
+                if et == "error":
+                    raise ErrorVoz(self._limpiar_secreto(_texto_error(ev)))
+                self._eventos_pendientes.append(ev)
+
+    async def conectar(self, instrucciones_sistema: str, esquemas_herramientas: list[dict]) -> None:
+        """Abre el WebSocket, envía `interaction.create` y espera confirmación."""
+        self._cerrado = False
+        self._eventos_pendientes.clear()
+        self._llamadas_vistas.clear()
+        self._fuentes_transcripcion.clear()
+        self._texto_transcripcion.clear()
+        self._texto_interim.clear()
+
+        self._ws = await self._abrir_ws()
+        inicio = crear_evento_inicio(
+            modelo=self.modelo,
+            instrucciones_sistema=instrucciones_sistema,
+            esquemas_herramientas=esquemas_herramientas,
+            voz=self.voz,
+            nivel_pensamiento=self.nivel_pensamiento,
+        )
+        await self._enviar_json(inicio)
+        await self._esperar_handshake(self.timeout_inicio)
+        self._ultimo_audio_enviado = time.monotonic()
+
+        if self.es_duplex:
+            self._tarea_keepalive = asyncio.create_task(self._keepalive_loop())
+
+    async def _keepalive_loop(self) -> None:
+        """En `gemini-live-duplex-1`, envía 150 ms de silencio PCM cuando el micro calla."""
+        try:
+            while not self._cerrado:
+                await asyncio.sleep(self.intervalo_keepalive)
+                if self._cerrado or self._ws is None or self._reconectando:
+                    continue
+                if (time.monotonic() - self._ultimo_audio_enviado) >= self.intervalo_keepalive:
+                    try:
+                        await self.enviar_audio(self._silencio_keepalive)
+                    except Exception:
+                        if self._cerrado:
+                            return
+        except asyncio.CancelledError:
+            return
+
+    async def _reconectar(self) -> bool:
+        """Reabre el WebSocket y retoma la misma `interaction_id` de forma transparente."""
+        if self._cerrado or not self.interaction_id:
+            return False
+        self._reconectando = True
+        try:
+            ws_viejo = self._ws
+            self._ws = None
+            if ws_viejo is not None:
+                try:
+                    await asyncio.wait_for(ws_viejo.close(), timeout=1.0)
+                except Exception:
+                    pass
+            self._ws = await self._abrir_ws()
+            await self._enviar_json({
+                "event_type": "interaction.connect",
+                "id": self.interaction_id,
+            })
+            await self._esperar_handshake(self.timeout_inicio)
+            self._ultimo_audio_enviado = time.monotonic()
+            return True
+        except Exception:
+            return False
+        finally:
+            self._reconectando = False
+
+    async def enviar_audio(self, pcm16_16k: bytes) -> None:
+        """Envía un bloque de audio PCM16 mono 16 kHz como `input.audio.append`."""
+        if not pcm16_16k or self._cerrado or self._ws is None:
+            return
+        datos_b64 = base64.b64encode(pcm16_16k).decode("ascii")
+        await self._enviar_json({"event_type": "input.audio.append", "data": datos_b64})
+        self._ultimo_audio_enviado = time.monotonic()
+
+    async def enviar_fotograma(self, jpeg_bytes: bytes) -> None:
+        """Envía una captura JPEG de pantalla como `input.video.append`."""
+        if not jpeg_bytes or self._cerrado or self._ws is None:
+            return
+        datos_b64 = base64.b64encode(jpeg_bytes).decode("ascii")
+        await self._enviar_json({
+            "event_type": "input.video.append",
+            "mime_type": "image/jpeg",
+            "stream_id": "screen",
+            "data": datos_b64,
+        })
+
+    async def enviar_texto(self, texto: str, inmediato: bool = True) -> bool:
+        """Envía un turno discreto de texto (`gemini-live-1`). Devuelve False en Duplex."""
+        if self.es_duplex:
+            return False
+        limpio = (texto or "").strip()
+        if not limpio or self._cerrado or self._ws is None:
+            return False
+        await self._enviar_json({
+            "event_type": "input",
+            "content": [{"type": "text", "text": limpio}],
+            "mode": "immediate" if inmediato else "queue",
+        })
+        return True
+
+    async def enviar_texto_inmediato(self, texto: str) -> bool:
+        """Alias conveniente de `enviar_texto(texto, inmediato=True)`."""
+        return await self.enviar_texto(texto, inmediato=True)
+
+    async def enviar_resultado_herramienta(
+        self,
+        call_id: str,
+        nombre: str,
+        resultado: str,
+        es_error: bool = False,
+    ) -> None:
+        """Devuelve el resultado de una herramienta ejecutada localmente como `function_result`."""
+        payload: dict = {
+            "event_type": "function_result",
+            "call_id": call_id,
+            "name": nombre,
+            "result": {"salida": resultado},
+        }
+        if es_error:
+            payload["is_error"] = True
+        await self._enviar_json(payload)
+
+    def _decodificar_evento(self, ev: dict) -> tuple[list[EventoLive], str | None]:
+        """Traduce un evento crudo del servidor a `list[EventoLive]` y acción de control."""
+        salidas: list[EventoLive] = []
+        et = ev.get("event_type", "")
+
+        if et == "output.audio.append":
+            b64 = ev.get("data") or ev.get("audio") or ""
+            if b64:
+                try:
+                    pcm = base64.b64decode(b64)
+                except ValueError:
+                    return salidas, None
+                if pcm and not (len(pcm) <= 4 and not any(pcm)):
+                    salidas.append(EventoLive(tipo="audio", audio=pcm))
+            return salidas, None
+
+        if et == "function_call" or (
+            et == "step.start"
+            and isinstance(ev.get("step"), dict)
+            and ev["step"].get("type") == "function_call"
+        ):
+            obj = ev["step"] if et == "step.start" else ev
+            call_id = str(obj.get("call_id") or obj.get("id") or "")
+            nombre = str(obj.get("name") or "")
+            if call_id:
+                if call_id in self._llamadas_vistas:
+                    return salidas, None
+                self._llamadas_vistas.add(call_id)
+            raw_args = obj.get("arguments")
+            if raw_args is None:
+                raw_args = obj.get("args", {})
+            if isinstance(raw_args, str):
+                try:
+                    args = json.loads(raw_args) if raw_args.strip() else {}
+                except ValueError:
+                    args = {}
+            elif isinstance(raw_args, dict):
+                args = raw_args
+            else:
+                args = {}
+            if not isinstance(args, dict):
+                args = {}
+            if nombre:
+                salidas.append(EventoLive(tipo="herramienta", call_id=call_id, nombre=nombre, args=args))
+            return salidas, None
+
+        if et == "output.transcript.start":
+            tid = str(ev.get("transcript_id") or ev.get("id") or "_default")
+            src = str(ev.get("source") or "model").lower()
+            self._fuentes_transcripcion[tid] = src
+            self._texto_transcripcion[tid] = ""
+            self._texto_interim[tid] = ""
+            if self.es_duplex and src == "user":
+                salidas.append(EventoLive(tipo="interrumpido"))
+            return salidas, None
+
+        if et == "output.transcript.delta":
+            tid = str(ev.get("transcript_id") or ev.get("id") or "_default")
+            src = str(ev.get("source") or self._fuentes_transcripcion.get(tid, "model")).lower()
+            self._fuentes_transcripcion[tid] = src
+            delta = str(ev.get("text") or ev.get("delta") or "")
+            ttype = str(ev.get("transcription_type") or "final").lower()
+            if delta:
+                if ttype == "interim":
+                    self._texto_interim[tid] = delta
+                else:
+                    self._texto_transcripcion[tid] = self._texto_transcripcion.get(tid, "") + delta
+                    self._texto_interim[tid] = ""
+                vista = (self._texto_transcripcion.get(tid, "") + self._texto_interim.get(tid, "")).strip()
+                if vista:
+                    tipo_ev = "transcripcion_usuario" if src == "user" else "transcripcion_modelo"
+                    salidas.append(EventoLive(tipo=tipo_ev, texto=vista, final=False))
+            return salidas, None
+
+        if et == "output.transcript.stop":
+            tid = str(ev.get("transcript_id") or ev.get("id") or "_default")
+            src = self._fuentes_transcripcion.pop(tid, str(ev.get("source") or "model").lower())
+            acumulado = self._texto_transcripcion.pop(tid, "")
+            interino = self._texto_interim.pop(tid, "")
+            texto_final = (acumulado + interino).strip()
+            if not texto_final and ev.get("text"):
+                texto_final = str(ev["text"]).strip()
+            tipo_ev = "transcripcion_usuario" if src == "user" else "transcripcion_modelo"
+            if texto_final:
+                salidas.append(EventoLive(tipo=tipo_ev, texto=texto_final, final=True))
+            if src == "model":
+                salidas.append(EventoLive(tipo="turno_completo"))
+            return salidas, None
+
+        if et == "output.interrupted":
+            salidas.append(EventoLive(tipo="interrumpido"))
+            return salidas, None
+
+        if et == "interaction.requires_reconnection":
+            return salidas, "reconectar"
+
+        if et == "error":
+            salidas.append(EventoLive(tipo="error", texto=self._limpiar_secreto(_texto_error(ev))))
+            return salidas, None
+
+        if et in ("interaction.completed", "interaction.cancelled", "interaction.canceled"):
+            salidas.append(EventoLive(tipo="cerrado"))
+            return salidas, "cerrar"
+
+        return salidas, None
+
+    async def eventos(self) -> AsyncIterator[EventoLive]:
+        """Itera los eventos del servidor gestionando reconexiones transparentes."""
+        while not self._cerrado:
+            lote: list[dict] = []
+            if self._eventos_pendientes:
+                lote = list(self._eventos_pendientes)
+                self._eventos_pendientes.clear()
+            else:
+                ws = self._ws
+                if ws is None:
+                    yield EventoLive(tipo="cerrado")
+                    return
+                try:
+                    crudo = await ws.recv()
+                except ConnectionClosed as exc:
+                    if self._cerrado:
+                        yield EventoLive(tipo="cerrado")
+                        return
+                    if self.interaction_id and await self._reconectar():
+                        continue
+                    yield EventoLive(
+                        tipo="error",
+                        texto=self._limpiar_secreto(f"Conexión Live cerrada: {exc}"),
+                    )
+                    yield EventoLive(tipo="cerrado")
+                    return
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    if self._cerrado:
+                        yield EventoLive(tipo="cerrado")
+                        return
+                    if self.interaction_id and await self._reconectar():
+                        continue
+                    yield EventoLive(
+                        tipo="error",
+                        texto=self._limpiar_secreto(f"Error de red en Live: {exc}"),
+                    )
+                    yield EventoLive(tipo="cerrado")
+                    return
+                lote = _extraer_eventos(crudo)
+
+            for ev in lote:
+                decodificados, accion = self._decodificar_evento(ev)
+                for item in decodificados:
+                    yield item
+                if accion == "reconectar":
+                    ok = await self._reconectar()
+                    if not ok:
+                        yield EventoLive(tipo="error", texto="No se pudo reconectar la sesión Live.")
+                        yield EventoLive(tipo="cerrado")
+                        return
+                    break
+                if accion == "cerrar":
+                    return
+
+    async def cerrar(self) -> None:
+        """Detiene el keepalive, envía `interaction.complete` y cierra el WebSocket."""
+        self._cerrado = True
+        tarea = self._tarea_keepalive
+        self._tarea_keepalive = None
+        if tarea is not None:
+            tarea.cancel()
+            try:
+                await tarea
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                pass
+
+        ws = self._ws
+        self._ws = None
+        if ws is not None:
+            try:
+                await asyncio.wait_for(
+                    ws.send(json.dumps({"event_type": "interaction.complete"})),
+                    timeout=2.0,
+                )
+            except Exception:
+                pass
+            try:
+                await asyncio.wait_for(ws.close(), timeout=2.0)
+            except Exception:
+                pass
+
+
+# ---------------------------------------------------------------------------
+# Audio de baja latencia (24 kHz salida / 16 kHz entrada)
+# ---------------------------------------------------------------------------
+
+class ReproductorPCM24k:
+    """Reproductor continuo de PCM16 mono 24 kHz con vaciado instantáneo (< 1 ms)."""
+
+    def __init__(
+        self,
+        frecuencia: int = FRECUENCIA_SALIDA,
+        blocksize: int = 960,
+        dispositivo=None,
+        imprimir: Callable[[str], None] = print,
+    ) -> None:
+        self.frecuencia = int(frecuencia)
+        self.blocksize = int(blocksize)
+        self.dispositivo = dispositivo
+        self._imprimir = imprimir
+        self._buffer = bytearray()
+        self._lock = threading.Lock()
+        self._stream = None
+        self._fallo_dispositivo = False
+        self._cerrado = False
+
+    def _callback(self, outdata, frames: int, time_info, status) -> None:
+        necesarios = len(outdata)
+        with self._lock:
+            disponibles = len(self._buffer)
+            if disponibles >= necesarios:
+                outdata[:] = self._buffer[:necesarios]
+                del self._buffer[:necesarios]
+            elif disponibles > 0:
+                outdata[:disponibles] = self._buffer
+                outdata[disponibles:] = b"\x00" * (necesarios - disponibles)
+                self._buffer.clear()
+            else:
+                outdata[:] = b"\x00" * necesarios
+
+    def _asegurar_stream(self) -> None:
+        if self._stream is not None or self._fallo_dispositivo or self._cerrado:
+            return
+        try:
+            import sounddevice as sd
+
+            stream = sd.RawOutputStream(
+                samplerate=self.frecuencia,
+                channels=1,
+                dtype="int16",
+                blocksize=self.blocksize,
+                device=self.dispositivo,
+                callback=self._callback,
+            )
+            stream.start()
+            self._stream = stream
+        except Exception as exc:
+            self._fallo_dispositivo = True
+            self._imprimir(f"{GRIS}(sin salida de audio 24 kHz: {exc}; sigo en silencio){FIN}")
+
+    def encolar(self, pcm_bytes: bytes) -> None:
+        """Encola PCM16 24 kHz para reproducción inmediata."""
+        if not pcm_bytes or self._cerrado:
+            return
+        self._asegurar_stream()
+        if self._fallo_dispositivo:
+            return
+        with self._lock:
+            self._buffer.extend(pcm_bytes)
+
+    def vaciar(self) -> None:
+        """Descarta inmediatamente el audio pendiente en búfer (barge-in < 1 ms)."""
+        with self._lock:
+            self._buffer.clear()
+
+    def cerrar(self) -> None:
+        """Detiene y libera el stream de audio."""
+        self._cerrado = True
+        self.vaciar()
+        stream = self._stream
+        self._stream = None
+        if stream is not None:
+            try:
+                stream.stop()
+            except Exception:
+                pass
+            try:
+                stream.close()
+            except Exception:
+                pass
+
+
+class CapturadorPCM16k:
+    """Captura continua de micrófono PCM16 mono 16 kHz (bloques de 100 ms = 3200 B)."""
+
+    def __init__(
+        self,
+        loop: asyncio.AbstractEventLoop,
+        cola: asyncio.Queue,
+        dispositivo=VOZ_DISPOSITIVO,
+        frecuencia: int = FRECUENCIA_ENTRADA,
+        blocksize: int = 1600,
+    ) -> None:
+        self._loop = loop
+        self._cola = cola
+        self.dispositivo = dispositivo
+        self.frecuencia = int(frecuencia)
+        self.blocksize = int(blocksize)
+        self._stream = None
+
+    def _encolar_seguro(self, datos: bytes) -> None:
+        if self._cola.full():
+            try:
+                self._cola.get_nowait()
+            except asyncio.QueueEmpty:
+                pass
+        try:
+            self._cola.put_nowait(datos)
+        except asyncio.QueueFull:
+            pass
+
+    def _callback(self, indata, frames: int, time_info, status) -> None:
+        datos = bytes(indata)
+        try:
+            self._loop.call_soon_threadsafe(self._encolar_seguro, datos)
+        except RuntimeError:
+            pass
+
+    def iniciar(self) -> None:
+        """Abre y arranca el `RawInputStream` de 16 kHz."""
+        try:
+            import sounddevice as sd
+
+            stream = sd.RawInputStream(
+                samplerate=self.frecuencia,
+                channels=1,
+                dtype="int16",
+                blocksize=self.blocksize,
+                device=self.dispositivo,
+                callback=self._callback,
+            )
+            stream.start()
+            self._stream = stream
+        except Exception as exc:
+            raise ErrorSinMicrofono(f"No pude abrir el micrófono para modo Live: {exc}") from exc
+
+    def cerrar(self) -> None:
+        """Detiene y cierra el micrófono."""
+        stream = self._stream
+        self._stream = None
+        if stream is not None:
+            try:
+                stream.stop()
+            except Exception:
+                pass
+            try:
+                stream.close()
+            except Exception:
+                pass
+
+
+# ---------------------------------------------------------------------------
+# Orquestador Skydive Live
+# ---------------------------------------------------------------------------
+
+class SesionLive:
+    """Orquesta una sesión completa Skydive Live: voz, visión, herramientas y UI."""
+
+    def __init__(
+        self,
+        agente,
+        eventos: Eventos,
+        api_key: str | None = None,
+        modelo: str = VOZ_LIVE_MODELO,
+        vision: bool = LIVE_VISION,
+        fps: float = LIVE_FPS,
+        ui=None,
+        chat=None,
+        historial=None,
+        imprimir: Callable[[str], None] = print,
+        cliente_factory: Callable[[], ClienteGeminiLive] | None = None,
+        reproductor_factory: Callable[[], ReproductorPCM24k] | None = None,
+        capturador_factory: Callable[[asyncio.AbstractEventLoop, asyncio.Queue], CapturadorPCM16k] | None = None,
+        capturar_fn: Callable[..., Fotograma] = capturar_pantalla,
+    ) -> None:
+        self.agente = agente
+        self.eventos = eventos
+        self.api_key = (api_key if api_key is not None else os.getenv("GEMINI_API_KEY", "")).strip()
+        self.modelo = (modelo or VOZ_LIVE_MODELO).strip()
+        self.vision = bool(vision)
+        self.fps = float(fps)
+        self.ui = ui or _SinBurbuja()
+        self.chat = chat or _SinChat()
+        self.historial = historial
+        self.imprimir = imprimir
+
+        self._cliente_factory = cliente_factory
+        self._reproductor_factory = reproductor_factory
+        self._capturador_factory = capturador_factory
+        self.capturar_fn = capturar_fn
+
+        self.escuchando: bool = True
+        self._retardo_refresco_vision: float = 0.35
+
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._salir: asyncio.Event | None = None
+        self._forzar_fotograma: asyncio.Event | None = None
+        self._cliente: ClienteGeminiLive | None = None
+        self._reproductor: ReproductorPCM24k | None = None
+        self._capturador: CapturadorPCM16k | None = None
+
+        self._ultimo_fotograma_enviado: Fotograma | None = None
+        self._marca_ultima_herramienta: float = 0.0
+        self._marca_ultimo_envio_vision: float = 0.0
+        self._ultimo_texto_usuario: str = ""
+        self._permiso_futuro: asyncio.Future | None = None
+        self._tareas_aux: set[asyncio.Task] = set()
+
+    def _guardar(self, rol: str, texto: str, via: str = "voz") -> None:
+        if self.historial and texto and texto.strip():
+            try:
+                self.historial.agregar(rol, texto.strip(), via)
+            except Exception as exc:
+                self.imprimir(f"{GRIS}  (no pude guardar en el historial: {exc}){FIN}")
+        self.chat.enviar(evento="nuevos")
+
+    def _registrar_tarea(self, tarea: asyncio.Task) -> None:
+        self._tareas_aux.add(tarea)
+        tarea.add_done_callback(self._tareas_aux.discard)
+
+    async def _solicitar_permiso(self, texto: str) -> bool:
+        self.imprimir(f"\n{AMARILLO}{NEGRITA}¿Autorizas esta acción?{FIN}\n{AMARILLO}{texto}{FIN}")
+        self.ui.mostrar("permiso", texto=texto, pista="Confirma en el chat o escribe s/n")
+        if self.chat.abierta:
+            self.chat.enviar(evento="permiso", texto=texto)
+        assert self._loop is not None
+        self._permiso_futuro = self._loop.create_future()
+        try:
+            decision = bool(await self._permiso_futuro)
+        finally:
+            self._permiso_futuro = None
+        primera, _, resto = texto.strip().partition("\n")
+        detalle = " ".join(resto.split())[:200] or primera
+        registrar("confirmacion", autorizado=decision, accion=primera[:120], via="live")
+        self._guardar("aviso", f"{'Autorizaste' if decision else 'No autorizaste'}: {detalle}", via="voz")
+        if self.escuchando:
+            self.ui.mostrar("escuchando", pista="Modo Live activo · Alt+Espacio pausa")
+        return decision
+
+    def _confirmar_desde_hilo(self, texto: str) -> bool:
+        if self._loop is None or self._loop.is_closed():
+            return False
+        futuro = asyncio.run_coroutine_threadsafe(self._solicitar_permiso(texto), self._loop)
+        try:
+            return bool(futuro.result(timeout=120))
+        except Exception:
+            return False
+
+    async def _programar_refresco_vision(self, retardo: float) -> None:
+        try:
+            await asyncio.sleep(retardo)
+            if self._salir is not None and not self._salir.is_set() and self._forzar_fotograma is not None:
+                self._forzar_fotograma.set()
+        except asyncio.CancelledError:
+            return
+
+    async def _ejecutar_herramienta(self, call_id: str, nombre: str, args: dict) -> None:
+        assert self._cliente is not None
+        self._marca_ultima_herramienta = time.monotonic()
+        if nombre in _HERRAMIENTAS_GUI:
+            FRENO.armar()
+
+        h = REGISTRO.get(nombre)
+        if not h:
+            err = f"La herramienta «{nombre}» no existe. Disponibles: {', '.join(REGISTRO)}"
+            await self._cliente.enviar_resultado_herramienta(call_id, nombre, err, es_error=True)
+            return
+
+        resumen_args = ", ".join(f"{k}={str(v)[:70]!r}" for k, v in (args or {}).items())
+        if hasattr(self.agente, "avisar") and callable(self.agente.avisar):
+            try:
+                self.agente.avisar(nombre, resumen_args)
+            except Exception:
+                pass
+        self.ui.mostrar("pensando", texto=f"Ejecutando {nombre}…")
+
+        ctx_live = Contexto(confirmar=self._confirmar_desde_hilo)
+        es_error = False
+        try:
+            res = await asyncio.to_thread(h.funcion, ctx_live, **(args or {}))
+        except AccionAbortada as exc:
+            es_error = True
+            res = str(exc)
+            if self._reproductor is not None:
+                self._reproductor.vaciar()
+        except TypeError as exc:
+            es_error = True
+            res = f"Argumentos incorrectos para {nombre}: {exc}"
+        except Exception as exc:
+            es_error = True
+            res = f"Error interno en {nombre}: {type(exc).__name__}: {exc}"
+
+        if isinstance(res, dict) and "_imagen_jpeg" in res:
+            img_bytes = res.get("_imagen_jpeg")
+            if isinstance(img_bytes, (bytes, bytearray)) and img_bytes:
+                await self._cliente.enviar_fotograma(bytes(img_bytes))
+                self._marca_ultimo_envio_vision = time.monotonic()
+            salida = str(res.get("texto", ""))
+        else:
+            salida = str(res)
+
+        registrar("herramienta", nombre=nombre, args=args, resultado=salida[:300], via="live")
+        await self._cliente.enviar_resultado_herramienta(
+            call_id,
+            nombre,
+            _recortar(salida),
+            es_error=es_error,
+        )
+        self._marca_ultima_herramienta = time.monotonic()
+
+        if nombre in _HERRAMIENTAS_REFRESCO_VISION and self.vision:
+            self._registrar_tarea(asyncio.create_task(self._programar_refresco_vision(self._retardo_refresco_vision)))
+
+    async def _atender_por_agente(self, texto: str, via: str) -> None:
+        self.chat.enviar(evento="estado", valor="pensando")
+        if via != "chat":
+            self.ui.mostrar("pensando", usuario=texto)
+        try:
+            respuesta = await asyncio.to_thread(self.agente.turno, texto)
+        except ErrorLLM as exc:
+            respuesta = f"No pude responder por texto: {exc}"
+            self.imprimir(f"{ROJO}{exc}{FIN}")
+        except Exception as exc:
+            respuesta = f"Error atendiendo el mensaje: {exc}"
+            self.imprimir(f"{ROJO}{exc}{FIN}")
+        self.imprimir(f"\n{NEGRITA}{NOMBRE}{FIN} > {respuesta}")
+        self._guardar("asistente", respuesta, via=via)
+        self.chat.enviar(evento="estado", valor="escuchando" if self.escuchando else "libre")
+        if via != "chat":
+            self.ui.mostrar("respuesta", usuario=texto, texto=respuesta)
+
+    async def _manejar_evento_ui(self, tipo: str, dato) -> None:
+        assert self._salir is not None
+        if tipo == "salir" or (tipo in ("texto", "chat") and str(dato or "").strip() in ("/salir", "/exit", "/q")):
+            if self._permiso_futuro is not None and not self._permiso_futuro.done():
+                self._permiso_futuro.set_result(False)
+            self._salir.set()
+            return
+
+        if tipo == "permiso":
+            if self._permiso_futuro is not None and not self._permiso_futuro.done():
+                self._permiso_futuro.set_result(bool(dato))
+            return
+
+        if tipo == "chat_cerrado":
+            if self._permiso_futuro is not None and not self._permiso_futuro.done():
+                self._permiso_futuro.set_result(False)
+            return
+
+        if tipo == "abrir_chat":
+            if not self.chat.abrir():
+                self.ui.mostrar("aviso", texto="No pude abrir el chat. El motivo está en el registro.")
+                self.ui.ocultar(5)
+            return
+
+        if tipo == "voz":
+            self.escuchando = not self.escuchando
+            if not self.escuchando:
+                if self._reproductor is not None:
+                    self._reproductor.vaciar()
+                self.imprimir(f"{GRIS}  Modo Live en pausa (Alt+Espacio para reanudar){FIN}")
+                self.ui.mostrar("aviso", texto="Modo Live en pausa")
+                self.ui.ocultar(2)
+                self.chat.enviar(evento="estado", valor="libre")
+            else:
+                self.imprimir(f"{GRIS}  Modo Live activo · escuchando…{FIN}")
+                self.ui.mostrar("escuchando", pista="Modo Live activo · Alt+Espacio pausa")
+                self.chat.enviar(evento="estado", valor="escuchando")
+            return
+
+        if tipo in ("chat", "texto"):
+            texto = str(dato or "").strip()
+            if not texto:
+                return
+            if self._permiso_futuro is not None and not self._permiso_futuro.done():
+                decision = interpretar_confirmacion(texto)
+                if decision is not None:
+                    self.chat.enviar(evento="permiso_fin")
+                    self._permiso_futuro.set_result(bool(decision))
+                    return
+
+            via = "chat" if tipo == "chat" else "terminal"
+            self._guardar("usuario", texto, via=via)
+            if self._reproductor is not None:
+                self._reproductor.vaciar()
+            assert self._cliente is not None
+            enviado = await self._cliente.enviar_texto(texto, inmediato=True)
+            if enviado:
+                self._ultimo_texto_usuario = texto
+                self.chat.enviar(evento="estado", valor="pensando")
+                if tipo != "chat":
+                    self.ui.mostrar("pensando", usuario=texto)
+            else:
+                self._registrar_tarea(asyncio.create_task(self._atender_por_agente(texto, via)))
+
+    async def _bucle_eventos_ui(self) -> None:
+        assert self._loop is not None and self._salir is not None
+        cola_ev: asyncio.Queue = asyncio.Queue()
+
+        def puente() -> None:
+            while True:
+                tipo, dato = self.eventos.esperar()
+                if tipo == "_fin_live":
+                    return
+                try:
+                    self._loop.call_soon_threadsafe(cola_ev.put_nowait, (tipo, dato))
+                except RuntimeError:
+                    return
+                if tipo == "salir":
+                    return
+
+        hilo = threading.Thread(target=puente, name="apolo-live-eventos", daemon=True)
+        hilo.start()
+
+        try:
+            while not self._salir.is_set():
+                espera_ev = asyncio.create_task(cola_ev.get())
+                espera_fin = asyncio.create_task(self._salir.wait())
+                hechas, pendientes = await asyncio.wait(
+                    {espera_ev, espera_fin},
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                for p in pendientes:
+                    p.cancel()
+                if espera_ev in hechas:
+                    tipo, dato = espera_ev.result()
+                    await self._manejar_evento_ui(tipo, dato)
+        except asyncio.CancelledError:
+            return
+
+    async def _bucle_audio_entrada(self, cola_audio: asyncio.Queue) -> None:
+        assert self._salir is not None and self._cliente is not None
+        try:
+            while not self._salir.is_set():
+                espera_pcm = asyncio.create_task(cola_audio.get())
+                espera_fin = asyncio.create_task(self._salir.wait())
+                hechas, pendientes = await asyncio.wait(
+                    {espera_pcm, espera_fin},
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                for p in pendientes:
+                    p.cancel()
+                if espera_pcm in hechas:
+                    pcm = espera_pcm.result()
+                    if self.escuchando and pcm:
+                        await self._cliente.enviar_audio(pcm)
+        except asyncio.CancelledError:
+            return
+
+    async def _bucle_vision(self) -> None:
+        assert self._salir is not None and self._forzar_fotograma is not None and self._cliente is not None
+        intervalo = 1.0 / max(0.2, self.fps)
+        try:
+            while not self._salir.is_set():
+                forzado = self._forzar_fotograma.is_set()
+                if forzado:
+                    self._forzar_fotograma.clear()
+                activo = self.escuchando or ((time.monotonic() - self._marca_ultima_herramienta) <= 4.0)
+                if activo or forzado:
+                    try:
+                        actual = await asyncio.to_thread(
+                            self.capturar_fn,
+                            max_lado=PANTALLA_MAX_LADO,
+                            calidad=65,
+                            max_bytes=MAX_JPEG_LIVE,
+                        )
+                    except Exception:
+                        actual = None
+
+                    if actual is not None:
+                        ahora = time.monotonic()
+                        cambio = diferencia(self._ultimo_fotograma_enviado, actual)
+                        keepalive_vencido = (
+                            self._ultimo_fotograma_enviado is not None
+                            and (ahora - self._marca_ultimo_envio_vision) >= 45.0
+                        )
+                        if (
+                            forzado
+                            or self._ultimo_fotograma_enviado is None
+                            or cambio >= UMBRAL_CAMBIO_FRAME
+                            or keepalive_vencido
+                        ):
+                            await self._cliente.enviar_fotograma(actual.jpeg)
+                            self._ultimo_fotograma_enviado = actual
+                            self._marca_ultimo_envio_vision = ahora
+                            _herr_pantalla.ULTIMO_FOTOGRAMA = actual
+
+                espera_forzado = asyncio.create_task(self._forzar_fotograma.wait())
+                espera_fin = asyncio.create_task(self._salir.wait())
+                _hechas, pendientes = await asyncio.wait(
+                    {espera_forzado, espera_fin},
+                    timeout=intervalo,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                for p in pendientes:
+                    p.cancel()
+        except asyncio.CancelledError:
+            return
+
+    async def _bucle_live(self) -> None:
+        assert self._salir is not None and self._cliente is not None and self._reproductor is not None
+        try:
+            async for ev in self._cliente.eventos():
+                if self._salir.is_set():
+                    break
+                if ev.tipo == "audio":
+                    self._reproductor.encolar(ev.audio)
+                elif ev.tipo == "interrumpido":
+                    self._reproductor.vaciar()
+                    if self.escuchando:
+                        self.ui.mostrar("escuchando", pista="Modo Live activo · Alt+Espacio pausa")
+                elif ev.tipo == "transcripcion_usuario":
+                    self._ultimo_texto_usuario = ev.texto
+                    if ev.final:
+                        self.imprimir(f"{VERDE}tú (live) > {FIN}{ev.texto}")
+                        self._guardar("usuario", ev.texto, via="voz")
+                        self.ui.mostrar("pensando", usuario=ev.texto)
+                    else:
+                        self.ui.mostrar("escuchando", usuario=ev.texto)
+                elif ev.tipo == "transcripcion_modelo":
+                    if ev.final:
+                        self.imprimir(f"\n{NEGRITA}{NOMBRE}{FIN} {GRIS}[live]{FIN} > {ev.texto}")
+                        self._guardar("asistente", ev.texto, via="voz")
+                    self.ui.mostrar("respuesta", usuario=self._ultimo_texto_usuario, texto=ev.texto)
+                elif ev.tipo == "turno_completo":
+                    self.chat.enviar(evento="estado", valor="escuchando" if self.escuchando else "libre")
+                    if self.escuchando:
+                        self.ui.mostrar("escuchando", pista="Modo Live activo · Alt+Espacio pausa")
+                elif ev.tipo == "herramienta":
+                    self._registrar_tarea(
+                        asyncio.create_task(self._ejecutar_herramienta(ev.call_id, ev.nombre, ev.args))
+                    )
+                elif ev.tipo == "error":
+                    self.imprimir(f"{ROJO}  Error Live: {ev.texto}{FIN}")
+                    self.ui.mostrar("aviso", texto=ev.texto)
+                    self._guardar("aviso", ev.texto, via="voz")
+                elif ev.tipo == "cerrado":
+                    self._salir.set()
+                    break
+        except asyncio.CancelledError:
+            return
+
+    async def ejecutar_async(self) -> int:
+        """Arranca la sesión Live y coordina audio, visión, eventos de UI y servidor."""
+        if not self.api_key:
+            aviso = "Falta GEMINI_API_KEY para iniciar el modo Live."
+            self.imprimir(f"{ROJO}{aviso}{FIN}")
+            self.ui.mostrar("aviso", texto=aviso)
+            return 1
+
+        self._loop = asyncio.get_running_loop()
+        self._salir = asyncio.Event()
+        self._forzar_fotograma = asyncio.Event()
+        self._ultimo_fotograma_enviado = None
+        self._marca_ultima_herramienta = 0.0
+        self._marca_ultimo_envio_vision = 0.0
+        self._tareas_aux.clear()
+
+        cola_audio: asyncio.Queue[bytes] = asyncio.Queue(maxsize=32)
+        self._cliente = (
+            self._cliente_factory()
+            if self._cliente_factory is not None
+            else ClienteGeminiLive(self.api_key, modelo=self.modelo)
+        )
+        self._reproductor = (
+            self._reproductor_factory()
+            if self._reproductor_factory is not None
+            else ReproductorPCM24k(imprimir=self.imprimir)
+        )
+        self._capturador = (
+            self._capturador_factory(self._loop, cola_audio)
+            if self._capturador_factory is not None
+            else CapturadorPCM16k(self._loop, cola_audio)
+        )
+
+        tareas: list[asyncio.Task] = []
+        try:
+            prompt_live = instrucciones(modo_voz=True) + _INSTRUCCION_LIVE
+            await self._cliente.conectar(prompt_live, esquemas())
+            try:
+                self._capturador.iniciar()
+            except ErrorSinMicrofono as exc:
+                self.imprimir(f"{GRIS}  ({exc}){FIN}")
+                self.ui.mostrar("aviso", texto="Sin micrófono: puedes escribirme por el chat.")
+                self.chat.abrir()
+
+            self.escuchando = True
+            self.ui.mostrar("escuchando", pista="Modo Live activo · Alt+Espacio pausa")
+            self.chat.enviar(evento="estado", valor="escuchando")
+            self.imprimir(
+                f"{GRIS}Modo Live activo ({self.modelo}) · Alt+Espacio pausa · "
+                f"Alt+Shift+Espacio chat · Esc x2 parada de emergencia{FIN}"
+            )
+
+            tareas.append(asyncio.create_task(self._bucle_eventos_ui()))
+            tareas.append(asyncio.create_task(self._bucle_audio_entrada(cola_audio)))
+            if self.vision:
+                tareas.append(asyncio.create_task(self._bucle_vision()))
+            tareas.append(asyncio.create_task(self._bucle_live()))
+
+            await self._salir.wait()
+            return 0
+        except ErrorVoz as exc:
+            self.imprimir(f"{ROJO}No se pudo mantener el modo Live: {exc}{FIN}")
+            self.ui.mostrar("aviso", texto=str(exc))
+            return 1
+        finally:
+            if self._salir is not None:
+                self._salir.set()
+            if self._permiso_futuro is not None and not self._permiso_futuro.done():
+                self._permiso_futuro.set_result(False)
+            self.eventos.poner("_fin_live")
+
+            todas = tareas + list(self._tareas_aux)
+            for t in todas:
+                if not t.done():
+                    t.cancel()
+            if todas:
+                await asyncio.gather(*todas, return_exceptions=True)
+
+            if self._capturador is not None:
+                self._capturador.cerrar()
+            if self._reproductor is not None:
+                self._reproductor.cerrar()
+            if self._cliente is not None:
+                await self._cliente.cerrar()
+            self.ui.cerrar()
+            self.chat.cerrar()
+
+    def ejecutar(self) -> int:
+        """Punto de entrada síncrono del modo Live."""
+        try:
+            return asyncio.run(self.ejecutar_async())
+        except KeyboardInterrupt:
+            self.imprimir("")
+            return 0
