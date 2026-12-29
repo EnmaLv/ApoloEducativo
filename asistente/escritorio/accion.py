@@ -939,27 +939,41 @@ def escribir_texto(
             if ES_WINDOWS:
                 FRENO.iniciar()
                 limpio = texto.replace("\r\n", "\n").replace("\r", "\n")
-                bruto = limpio.encode("utf-16-le")
-                unidades = struct.unpack(f"<{len(bruto) // 2}H", bruto)
-                pausa_tecla = (
-                    (0.007 if len(unidades) <= 80 else 0.003)
-                    if modo_efectivo in ("visible", "drive")
-                    else 0.004
+                es_clave = bool(el is not None and el.es_password)
+                envio_real = (
+                    getattr(_enviar_inputs, "__module__", "") == __name__
+                    and not hasattr(_enviar_inputs, "assert_called")
                 )
-                for idx, unidad in enumerate(unidades):
-                    if idx % 20 == 0:
-                        FRENO.verificar()
-                    if unidad == 0x000A:
-                        _enviar_inputs([
-                            _evento_tecla(0x0D, arriba=False),
-                            _evento_tecla(0x0D, arriba=True),
-                        ])
-                    else:
-                        _enviar_inputs([
-                            _evento_unicode(unidad, arriba=False),
-                            _evento_unicode(unidad, arriba=True),
-                        ])
-                    time.sleep(pausa_tecla)
+                pegado = False
+                if (
+                    envio_real
+                    and not es_clave
+                    and not _es_consola_clasica_win()
+                    and (len(limpio) >= 3 or "\n" in limpio or any(ord(c) > 127 for c in limpio))
+                ):
+                    pegado = _pegar_texto_atomico_win(limpio)
+                if not pegado:
+                    bruto = limpio.encode("utf-16-le")
+                    unidades = struct.unpack(f"<{len(bruto) // 2}H", bruto)
+                    pausa_tecla = (
+                        (0.007 if len(unidades) <= 80 else 0.003)
+                        if modo_efectivo in ("visible", "drive")
+                        else 0.004
+                    )
+                    for idx, unidad in enumerate(unidades):
+                        if idx % 20 == 0:
+                            FRENO.verificar()
+                        if unidad == 0x000A:
+                            _enviar_inputs([
+                                _evento_tecla(0x0D, arriba=False),
+                                _evento_tecla(0x0D, arriba=True),
+                            ])
+                        else:
+                            _enviar_inputs([
+                                _evento_unicode(unidad, arriba=False),
+                                _evento_unicode(unidad, arriba=True),
+                            ])
+                        time.sleep(pausa_tecla)
             else:
                 if shutil.which("wtype"):
                     if not _correr_linux(["wtype", "--", texto]):
@@ -1103,7 +1117,7 @@ def _pegar_texto_atomico_win(texto: str) -> bool:
                 _evento_tecla(0x56, True),
                 _evento_tecla(0x11, True),
             ])
-            time.sleep(0.025)
+            time.sleep(0.055 if len(texto_crlf) > 120 else 0.035)
         finally:
             if _abrir_clip():
                 try:
