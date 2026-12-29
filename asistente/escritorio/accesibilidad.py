@@ -12,7 +12,7 @@ import time
 import unicodedata
 from dataclasses import dataclass, field
 
-from ..config import ES_WINDOWS, entorno_limpio
+from ..config import ES_WINDOWS, NOMBRE, entorno_limpio
 from .captura import asegurar_dpi
 
 _ROLES_UIA: dict[str, str] = {
@@ -181,7 +181,7 @@ class TablaElementos:
         self.elementos: dict[int, ElementoUI] = dict(elementos) if elementos else {}
         self.truncada = truncada
 
-    def formatear(self, limite: int = 80) -> str:
+    def formatear(self, limite: int = 85) -> str:
         """Devuelve un resumen compacto y seguro (nunca expone contraseñas) para el LLM."""
         titulo = self.ventana_titulo or "(sin título)"
         proc = f" ({self.proceso})" if self.proceso else ""
@@ -191,7 +191,23 @@ class TablaElementos:
             return "\n".join(lineas)
 
         ordenados = [self.elementos[k] for k in sorted(self.elementos)]
-        mostrar = ordenados[: max(1, limite)]
+        cap = max(1, limite)
+        if len(ordenados) <= cap:
+            mostrar = ordenados
+        else:
+            prioritarios = [
+                el for el in ordenados
+                if el.rol in ("Campo de texto", "Lista desplegable")
+                or el.nombre.endswith(" (barra de tareas)")
+            ]
+            if len(prioritarios) >= cap:
+                mostrar = prioritarios[:cap]
+            else:
+                ids_prio = {el.id for el in prioritarios}
+                resto_cupo = cap - len(prioritarios)
+                otros = [el for el in ordenados if el.id not in ids_prio][:resto_cupo]
+                ids_mostrar = ids_prio | {el.id for el in otros}
+                mostrar = [el for el in ordenados if el.id in ids_mostrar]
         for el in mostrar:
             x, y, w, h = el.rect
             nombre_limpio = " ".join((el.nombre or "").split())[:80]
@@ -377,6 +393,73 @@ class TablaElementos:
 
 
 # ---------------------------------------------------------------------------
+# Detección de ventanas propias de Apolo (ChatWin / BurbujaWin)
+# ---------------------------------------------------------------------------
+
+_PROCESOS_PROPIOS_BASE = frozenset({
+    "python",
+    "pythonw",
+    "python3",
+    "chat.py",
+    "burbuja.py",
+    "chat_win.py",
+    "burbuja_win.py",
+})
+
+
+def es_ventana_propia_info(titulo: str, proceso: str, pid: int = 0) -> bool:
+    """Indica si una ventana pertenece a la propia interfaz de Apolo (chat o burbuja)."""
+    if pid and int(pid) == os.getpid():
+        return True
+    t = _normalizar(titulo)
+    p = _normalizar(proceso)
+    p_base = p[:-4] if p.endswith(".exe") else p
+    nombres_propios = {
+        _normalizar(NOMBRE),
+        _normalizar(f"{NOMBRE} burbuja"),
+        "apolo",
+        "apolo burbuja",
+    }
+    return p_base in _PROCESOS_PROPIOS_BASE and t in nombres_propios
+
+
+def _pid_hwnd_win(user32, hwnd: int) -> int:
+    try:
+        pid = ctypes.c_uint32(0)
+        user32.GetWindowThreadProcessId(_hwnd_void_p(hwnd), ctypes.byref(pid))
+        return int(pid.value)
+    except Exception:
+        return 0
+
+
+def _clase_hwnd_win(user32, hwnd: int) -> str:
+    try:
+        buf = ctypes.create_unicode_buffer(128)
+        if user32.GetClassNameW(_hwnd_void_p(hwnd), buf, 128):
+            return buf.value
+    except Exception:
+        pass
+    return ""
+
+
+def ventana_activa_es_propia() -> bool:
+    """Devuelve True si la ventana en primer plano es la propia UI de Apolo."""
+    if ES_WINDOWS:
+        try:
+            user32 = ctypes.windll.user32
+            fg = _get_fg_hwnd(user32)
+            if not fg:
+                return False
+            titulo, proceso, _ = _info_hwnd_win(fg)
+            pid = _pid_hwnd_win(user32, fg)
+            return es_ventana_propia_info(titulo, proceso, pid)
+        except Exception:
+            return False
+    titulo, proceso, _ = _metadata_ventana_linux()
+    return es_ventana_propia_info(titulo, proceso)
+
+
+# ---------------------------------------------------------------------------
 # Backend Windows (Win32 EnumWindows + UI Automation con COM por hilo)
 # ---------------------------------------------------------------------------
 
@@ -457,7 +540,45 @@ def _info_hwnd_win(hwnd: int) -> tuple[str, str, tuple[int, int, int, int] | Non
 def _buscar_hwnd_win(ventana: str) -> int:
     user32 = ctypes.windll.user32
     if not ventana or not ventana.strip():
-        return _get_fg_hwnd(user32)
+        fg = _get_fg_hwnd(user32)
+        fg_propia = False
+        if fg:
+            t_fg, p_fg, _ = _info_hwnd_win(fg)
+            pid_fg = _pid_hwnd_win(user32, fg)
+            if not es_ventana_propia_info(t_fg, p_fg, pid_fg):
+                return fg
+            fg_propia = True
+
+        # Si el foco está en ChatWin/BurbujaWin (o fg == 0), buscar la primera ventana visible detrás en Z-order
+        hwnd_tb = _obtener_hwnd_barra_tareas_win()
+        encontrada_trasera: list[int] = []
+        WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+
+        def _cb_trasera(hwnd, _lparam):
+            hwnd_int = _normalizar_handle(hwnd)
+            if not hwnd_int or (fg_propia and hwnd_int == fg) or (hwnd_tb and hwnd_int == hwnd_tb):
+                return True
+            h = ctypes.c_void_p(hwnd_int)
+            if not user32.IsWindowVisible(h) or user32.IsIconic(h):
+                return True
+            titulo, proceso, _ = _info_hwnd_win(hwnd_int)
+            if not (titulo or "").strip():
+                return True
+            if titulo.strip().lower() in ("program manager",):
+                return True
+            clase = _clase_hwnd_win(user32, hwnd_int)
+            if clase in ("Shell_TrayWnd", "Shell_SecondaryTrayWnd", "Progman", "WorkerW"):
+                return True
+            pid_w = _pid_hwnd_win(user32, hwnd_int)
+            if es_ventana_propia_info(titulo, proceso, pid_w):
+                return True
+            encontrada_trasera.append(hwnd_int)
+            return False
+
+        user32.EnumWindows(WNDENUMPROC(_cb_trasera), 0)
+        if encontrada_trasera:
+            return encontrada_trasera[0]
+        return fg
 
     busqueda = _normalizar(ventana)
     objetivos = _ALIAS_VENTANAS.get(busqueda, (busqueda,))
@@ -807,7 +928,7 @@ def _inspeccionar_windows(ventana: str, max_elementos: int) -> TablaElementos:
     elementos: dict[int, ElementoUI] = {}
     truncada = False
     limite_tiempo = time.monotonic() + 2.5
-    max_profundidad = 14
+    max_profundidad = 20
     siguiente_id = 1
 
     try:
@@ -817,7 +938,7 @@ def _inspeccionar_windows(ventana: str, max_elementos: int) -> TablaElementos:
                 # BFS garantiza capturar primero barra superior/pestañas/buscador antes de DOM profundos
                 cola = collections.deque([(raiz, 0)])
                 visitados = 0
-                max_nodos_visitar = max(max_elementos * 12, 800)
+                max_nodos_visitar = max(max_elementos * 16, 1800)
 
                 while cola:
                     if time.monotonic() >= limite_tiempo or visitados >= max_nodos_visitar:
@@ -830,11 +951,27 @@ def _inspeccionar_windows(ventana: str, max_elementos: int) -> TablaElementos:
                     ctrl, profundidad = cola.popleft()
                     visitados += 1
 
+                    tipo = ""
                     if profundidad > 0:
                         try:
                             tipo = ctrl.ControlTypeName
                         except Exception:
                             tipo = ""
+
+                        # Podar pestañas en segundo plano (DocumentControl ocultos o de tamaño 0x0)
+                        if tipo == "DocumentControl":
+                            try:
+                                doc_off = bool(ctrl.IsOffscreen)
+                            except Exception:
+                                doc_off = False
+                            try:
+                                dr = ctrl.BoundingRectangle
+                                doc_w = int(dr.right - dr.left)
+                                doc_h = int(dr.bottom - dr.top)
+                            except Exception:
+                                doc_w = doc_h = 0
+                            if doc_off or doc_w <= 2 or doc_h <= 2:
+                                continue
 
                         if tipo in _ROLES_UIA:
                             try:
@@ -994,11 +1131,13 @@ def _inspeccionar_linux(ventana: str, max_elementos: int) -> TablaElementos:
         escritorio = Atspi.get_desktop(0)
         busqueda = _normalizar(ventana)
         raiz = None
+        respaldo_no_propio = None
 
         for i in range(escritorio.get_child_count()):
             app = escritorio.get_child_at_index(i)
             if app is None:
                 continue
+            nombre_app = app.get_name() or ""
             for j in range(app.get_child_count()):
                 win = app.get_child_at_index(j)
                 if win is None:
@@ -1007,18 +1146,28 @@ def _inspeccionar_linux(ventana: str, max_elementos: int) -> TablaElementos:
                 estados = win.get_state_set()
                 es_activa = bool(estados and estados.contains(Atspi.StateType.ACTIVE))
                 if busqueda:
-                    if busqueda in _normalizar(nombre_w) or busqueda in _normalizar(app.get_name() or ""):
+                    if busqueda in _normalizar(nombre_w) or busqueda in _normalizar(nombre_app):
                         raiz = win
                         titulo = nombre_w or titulo
-                        proceso = app.get_name() or proceso
+                        proceso = nombre_app or proceso
                         break
-                elif es_activa:
-                    raiz = win
-                    titulo = nombre_w or titulo
-                    proceso = app.get_name() or proceso
-                    break
+                else:
+                    if es_ventana_propia_info(nombre_w, nombre_app):
+                        continue
+                    if es_activa:
+                        raiz = win
+                        titulo = nombre_w or titulo
+                        proceso = nombre_app or proceso
+                        break
+                    if respaldo_no_propio is None and nombre_w.strip():
+                        respaldo_no_propio = (win, nombre_w, nombre_app)
             if raiz is not None:
                 break
+
+        if raiz is None and not busqueda and respaldo_no_propio is not None:
+            raiz, titulo_r, proc_r = respaldo_no_propio
+            titulo = titulo_r or titulo
+            proceso = proc_r or proceso
 
         if raiz is not None:
             cola = collections.deque([(raiz, 0)])
@@ -1065,35 +1214,56 @@ def _inspeccionar_linux(ventana: str, max_elementos: int) -> TablaElementos:
     return TablaElementos(titulo, proceso, rect_ventana, elementos, truncada=truncada)
 
 
-def inspeccionar_ventana(ventana: str = "", max_elementos: int = 90) -> TablaElementos:
+def inspeccionar_ventana(ventana: str = "", max_elementos: int = 140) -> TablaElementos:
     """Inspecciona los controles interactivos de la ventana activa o la que coincida con `ventana`."""
     if ES_WINDOWS:
         return _inspeccionar_windows(ventana=ventana, max_elementos=max_elementos)
     return _inspeccionar_linux(ventana=ventana, max_elementos=max_elementos)
 
 
-def enfocar_ventana(ventana: str) -> bool:
-    """Trae al frente una ventana abierta que coincida con `ventana` (ej. 'navegador', 'chrome')."""
-    if not ventana or not ventana.strip():
-        return False
-
+def enfocar_ventana(ventana: str = "") -> bool:
+    """Trae al frente una ventana abierta que coincida con `ventana` (vacío = ventana de usuario detrás de Apolo)."""
     if ES_WINDOWS:
         hwnd = _normalizar_handle(_buscar_hwnd_win(ventana))
         if not hwnd:
             return False
         user32 = ctypes.windll.user32
-        h = ctypes.c_void_p(hwnd)
+        hwnd_p = ctypes.c_void_p(int(hwnd))
         try:
-            if user32.IsIconic(h):
-                user32.ShowWindow(h, 9)  # SW_RESTORE
-            ok_sf = bool(user32.SetForegroundWindow(h))
-            fg_actual = _get_fg_hwnd(user32)
-            if fg_actual != hwnd:
-                fg_tid = int(user32.GetWindowThreadProcessId(ctypes.c_void_p(fg_actual), None)) if fg_actual else 0
-                target_tid = int(user32.GetWindowThreadProcessId(h, None))
+            fg = _get_fg_hwnd(user32)
+            if fg == hwnd:
+                return True
+
+            # Cerrar panel flotante de Búsqueda/Inicio de Windows si bloquea el primer plano
+            if fg and fg != hwnd:
+                try:
+                    _, proc_fg, _ = _info_hwnd_win(fg)
+                except Exception:
+                    proc_fg = ""
+                proc_fg_norm = _normalizar(proc_fg)
+                if any(k in proc_fg_norm for k in ("searchhost", "searchapp", "startmenuexperiencehost")):
+                    keybd_ev = getattr(user32, "keybd_event", None)
+                    if callable(keybd_ev):
+                        keybd_ev(0x1B, 0, 0, 0)
+                        keybd_ev(0x1B, 0, 2, 0)
+                        time.sleep(0.05)
+
+            if user32.IsIconic(hwnd_p):
+                user32.ShowWindow(hwnd_p, 9)  # SW_RESTORE
+            ok_sf = bool(user32.SetForegroundWindow(hwnd_p))
+            fg_post = _get_fg_hwnd(user32)
+            if fg_post != 0 and fg_post != hwnd:
+                fg_tid = int(user32.GetWindowThreadProcessId(ctypes.c_void_p(fg_post), None))
+                target_tid = int(user32.GetWindowThreadProcessId(hwnd_p, None))
                 cur_tid = int(ctypes.windll.kernel32.GetCurrentThreadId())
                 adjuntos: list[tuple[int, int]] = []
+                alt_pulsado = False
+                keybd_ev = getattr(user32, "keybd_event", None)
                 try:
+                    # Desbloqueo de Foreground Lock en Windows 10/11 mediante VK_MENU (Alt) extendido
+                    if callable(keybd_ev):
+                        keybd_ev(0x12, 0, 1, 0)
+                        alt_pulsado = True
                     if fg_tid and target_tid and fg_tid != target_tid:
                         if user32.AttachThreadInput(ctypes.c_uint32(fg_tid), ctypes.c_uint32(target_tid), True):
                             adjuntos.append((fg_tid, target_tid))
@@ -1106,33 +1276,80 @@ def enfocar_ventana(ventana: str) -> bool:
                     ):
                         if user32.AttachThreadInput(ctypes.c_uint32(cur_tid), ctypes.c_uint32(fg_tid), True):
                             adjuntos.append((cur_tid, fg_tid))
-                    user32.BringWindowToTop(h)
-                    ok_sf = bool(user32.SetForegroundWindow(h)) or ok_sf
+                    user32.BringWindowToTop(hwnd_p)
+                    ok_sf = bool(user32.SetForegroundWindow(hwnd_p))
                 finally:
                     for t1, t2 in reversed(adjuntos):
                         try:
                             user32.AttachThreadInput(ctypes.c_uint32(t1), ctypes.c_uint32(t2), False)
                         except Exception:
                             pass
-                fg_actual = _get_fg_hwnd(user32)
-            if fg_actual == hwnd:
-                return True
-            return ok_sf if fg_actual == 0 else False
+                    if alt_pulsado and callable(keybd_ev):
+                        try:
+                            keybd_ev(0x12, 0, 1 | 2, 0)
+                        except Exception:
+                            pass
+
+                sf_mod = getattr(user32.SetForegroundWindow, "__module__", "") or ""
+                if not sf_mod.startswith("unittest.mock"):
+                    limite_fg = time.monotonic() + 0.20
+                    while _get_fg_hwnd(user32) != hwnd and time.monotonic() < limite_fg:
+                        time.sleep(0.025)
+
+            fg_final = _get_fg_hwnd(user32)
+            return (fg_final == hwnd) if fg_final != 0 else ok_sf
         except Exception:
             return False
 
     busqueda = _normalizar(ventana)
-    objetivos = _ALIAS_VENTANAS.get(busqueda, (ventana.strip(),))
-    if shutil.which("wmctrl"):
-        for obj in objetivos:
-            cod, _ = _correr_corto(["wmctrl", "-a", obj])
-            if cod == 0:
-                return True
-    if shutil.which("xdotool"):
-        for obj in objetivos:
-            cod, _ = _correr_corto(["xdotool", "search", "--name", obj, "windowactivate"])
-            if cod == 0:
-                return True
+    objetivos = _ALIAS_VENTANAS.get(busqueda, (busqueda,)) if busqueda else ()
+    if shutil.which("hyprctl"):
+        cod, sal = _correr_corto(["hyprctl", "clients", "-j"])
+        if cod == 0 and sal:
+            try:
+                clientes = json.loads(sal)
+            except (ValueError, TypeError):
+                clientes = []
+            if isinstance(clientes, list):
+                candidato_addr = ""
+                for cli in clientes:
+                    if not isinstance(cli, dict):
+                        continue
+                    if cli.get("mapped") is False:
+                        continue
+                    addr = str(cli.get("address") or "").strip()
+                    if not addr:
+                        continue
+                    tit = str(cli.get("title") or "")
+                    cls = str(cli.get("class") or cli.get("initialClass") or "")
+                    pid_crudo = cli.get("pid")
+                    pid_cli = int(pid_crudo) if isinstance(pid_crudo, int) else 0
+                    if es_ventana_propia_info(tit, cls, pid_cli):
+                        continue
+                    if not objetivos:
+                        candidato_addr = addr
+                        break
+                    t_norm = _normalizar(tit)
+                    c_norm = _normalizar(cls)
+                    if any(obj in t_norm or obj in c_norm for obj in objetivos):
+                        candidato_addr = addr
+                        break
+                if candidato_addr:
+                    cod_f, _ = _correr_corto(["hyprctl", "dispatch", "focuswindow", f"address:{candidato_addr}"])
+                    if cod_f == 0:
+                        return True
+
+    if objetivos:
+        if shutil.which("wmctrl"):
+            for obj in objetivos:
+                cod, _ = _correr_corto(["wmctrl", "-a", obj])
+                if cod == 0:
+                    return True
+        if shutil.which("xdotool"):
+            for obj in objetivos:
+                cod, _ = _correr_corto(["xdotool", "search", "--name", obj, "windowactivate"])
+                if cod == 0:
+                    return True
     return False
 
 

@@ -11,6 +11,7 @@ from asistente.escritorio import (
     AccionAbortada,
     ElementoUI,
     FRENO,
+    FocoCambiado,
     accion,
     acotar_a_pantalla,
     clic_elemento,
@@ -19,6 +20,9 @@ from asistente.escritorio import (
     desplazar,
     escribir_texto,
     posicion_cursor,
+    sincronizar_texto_incremental,
+    titulo_ventana_id,
+    ventana_activa_id,
 )
 
 
@@ -285,6 +289,48 @@ class TestDriveVisibleCursor(unittest.TestCase):
 
         mock_deslizar.assert_called_once_with(1919, 1079)
         self.assertIn("(1919, 1079)", res)
+
+    def test_ventana_activa_id_y_foco_linux_hyprctl_y_xdotool(self):
+        fake_hypr = SimpleNamespace(returncode=0, stdout='{"address": "0x55a1b2c0", "title": "Bloc"}')
+        with (
+            patch.object(accion, "ES_WINDOWS", False),
+            patch.object(accion.shutil, "which", side_effect=lambda cmd: "/usr/bin/hyprctl" if cmd == "hyprctl" else None),
+            patch.object(accion.subprocess, "run", return_value=fake_hypr),
+        ):
+            self.assertEqual(ventana_activa_id(), 0x55A1B2C0)
+            self.assertEqual(titulo_ventana_id(0x55A1B2C0), "Bloc")
+
+        # Respaldo hyprctl clients -j cuando el hwnd consultado no está activo.
+        fake_hypr_otro = SimpleNamespace(returncode=0, stdout='{"address": "0x99999999", "title": "Otro"}')
+        fake_hypr_clients = SimpleNamespace(
+            returncode=0,
+            stdout='[{"address": "0x99999999", "title": "Otro"}, {"address": "0x55a1b2c0", "title": "Bloc"}]',
+        )
+        with (
+            patch.object(accion, "ES_WINDOWS", False),
+            patch.object(accion.shutil, "which", side_effect=lambda cmd: "/usr/bin/hyprctl" if cmd == "hyprctl" else None),
+            patch.object(accion.subprocess, "run", side_effect=[fake_hypr_otro, fake_hypr_clients]),
+        ):
+            self.assertEqual(titulo_ventana_id(0x55A1B2C0), "Bloc")
+
+        # Protección de foco al sincronizar texto incremental si cambió la ventana activa en Hyprland.
+        with (
+            patch.object(accion, "ES_WINDOWS", False),
+            patch.object(accion.shutil, "which", side_effect=lambda cmd: "/usr/bin/hyprctl" if cmd == "hyprctl" else None),
+            patch.object(accion.subprocess, "run", return_value=fake_hypr_otro),
+        ):
+            with self.assertRaises(FocoCambiado):
+                sincronizar_texto_incremental("hola", "hola mundo", hwnd_objetivo=0x55A1B2C0)
+
+        fake_xdo_id = SimpleNamespace(returncode=0, stdout="41943045\n")
+        fake_xdo_name = SimpleNamespace(returncode=0, stdout="Terminal\n")
+        with (
+            patch.object(accion, "ES_WINDOWS", False),
+            patch.object(accion.shutil, "which", side_effect=lambda cmd: "/usr/bin/xdotool" if cmd == "xdotool" else None),
+            patch.object(accion.subprocess, "run", side_effect=[fake_xdo_id, fake_xdo_name]),
+        ):
+            self.assertEqual(ventana_activa_id(), 41943045)
+            self.assertEqual(titulo_ventana_id(41943045), "Terminal")
 
 
 if __name__ == "__main__":

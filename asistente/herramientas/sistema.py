@@ -516,9 +516,24 @@ def _abrir_por_buscador_windows(nombre: str) -> str | None:
         except Exception:
             pass
 
+    panel_abierto = False
+
+    def _cerrar_panel() -> None:
+        nonlocal panel_abierto
+        if panel_abierto:
+            panel_abierto = False
+            try:
+                _act.presionar_combinacion("escape")
+                time.sleep(0.05)
+            except _act.AccionAbortada:
+                raise
+            except Exception:
+                pass
+
     try:
         _act.FRENO.verificar()
         _act.presionar_combinacion("win+s")
+        panel_abierto = True
 
         tabla_buscador = None
         limite = time.monotonic() + 0.65
@@ -534,6 +549,7 @@ def _abrir_por_buscador_windows(nombre: str) -> str | None:
                 break
 
         if tabla_buscador is None:
+            _cerrar_panel()
             return None
 
         campo = next(
@@ -608,26 +624,95 @@ def _abrir_por_buscador_windows(nombre: str) -> str | None:
             _act.FRENO.verificar()
             hwnd_antes = _hwnd_activo_win()
             _act.clic_elemento(mejor_el, modo="visible")
+            panel_abierto = False
             _esperar_ventana_nueva_win(hwnd_antes, timeout_s=0.7)
             registrar("abrir_aplicacion", app=limpio[:80], via="buscador_win")
             etiqueta_res = mejor_el.nombre.splitlines()[0][:80]
             return f"Abierto desde el buscador: {etiqueta_res}"
 
         if len(tabla_res.elementos) >= 2:
-            _act.presionar_combinacion("escape")
+            _cerrar_panel()
             return None
 
         if conocida_local:
             _act.FRENO.verificar()
             hwnd_antes = _hwnd_activo_win()
             _act.presionar_combinacion("enter")
+            panel_abierto = False
             _esperar_ventana_nueva_win(hwnd_antes, timeout_s=0.7)
             registrar("abrir_aplicacion", app=limpio[:80], via="buscador_win_enter")
             etiqueta = _APPS_NATIVAS_WIN[clave_nativa][0] if clave_nativa in _APPS_NATIVAS_WIN else limpio
             return f"Abierto desde el buscador: {etiqueta}"
 
-        _act.presionar_combinacion("escape")
+        _cerrar_panel()
         return None
+    except _act.AccionAbortada:
+        raise
+    except Exception:
+        _cerrar_panel()
+        return None
+
+
+_LANZADORES_LINUX: tuple[tuple[str, list[str]], ...] = (
+    ("rofi", ["rofi", "-show", "drun"]),
+    ("wofi", ["wofi", "--show", "drun"]),
+    ("fuzzel", ["fuzzel"]),
+    ("krunner", ["krunner"]),
+)
+
+
+def _puntaje_aplicacion(app: dict, busca: str) -> int:
+    campos = [app["id"].lower(), app["nombre"].lower(), app["nombre_es"].lower()]
+    if busca in campos or busca == Path(app["exec"].split()[0]).name.lower():
+        return 3
+    if any(busca in c for c in campos):
+        return 2
+    return 1 if busca in app["generico"].lower() else 0
+
+
+def _abrir_por_buscador_linux(nombre: str) -> str | None:
+    """Abre el lanzador visible de Linux (rofi/wofi/fuzzel/krunner), escribe el nombre y pulsa Enter."""
+    from ..escritorio import accion as _act
+
+    busca = (nombre or "").strip().lower()
+    if not busca:
+        return None
+    if not (shutil.which("wtype") or shutil.which("xdotool") or shutil.which("ydotool")):
+        return None
+
+    elegido = next(((n, cmd) for n, cmd in _LANZADORES_LINUX if shutil.which(n)), None)
+    if elegido is None:
+        return None
+    nombre_lanzador, cmd_lanzador = elegido
+
+    apps = _aplicaciones()
+    candidatas = sorted(
+        (a for a in apps if _puntaje_aplicacion(a, busca)),
+        key=lambda a: _puntaje_aplicacion(a, busca),
+        reverse=True,
+    )
+    if not candidatas:
+        return None
+    mejor = candidatas[0]
+    if len(candidatas) > 1 and _puntaje_aplicacion(mejor, busca) == _puntaje_aplicacion(candidatas[1], busca) < 3:
+        return None
+
+    try:
+        _act.FRENO.verificar()
+        subprocess.Popen(
+            cmd_lanzador,
+            cwd=HOME,
+            env=entorno_limpio(),
+            start_new_session=True,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        time.sleep(0.25)
+        _act.FRENO.verificar()
+        _act.escribir_texto(mejor["nombre"], enter=True)
+        registrar("abrir_aplicacion", app=mejor["id"], via=f"buscador_linux_{nombre_lanzador}")
+        return f"Abierto desde el lanzador: {mejor['nombre']}"
     except _act.AccionAbortada:
         raise
     except Exception:
@@ -668,6 +753,14 @@ def abrir_aplicacion(ctx, nombre: str, modo: str = "") -> str:
             res_buscador = _abrir_por_buscador_windows(nombre)
             if res_buscador is not None:
                 return res_buscador
+        elif (
+            (not ES_WINDOWS)
+            and modo_ef == "buscador"
+            and (modo_arg == "buscador" or not _es_mock_o_falso(subprocess.Popen, "subprocess"))
+        ):
+            res_buscador = _abrir_por_buscador_linux(nombre)
+            if res_buscador is not None:
+                return res_buscador
         if not _es_mock_o_falso(subprocess.Popen, "subprocess") and (
             not hasattr(os, "startfile") or not _es_mock_o_falso(os.startfile, "builtins")
         ):
@@ -694,18 +787,15 @@ def abrir_aplicacion(ctx, nombre: str, modo: str = "") -> str:
                 return f"No se pudo abrir {etiqueta}: {e}"
             if not _es_mock_o_falso(subprocess.Popen, "subprocess"):
                 _esperar_ventana_nueva_win(hwnd_antes, timeout_s=0.7)
+                from ..escritorio import accesibilidad as _acc
+                _acc.enfocar_ventana(etiqueta)
             registrar("abrir_aplicacion", app=argv[0])
             return f"Abierto: {etiqueta}"
 
     apps = _aplicaciones()
 
     def puntos(a):
-        campos = [a["id"].lower(), a["nombre"].lower(), a["nombre_es"].lower()]
-        if busca in campos or busca == Path(a["exec"].split()[0]).name.lower():
-            return 3
-        if any(busca in c for c in campos):
-            return 2
-        return 1 if busca in a["generico"].lower() else 0
+        return _puntaje_aplicacion(a, busca)
 
     candidatas = sorted((a for a in apps if puntos(a)), key=puntos, reverse=True)
     if not candidatas:
@@ -719,6 +809,8 @@ def abrir_aplicacion(ctx, nombre: str, modo: str = "") -> str:
             os.startfile(mejor["exec"])
             if not _es_mock_o_falso(os.startfile, "builtins"):
                 _esperar_ventana_nueva_win(hwnd_antes, timeout_s=0.7)
+                from ..escritorio import accesibilidad as _acc
+                _acc.enfocar_ventana(mejor["nombre"])
         else:
             argv = [a for a in shlex.split(mejor["exec"]) if not (a.startswith("%") and len(a) == 2)]
             subprocess.Popen(argv, cwd=HOME, env=entorno_limpio(), start_new_session=True,

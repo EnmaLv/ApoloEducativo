@@ -13,6 +13,7 @@ from ..escritorio.accesibilidad import (
     enfocar_ventana,
     es_ventana_navegador,
     inspeccionar_ventana,
+    ventana_activa_es_propia,
 )
 from ..escritorio.accion import (
     AccionAbortada,
@@ -30,6 +31,21 @@ from . import herramienta, sistema
 
 ULTIMO_FOTOGRAMA: Fotograma | None = None
 ULTIMA_TABLA: TablaElementos | None = None
+
+
+def _preparar_foco_accion(ventana: str = "", es_barra_o_escritorio: bool = False) -> None:
+    """Asegura que el foco esté en la ventana destino y nunca en el propio Chat de Apolo."""
+    if es_barra_o_escritorio:
+        return
+    v = (ventana or "").strip()
+    if v and _normalizar(v) not in ("barra de tareas", "taskbar", "escritorio", "desktop"):
+        _accion_mod.FRENO.verificar()
+        if enfocar_ventana(v):
+            time.sleep(0.05)
+    elif not v and ventana_activa_es_propia():
+        _accion_mod.FRENO.verificar()
+        if enfocar_ventana(""):
+            time.sleep(0.05)
 
 
 def _ventana_coincide(tabla: TablaElementos | None, ventana: str) -> bool:
@@ -149,16 +165,20 @@ def hacer_clic(
                     f'No encontré el elemento "{objetivo}" en "{titulo}". '
                     "Usa ver_pantalla para inspeccionar los controles disponibles."
                 )
+            es_tb_esc = el.nombre.endswith((" (barra de tareas)", " (escritorio)"))
+            _preparar_foco_accion(ventana, es_barra_o_escritorio=es_tb_esc)
             res = clic_elemento(el, boton=boton, doble=doble)
             registrar("pantalla_clic", objetivo=objetivo[:80], id=el.id, boton=boton, doble=doble)
             return res
 
         if x is not None and y is not None:
+            _preparar_foco_accion(ventana)
             px, py = _a_pantalla(x, y)
             res = clic_punto(px, py, boton=boton, doble=doble)
             registrar("pantalla_clic", x=px, y=py, boton=boton, doble=doble)
             return res
 
+        _preparar_foco_accion(ventana)
         res = clic_punto(None, None, boton=boton, doble=doble)
         registrar("pantalla_clic", posicion="actual", boton=boton, doble=doble)
         return res
@@ -191,7 +211,9 @@ def escribir_en_pantalla(
     ventana: str = "",
 ) -> str:
     try:
+        _preparar_foco_accion(ventana)
         el: ElementoUI | None = None
+        tabla: TablaElementos | None = None
         if objetivo and objetivo.strip():
             el, tabla = _resolver_objetivo(objetivo, ventana=ventana)
             if el is None:
@@ -208,6 +230,10 @@ def escribir_en_pantalla(
             limpiar=limpiar_antes,
             enter=presionar_enter,
         )
+        titulo_dest = (tabla.ventana_titulo if tabla is not None else "") or (ventana or "").strip()
+        if titulo_dest and isinstance(res, str) and res.startswith("Texto escrito"):
+            base = res.rstrip(".")
+            return f'{base} en ventana "{titulo_dest}".'
         return res
     except (AccionAbortada, ValueError, TypeError, RuntimeError) as e:
         return str(e)
@@ -221,13 +247,18 @@ def escribir_en_pantalla(
             "type": "string",
             "description": "Tecla o atajo separado por '+' (ej. 'enter', 'ctrl+t', 'alt+left', 'space').",
         },
+        "ventana": {
+            "type": "string",
+            "description": "Ventana objetivo opcional donde enviar el atajo.",
+        },
     },
     ["teclas"],
 )
-def presionar_tecla(ctx, teclas: str) -> str:
+def presionar_tecla(ctx, teclas: str, ventana: str = "") -> str:
     try:
+        _preparar_foco_accion(ventana)
         res = presionar_combinacion(teclas)
-        registrar("pantalla_tecla", teclas=teclas[:40])
+        registrar("pantalla_tecla", teclas=teclas[:40], ventana=ventana[:60])
         return res
     except (AccionAbortada, ValueError, TypeError, RuntimeError) as e:
         return str(e)
@@ -276,11 +307,14 @@ def desplazar_pantalla(
 
         x: int | None = None
         y: int | None = None
+        es_tb_esc = False
         if objetivo and objetivo.strip():
             el, _ = _resolver_objetivo(objetivo, ventana=ventana)
             if el is not None:
+                es_tb_esc = el.nombre.endswith((" (barra de tareas)", " (escritorio)"))
                 x, y = el.centro()
 
+        _preparar_foco_accion(ventana, es_barra_o_escritorio=es_tb_esc)
         res = desplazar(dy_lineas=dy, dx_lineas=dx, x=x, y=y)
         registrar("pantalla_desplazar", direccion=d, cantidad=pasos, objetivo=objetivo[:80])
         return res
@@ -378,6 +412,7 @@ def arrastrar_en_pantalla(
                 if not isinstance(p, (list, tuple)) or len(p) != 2:
                     return "Cada punto de `puntos` debe ser una pareja [x, y]."
                 pts_fisicos.append(_a_pantalla(p[0], p[1]))
+            _preparar_foco_accion(ventana)
             res = dibujar_trazo(pts_fisicos, boton=boton)
             registrar("pantalla_arrastrar", modo="trazo", puntos=len(pts_fisicos), boton=boton)
             return res
@@ -410,6 +445,7 @@ def arrastrar_en_pantalla(
         else:
             return "Indica también el destino (x2, y2) o `hasta_objetivo`."
 
+        _preparar_foco_accion(ventana)
         pasos_seg = max(1, min(100, int(pasos)))
         res = arrastrar_punto(px1, py1, px2, py2, boton=boton, pasos=pasos_seg)
         registrar(
@@ -593,7 +629,7 @@ def buscar_en_navegador(ctx, consulta: str, sitio: str = "") -> str:
                 time.sleep(0.12)
                 _accion_mod.FRENO.verificar()
                 tabla = inspeccionar_ventana()
-            else:
+            if not es_ventana_navegador(tabla):
                 _accion_mod.FRENO.verificar()
                 res_abrir = sistema.abrir(ctx, url_inicio)
                 if isinstance(res_abrir, str) and res_abrir.startswith(("BLOQUEADO", "URL inválida", "Falta ")):
@@ -606,6 +642,7 @@ def buscar_en_navegador(ctx, consulta: str, sitio: str = "") -> str:
                     _accion_mod.FRENO.verificar()
                     time.sleep(0.2)
                     _accion_mod.FRENO.verificar()
+                    enfocar_ventana("navegador")
                     tabla = inspeccionar_ventana()
                     if es_ventana_navegador(tabla):
                         if es_buscador_generico:
@@ -619,6 +656,40 @@ def buscar_en_navegador(ctx, consulta: str, sitio: str = "") -> str:
                             break
                     if time.monotonic() >= limite_apertura:
                         break
+
+        # Guardia crítica: nunca pulsar Ctrl+L ni escribir en ventanas que no sean navegador (p. ej. explorer.exe / SearchHost)
+        if not es_ventana_navegador(tabla):
+            _accion_mod.FRENO.verificar()
+            if plantilla_fallback:
+                url_directa = plantilla_fallback.format(q=urllib.parse.quote_plus(consulta))
+            elif dominio_sitio and not es_buscador_generico:
+                url_directa = (
+                    "https://www.google.com/search?q="
+                    + urllib.parse.quote_plus(f"{consulta} site:{dominio_sitio}")
+                )
+            else:
+                url_directa = (
+                    "https://www.google.com/search?q="
+                    + urllib.parse.quote_plus(consulta)
+                )
+            res_fb = sistema.abrir(ctx, url_directa)
+            if isinstance(res_fb, str) and res_fb.startswith(("BLOQUEADO", "URL inválida", "Falta ")):
+                return res_fb
+            _accion_mod.FRENO.verificar()
+            time.sleep(0.6)
+            _accion_mod.FRENO.verificar()
+            enfocar_ventana("navegador")
+            tabla_final = inspeccionar_ventana()
+            ULTIMA_TABLA = tabla_final
+            registrar(
+                "pantalla_buscar_web",
+                sitio=sitio_norm[:40],
+                longitud=len(consulta),
+                elementos=len(tabla_final.elementos),
+                via="url_directa_fallback",
+            )
+            sufijo = f" en {sitio.strip()}." if sitio and sitio.strip() else "."
+            return f'Búsqueda realizada: "{consulta}"{sufijo}\n{tabla_final.formatear(limite=35)}'
 
         # Paso 2: Si se pidió un sitio concreto y no estamos aún en él, navegar primero por omnibox
         titulo_norm = _normalizar(tabla.ventana_titulo)

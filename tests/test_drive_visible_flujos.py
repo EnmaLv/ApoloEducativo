@@ -328,7 +328,7 @@ class TestFlujosVisiblesSkydive(unittest.TestCase):
         ):
             res = sistema.abrir_aplicacion(self.ctx, "notepad", modo="buscador")
 
-        mock_tecla.assert_called_once_with("win+s")
+        self.assertEqual([c.args[0] for c in mock_tecla.call_args_list], ["win+s", "escape"])
         mock_escribir.assert_not_called()
         self.assertEqual(lanzados, [["notepad.exe"]])
         self.assertEqual(res, "Abierto: Bloc de notas")
@@ -606,6 +606,232 @@ class TestFlujosVisiblesSkydive(unittest.TestCase):
         self.assertEqual(el.nombre, "Papelera de reciclaje / Recycle Bin (escritorio)")
         self.assertIs(tabla, tabla_escritorio)
         self.assertIs(herr_pantalla.ULTIMA_TABLA, tabla_escritorio)
+
+    def test_chat_propio_apolo_cede_foco_a_ventana_trasera_en_tecla_y_escritura(self) -> None:
+        self.assertTrue(accesibilidad.es_ventana_propia_info("Apolo", "python.exe"))
+        self.assertTrue(accesibilidad.es_ventana_propia_info("Apolo burbuja", "pythonw.exe"))
+        self.assertFalse(accesibilidad.es_ventana_propia_info("YouTube - Brave", "brave.exe"))
+
+        orden: list[tuple] = []
+        with (
+            patch.object(herr_pantalla, "ventana_activa_es_propia", return_value=True),
+            patch.object(
+                herr_pantalla,
+                "enfocar_ventana",
+                side_effect=lambda v="": (orden.append(("enfocar", v)), True)[1],
+            ),
+            patch.object(
+                herr_pantalla,
+                "presionar_combinacion",
+                side_effect=lambda t: (orden.append(("tecla", t)), f"Pulsado {t}")[1],
+            ),
+            patch.object(
+                herr_pantalla,
+                "escribir_texto",
+                side_effect=lambda txt, **kw: (orden.append(("escribir", txt, kw.get("enter"))), "Texto escrito.")[1],
+            ),
+            patch.object(herr_pantalla.time, "sleep"),
+            patch.object(herr_pantalla, "registrar"),
+        ):
+            r_tecla = herr_pantalla.presionar_tecla(self.ctx, "ctrl+t")
+            r_esc = herr_pantalla.escribir_en_pantalla(
+                self.ctx, "github.com/trending", presionar_enter=True
+            )
+
+        self.assertIn("ctrl+t", r_tecla)
+        self.assertIn("Texto escrito", r_esc)
+        self.assertEqual(
+            orden,
+            [
+                ("enfocar", ""),
+                ("tecla", "ctrl+t"),
+                ("enfocar", ""),
+                ("escribir", "github.com/trending", True),
+            ],
+        )
+
+    def test_hacer_clic_con_ventana_enfoca_brave_antes_del_clic(self) -> None:
+        tabla_brave = TablaElementos(
+            ventana_titulo="Trending repositories on GitHub - Brave",
+            proceso="brave.exe",
+            rect_ventana=(0, 0, 1920, 1080),
+            elementos={
+                73: ElementoUI(73, "Enlace", "agent-sprite-forge", "", (520, 467, 208, 40)),
+                99: ElementoUI(99, "Botón", "Brave (barra de tareas)", "", (897, 1032, 44, 48)),
+            },
+        )
+        orden: list[tuple] = []
+
+        with (
+            patch.object(herr_pantalla, "inspeccionar_ventana", return_value=tabla_brave),
+            patch.object(
+                herr_pantalla,
+                "enfocar_ventana",
+                side_effect=lambda v="": (orden.append(("enfocar", v)), True)[1],
+            ),
+            patch.object(
+                herr_pantalla,
+                "clic_elemento",
+                side_effect=lambda el, **kw: (orden.append(("clic", el.id, el.nombre)), "Clic OK")[1],
+            ),
+            patch.object(herr_pantalla.time, "sleep"),
+            patch.object(herr_pantalla, "registrar"),
+        ):
+            res = herr_pantalla.hacer_clic(self.ctx, objetivo="agent-sprite-forge", ventana="Brave")
+            res_tb = herr_pantalla.hacer_clic(self.ctx, objetivo="Brave (barra de tareas)", ventana="Brave")
+
+        self.assertEqual(res, "Clic OK")
+        self.assertEqual(res_tb, "Clic OK")
+        self.assertEqual(
+            orden,
+            [
+                ("enfocar", "Brave"),
+                ("clic", 73, "agent-sprite-forge"),
+                ("clic", 99, "Brave (barra de tareas)"),
+            ],
+        )
+
+    def test_buscador_windows_cierra_escape_en_timeout_y_navegador_no_teclea_en_explorer(self) -> None:
+        # 1) _abrir_por_buscador_windows cierra Win+S con Escape cuando SearchHost nunca aparece
+        tabla_ajena = TablaElementos(
+            ventana_titulo="Windows Search",
+            proceso="explorer.exe",
+            rect_ventana=(0, 0, 1920, 1080),
+            elementos={},
+        )
+        teclas_buscador: list[str] = []
+        with (
+            patch.object(sistema, "ES_WINDOWS", True),
+            patch.object(sistema, "_aplicaciones", return_value=[]),
+            patch.object(sistema.time, "sleep"),
+            patch.object(accesibilidad, "inspeccionar_ventana", return_value=TablaElementos("Escritorio", "explorer.exe", None, {})),
+            patch.object(accion, "presionar_combinacion", side_effect=lambda t: teclas_buscador.append(t) or "ok"),
+        ):
+            res_busc = sistema._abrir_por_buscador_windows("Brave")
+
+        self.assertIsNone(res_busc)
+        self.assertEqual(teclas_buscador, ["win+s", "escape"])
+
+        # 2) buscar_en_navegador NUNCA teclea ni manda ctrl+l en explorer.exe; cae a sistema.abrir con URL de búsqueda
+        abiertos: list[str] = []
+        with (
+            patch.object(herr_pantalla, "inspeccionar_ventana", return_value=tabla_ajena),
+            patch.object(herr_pantalla, "enfocar_ventana", return_value=False),
+            patch.object(
+                sistema,
+                "abrir",
+                side_effect=lambda _ctx, url: (abiertos.append(url), f"Abierto: {url}")[1],
+            ),
+            patch.object(herr_pantalla, "escribir_texto") as mock_escribir,
+            patch.object(herr_pantalla, "presionar_combinacion") as mock_tecla,
+            patch.object(herr_pantalla.time, "sleep"),
+            patch.object(herr_pantalla, "registrar"),
+        ):
+            res_nav = herr_pantalla.buscar_en_navegador(self.ctx, "Midudev", sitio="youtube")
+
+        mock_escribir.assert_not_called()
+        mock_tecla.assert_not_called()
+        self.assertIn("https://www.youtube.com/results?search_query=Midudev", abiertos)
+        self.assertIn('Búsqueda realizada: "Midudev" en youtube.', res_nav)
+
+    def test_abrir_aplicacion_buscador_linux_rofi_y_hyprland_foco(self) -> None:
+        apps_linux = [
+            {
+                "id": "firefox",
+                "nombre": "Firefox",
+                "nombre_es": "Firefox",
+                "generico": "Navegador web",
+                "exec": "firefox %u",
+            }
+        ]
+        lanzados: list[list[str]] = []
+
+        def _fake_which(binario: str) -> str | None:
+            if binario in ("rofi", "wtype", "hyprctl"):
+                return f"/usr/bin/{binario}"
+            return None
+
+        def _fake_popen(argv, **kwargs):
+            lanzados.append(list(argv))
+            return types.SimpleNamespace(pid=7777)
+
+        # 1) App existente: lanza rofi -show drun y escribe "Firefox" con Enter
+        with (
+            patch.object(sistema, "ES_WINDOWS", False),
+            patch.object(sistema, "_aplicaciones", return_value=apps_linux),
+            patch.object(sistema.shutil, "which", side_effect=_fake_which),
+            patch.object(sistema.subprocess, "Popen", side_effect=_fake_popen),
+            patch.object(sistema.time, "sleep"),
+            patch.object(sistema, "registrar"),
+            patch.object(accion, "escribir_texto", return_value="ok") as mock_esc,
+        ):
+            res_ok = sistema.abrir_aplicacion(self.ctx, "firefox", modo="buscador")
+
+        self.assertEqual(lanzados, [["rofi", "-show", "drun"]])
+        mock_esc.assert_called_once_with("Firefox", enter=True)
+        self.assertEqual(res_ok, "Abierto desde el lanzador: Firefox")
+
+        # 2) App inexistente: NO lanza rofi y devuelve "No encontré ninguna aplicación..."
+        lanzados.clear()
+        with (
+            patch.object(sistema, "ES_WINDOWS", False),
+            patch.object(sistema, "_aplicaciones", return_value=apps_linux),
+            patch.object(sistema.shutil, "which", side_effect=_fake_which),
+            patch.object(sistema.subprocess, "Popen", side_effect=_fake_popen),
+            patch.object(sistema.time, "sleep"),
+            patch.object(accion, "escribir_texto") as mock_esc_no,
+        ):
+            res_no = sistema.abrir_aplicacion(self.ctx, "appinventada", modo="buscador")
+
+        self.assertEqual(lanzados, [])
+        mock_esc_no.assert_not_called()
+        self.assertIn("No encontré ninguna aplicación instalada", res_no)
+
+        # 3) enfocar_ventana("navegador") en Linux con Hyprland salta ventana propia de Apolo y enfoca Brave
+        clientes_json = (
+            '[{"address":"0xaaa","mapped":true,"title":"Apolo","class":"python3"},'
+            '{"address":"0xbbb","mapped":true,"title":"GitHub Trending - Brave","class":"brave-browser"}]'
+        )
+        comandos_hypr: list[list[str]] = []
+
+        def _fake_correr(argv: list[str], tiempo: float = 2.0) -> tuple[int, str]:
+            comandos_hypr.append(list(argv))
+            if argv == ["hyprctl", "clients", "-j"]:
+                return 0, clientes_json
+            return 0, "ok"
+
+        with (
+            patch.object(accesibilidad, "ES_WINDOWS", False),
+            patch.object(accesibilidad.shutil, "which", side_effect=_fake_which),
+            patch.object(accesibilidad, "_correr_corto", side_effect=_fake_correr),
+        ):
+            ok_nav = accesibilidad.enfocar_ventana("navegador")
+            ok_atras = accesibilidad.enfocar_ventana("")
+
+        self.assertTrue(ok_nav)
+        self.assertTrue(ok_atras)
+        self.assertEqual(
+            comandos_hypr,
+            [
+                ["hyprctl", "clients", "-j"],
+                ["hyprctl", "dispatch", "focuswindow", "address:0xbbb"],
+                ["hyprctl", "clients", "-j"],
+                ["hyprctl", "dispatch", "focuswindow", "address:0xbbb"],
+            ],
+        )
+
+    def test_formatear_prioriza_campos_texto_profundos_y_barra_tareas(self) -> None:
+        elementos = {
+            i: ElementoUI(i, "Botón", f"Botón barra {i}", "", (i * 20, 40, 20, 20))
+            for i in range(1, 21)
+        }
+        elementos[108] = ElementoUI(108, "Campo de texto", "Buscar", "", (420, 115, 500, 40))
+        elementos[120] = ElementoUI(120, "Botón", "Brave (barra de tareas)", "", (897, 1032, 44, 48))
+        tabla = TablaElementos("YouTube - Brave", "brave.exe", (0, 0, 1920, 1080), elementos)
+
+        salida = tabla.formatear(limite=10)
+        self.assertIn('#108 [Campo de texto] "Buscar"', salida)
+        self.assertIn('#120 [Botón] "Brave (barra de tareas)"', salida)
 
 
 if __name__ == "__main__":

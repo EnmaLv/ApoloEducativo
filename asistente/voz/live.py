@@ -33,6 +33,7 @@ from ..config import (
     PANTALLA_MAX_LADO,
     VOZ_DISPOSITIVO,
     VOZ_LIVE_MODELO,
+    VOZ_LIVE_PENSAMIENTO,
     obtener_claves,
 )
 from ..escritorio.accion import FRENO, AccionAbortada, sincronizar_texto_incremental
@@ -137,7 +138,14 @@ _INSTRUCCION_LIVE = """
   parámetro objetivo con el nombre (por ejemplo objetivo="Brave" u
   objetivo="Windows") y NUNCA calcules coordenadas (x, y) a ojo: objetivo obtiene
   el píxel exacto del sistema operativo. Reserva (x, y) solo para trazos de
-  dibujo en Paint o lienzos sin nombre."""
+  dibujo en Paint o lienzos sin nombre.
+- Si la persona pide abrir varias páginas o buscar tendencias en distintos sitios
+  (ej. GitHub Trending, Hacker News, Dev.to), usa buscar_en_navegador o abrir con
+  cada URL https://... directamente; NUNCA envíes ctrl+t ni escribir_en_pantalla
+  al aire sin verificar la ventana activa.
+- Para enfocar o interactuar con un navegador ya abierto (como Brave o Chrome),
+  pasa ventana="Brave" o usa buscar_en_navegador; NUNCA hagas clic en el botón
+  de menú interno llamado "Brave" o "Chrome" de la esquina superior derecha."""
 
 
 def ws_url(base_url: str | None = None) -> str:
@@ -968,7 +976,11 @@ class SesionLive:
 
     def _crear_cliente(self, clave: str) -> ClienteGeminiLive:
         if self._cliente_factory is None:
-            return ClienteGeminiLive(clave, modelo=self.modelo)
+            return ClienteGeminiLive(
+                clave,
+                modelo=self.modelo,
+                nivel_pensamiento=VOZ_LIVE_PENSAMIENTO,
+            )
         try:
             sig = inspect.signature(self._cliente_factory)
             params = [

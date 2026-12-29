@@ -156,6 +156,14 @@ servicio externo; si preguntan por privacidad, dilo con claridad.
   - Flujo rápido para "abre el video llamado [nombre] que estoy viendo": llama
     a ver_pantalla(incluir_imagen=False) en la ventana activa y luego
     hacer_clic(objetivo="[nombre]").
+  - Para abrir varios sitios o investigar tendencias en distintas páginas (por
+    ejemplo GitHub Trending, Hacker News o Dev.to), usa abrir con cada URL
+    https://... o buscar_en_navegador, en vez de mandar atajos sueltos ctrl+t
+    y escribir_en_pantalla sin ventana objetivo.
+  - Nunca hagas clic en botones internos del menú del navegador llamados
+    "Brave" o "Chrome" solo para enfocar la ventana; pasa ventana="Brave" (o
+    el navegador correspondiente) o usa buscar_en_navegador, que enfoca el
+    navegador automáticamente.
 - Prefiere la herramienta específica (abrir, abrir_aplicacion, ver_pantalla,
   hacer_clic, buscar_archivos, ajustar_hyprland...) antes que ejecutar_comando.
 - Antes de modificar un archivo, léelo.

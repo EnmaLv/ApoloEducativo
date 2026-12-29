@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ctypes
+import json
 import math
 import shutil
 import struct
@@ -102,7 +103,7 @@ class FocoCambiado(RuntimeError):
 
 
 def ventana_activa_id() -> int | None:
-    """Devuelve el HWND de la ventana en primer plano en Windows, o `None` si no está disponible."""
+    """Devuelve el ID/HWND de la ventana en primer plano (Windows, Hyprland o X11), o `None`."""
     if ES_WINDOWS:
         try:
             fn = ctypes.windll.user32.GetForegroundWindow
@@ -119,19 +120,103 @@ def ventana_activa_id() -> int | None:
             return hwnd if hwnd != 0 else None
         except Exception:
             return None
+
+    try:
+        if shutil.which("hyprctl"):
+            r = subprocess.run(
+                ["hyprctl", "activewindow", "-j"],
+                env=entorno_limpio(),
+                capture_output=True,
+                text=True,
+                timeout=1.0,
+                check=False,
+            )
+            if r.returncode == 0 and r.stdout.strip():
+                datos = json.loads(r.stdout)
+                if isinstance(datos, dict):
+                    addr = str(datos.get("address") or "").strip()
+                    if addr.lower().startswith("0x"):
+                        val = int(addr, 16)
+                        return val if val != 0 else None
+        elif shutil.which("xdotool"):
+            r = subprocess.run(
+                ["xdotool", "getactivewindow"],
+                env=entorno_limpio(),
+                capture_output=True,
+                text=True,
+                timeout=1.0,
+                check=False,
+            )
+            if r.returncode == 0:
+                crudo = r.stdout.strip()
+                if crudo.isdigit():
+                    val = int(crudo)
+                    return val if val != 0 else None
+    except Exception:
+        return None
     return None
 
 
 def titulo_ventana_id(hwnd: int | None) -> str:
-    """Devuelve el título de la ventana asociada a `hwnd` en Windows, o cadena vacía."""
-    if not hwnd or not ES_WINDOWS:
+    """Devuelve el título de la ventana asociada a `hwnd` (Windows, Hyprland o X11), o cadena vacía."""
+    if not hwnd:
         return ""
+    if ES_WINDOWS:
+        try:
+            buf = ctypes.create_unicode_buffer(256)
+            longitud = int(ctypes.windll.user32.GetWindowTextW(ctypes.c_void_p(int(hwnd)), buf, len(buf)))
+            return buf.value[:longitud].strip() if longitud > 0 else ""
+        except Exception:
+            return ""
+
     try:
-        buf = ctypes.create_unicode_buffer(256)
-        longitud = int(ctypes.windll.user32.GetWindowTextW(ctypes.c_void_p(int(hwnd)), buf, len(buf)))
-        return buf.value[:longitud].strip() if longitud > 0 else ""
+        objetivo = int(hwnd)
+        if shutil.which("hyprctl"):
+            r = subprocess.run(
+                ["hyprctl", "activewindow", "-j"],
+                env=entorno_limpio(),
+                capture_output=True,
+                text=True,
+                timeout=1.0,
+                check=False,
+            )
+            if r.returncode == 0 and r.stdout.strip():
+                datos = json.loads(r.stdout)
+                if isinstance(datos, dict):
+                    addr = str(datos.get("address") or "").strip()
+                    if addr.lower().startswith("0x") and int(addr, 16) == objetivo:
+                        return str(datos.get("title") or "").strip()
+            r_all = subprocess.run(
+                ["hyprctl", "clients", "-j"],
+                env=entorno_limpio(),
+                capture_output=True,
+                text=True,
+                timeout=1.0,
+                check=False,
+            )
+            if r_all.returncode == 0 and r_all.stdout.strip():
+                clientes = json.loads(r_all.stdout)
+                if isinstance(clientes, list):
+                    for item in clientes:
+                        if not isinstance(item, dict):
+                            continue
+                        addr = str(item.get("address") or "").strip()
+                        if addr.lower().startswith("0x") and int(addr, 16) == objetivo:
+                            return str(item.get("title") or "").strip()
+        elif shutil.which("xdotool"):
+            r = subprocess.run(
+                ["xdotool", "getwindowname", str(objetivo)],
+                env=entorno_limpio(),
+                capture_output=True,
+                text=True,
+                timeout=1.0,
+                check=False,
+            )
+            if r.returncode == 0:
+                return r.stdout.strip()
     except Exception:
         return ""
+    return ""
 
 
 def _verificar_foco(hwnd_objetivo: int | None) -> None:
