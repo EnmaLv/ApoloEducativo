@@ -1,0 +1,488 @@
+"""Pruebas de integración de la Fase 2 (Wave 6):
+- Registro completo de 20 herramientas (incluidas arrastre y seguimiento continuo).
+- Rotación multi-clave en SesionLive (al inicio y en vivo) con preservación de contexto y seguimiento.
+- Copiloto continuo en tiempo real en SesionLive (dictado parcial inmediato, autocorrección y parada natural).
+- Bucle continuo manos libres en SesionVoz (--voz) sin pulsar atajos extra ni interrupciones habladas.
+- Rotación multi-clave en STT (escuchar.py) ante HTTP 429.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import sys
+import types
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import numpy as np
+
+TESTS_DIR = Path(__file__).resolve().parent
+if str(TESTS_DIR) not in sys.path:
+    sys.path.insert(0, str(TESTS_DIR))
+
+import entorno  # noqa: E402, F401
+from entorno import TMP  # noqa: E402
+
+from asistente import herramientas  # noqa: E402
+from asistente.agente import Agente  # noqa: E402
+from asistente.herramientas import REGISTRO  # noqa: E402
+from asistente.herramientas import hyprland  # noqa: E402
+from asistente.historial import Historial  # noqa: E402
+from asistente.voz import ErrorVoz, escuchar  # noqa: E402
+from asistente.voz.live import EventoLive, SesionLive  # noqa: E402
+from asistente.voz.seguimiento import SEGUIMIENTO, GestorSeguimiento  # noqa: E402
+from asistente.voz.sesion import Eventos, SesionVoz  # noqa: E402
+from asistente.voz.texto import para_hablar  # noqa: E402
+from test_agente import ModeloFalso, decir, pedir  # noqa: E402
+from test_live import (  # noqa: E402
+    BurbujaFalsa,
+    CapturadorFalso,
+    ChatFalso,
+    ClienteLiveFalso,
+    ReproductorFalso,
+)
+
+HOME = Path(TMP)
+
+
+class RegistroHerramientasFase2Tests(unittest.TestCase):
+    def test_20_herramientas_registradas_incluyendo_arrastre_y_seguimiento(self):
+        herramientas.cargar()
+        esperadas = {
+            # archivos (5)
+            "buscar_archivos",
+            "leer_archivo",
+            "reemplazar_en_archivo",
+            "crear_archivo",
+            "deshacer_ultimo_cambio",
+            # sistema (7)
+            "ejecutar_comando",
+            "ejecutar_en_terminal",
+            "resultado_terminal",
+            "ultimos_comandos",
+            "info_sistema",
+            "abrir_aplicacion",
+            "abrir",
+            # pantalla (6)
+            "ver_pantalla",
+            "hacer_clic",
+            "escribir_en_pantalla",
+            "presionar_tecla",
+            "desplazar_pantalla",
+            "arrastrar_en_pantalla",
+            # seguimiento (2)
+            "iniciar_seguimiento_en_vivo",
+            "detener_seguimiento_en_vivo",
+        }
+        self.assertEqual(len(esperadas), 20)
+        self.assertTrue(esperadas.issubset(set(REGISTRO.keys())))
+        if not hyprland.en_hyprland():
+            self.assertEqual(len(REGISTRO), 20)
+
+
+class LiveMulticlaveYSeguimientoTests(unittest.IsolatedAsyncioTestCase):
+    async def test_rotacion_multiclave_inicio_y_en_vivo_con_contexto_y_seguimiento(self):
+        # --- Subtest A: rotación al inicio con historial sembrado en system_instruction ---
+        with self.subTest("rotacion_inicio"):
+            hist_inicio = Historial(HOME / "f2_live_inicio.db")
+            hist_inicio.agregar("usuario", "Prepara el informe semanal de ventas", "voz")
+            hist_inicio.agregar("asistente", "Claro, ya tengo la estructura lista.", "voz")
+
+            claves_pedidas: list[str] = []
+            cli_bueno = ClienteLiveFalso()
+
+            class ClienteFallaCuota(ClienteLiveFalso):
+                async def conectar(self, instrucciones_sistema: str, esquemas_herramientas: list[dict]) -> None:
+                    raise ErrorVoz("429 RESOURCE_EXHAUSTED: quota exceeded")
+
+            def factory_inicio(clave: str):
+                claves_pedidas.append(clave)
+                if clave == "clave-agotada":
+                    return ClienteFallaCuota()
+                return cli_bueno
+
+            eventos = Eventos()
+            sesion = SesionLive(
+                agente=types.SimpleNamespace(avisar=lambda *a: None, turno=lambda t: "ok"),
+                eventos=eventos,
+                api_key="clave-agotada,clave-buena",
+                vision=False,
+                historial=hist_inicio,
+                imprimir=lambda *_: None,
+                cliente_factory=factory_inicio,
+                reproductor_factory=ReproductorFalso,
+                capturador_factory=CapturadorFalso,
+            )
+
+            async def guion():
+                await asyncio.sleep(0.03)
+                eventos.poner("salir")
+
+            t = asyncio.create_task(guion())
+            rc = await sesion.ejecutar_async()
+            await t
+
+            self.assertEqual(rc, 0)
+            self.assertEqual(claves_pedidas, ["clave-agotada", "clave-buena"])
+            self.assertEqual(sesion.api_key, "clave-buena")
+            self.assertIsNotNone(cli_bueno.conectado_con)
+            prompt_recibido = cli_bueno.conectado_con[0]
+            self.assertIn("Prepara el informe semanal de ventas", prompt_recibido)
+            self.assertIn("Claro, ya tengo la estructura lista.", prompt_recibido)
+
+        # --- Subtest B: rotación en vivo preservando turno reciente + GestorSeguimiento ---
+        with self.subTest("rotacion_en_vivo"):
+            hist_vivo = Historial(HOME / "f2_live_mid.db")
+            seg = GestorSeguimiento(intervalo_parcial=0.0)
+            seg.iniciar("Dictado de acta", modo="dictado_vivo", texto_inicial="Acuerdo inicial aprobado.")
+
+            cli1 = ClienteLiveFalso()
+            cli2 = ClienteLiveFalso()
+            claves_vivo: list[str] = []
+
+            def factory_vivo(clave: str):
+                claves_vivo.append(clave)
+                return cli1 if clave == "clave-agotada" else cli2
+
+            eventos = Eventos()
+            agente = types.SimpleNamespace(
+                llm=ModeloFalso(
+                    decir(json.dumps({
+                        "decision": "actualizar",
+                        "texto_actualizado": "Acuerdo inicial aprobado. Fecha límite viernes.",
+                        "respuesta_voz": "",
+                    })),
+                    decir(json.dumps({
+                        "decision": "detener",
+                        "texto_actualizado": "Acuerdo inicial aprobado. Fecha límite viernes.",
+                        "respuesta_voz": "Listo.",
+                    })),
+                ),
+                avisar=lambda *a: None,
+                turno=lambda t: "ok",
+            )
+            pantalla = {"texto": "Acuerdo inicial aprobado."}
+
+            def sync_falso(anterior: str, nuevo: str) -> str:
+                pantalla["texto"] = nuevo
+                return nuevo
+
+            sesion = SesionLive(
+                agente=agente,
+                eventos=eventos,
+                api_key="clave-agotada,clave-buena",
+                vision=False,
+                historial=hist_vivo,
+                imprimir=lambda *_: None,
+                cliente_factory=factory_vivo,
+                reproductor_factory=ReproductorFalso,
+                capturador_factory=CapturadorFalso,
+                seguimiento=seg,
+                sincronizar_fn=sync_falso,
+            )
+
+            async def guion():
+                await asyncio.sleep(0.02)
+                cli1.inyectar(EventoLive(tipo="transcripcion_usuario", texto="Fecha límite viernes", final=True))
+                await asyncio.sleep(0.05)
+                # Cuota agotada a mitad de sesión -> rotación automática a clave-buena
+                cli1.inyectar(EventoLive(tipo="error", texto="429 quota_exceeded"))
+                cli1.inyectar(EventoLive(tipo="cerrado"))
+                await asyncio.sleep(0.06)
+                # Ya en cli2, el seguimiento sigue activo y la sesión NO cerró
+                cli2.inyectar(EventoLive(tipo="transcripcion_usuario", texto="ya terminé", final=True))
+                await asyncio.sleep(0.04)
+                eventos.poner("salir")
+
+            t = asyncio.create_task(guion())
+            rc = await sesion.ejecutar_async()
+            await t
+
+            self.assertEqual(rc, 0)
+            self.assertEqual(claves_vivo, ["clave-agotada", "clave-buena"])
+            self.assertTrue(cli1.cerrado)
+            self.assertIsNotNone(cli2.conectado_con)
+            prompt_cli2 = cli2.conectado_con[0]
+            # Contexto reciente y estado activo de seguimiento inyectados en la clave 2
+            self.assertIn("Fecha límite viernes", prompt_cli2)
+            self.assertIn("Seguimiento continuo activo", prompt_cli2)
+            self.assertIn("Dictado de acta", prompt_cli2)
+            self.assertIn("dictado_vivo", prompt_cli2)
+            self.assertIn("Acuerdo inicial aprobado. Fecha límite viernes.", prompt_cli2)
+            # La sesión siguió recibiendo eventos en cli2 y detuvo naturalmente el seguimiento
+            self.assertFalse(seg.activo)
+
+    async def test_dictado_vivo_parcial_autocorreccion_silencio_modelo_y_parada_natural(self):
+        seg = GestorSeguimiento(intervalo_parcial=0.0)
+        seg.iniciar("Escribir lo que dicta", modo="dictado_vivo")
+
+        pantalla = {"texto": ""}
+        llamadas_sync: list[tuple[str, str]] = []
+
+        def sincronizar_falso(anterior: str, nuevo: str) -> str:
+            llamadas_sync.append((anterior, nuevo))
+            pantalla["texto"] = nuevo
+            return nuevo
+
+        llm_falso = ModeloFalso(
+            decir(json.dumps({
+                "decision": "actualizar",
+                "texto_actualizado": "Comprar leche y café.",
+                "respuesta_voz": "",
+            })),
+            decir(json.dumps({
+                "decision": "detener",
+                "texto_actualizado": "Comprar leche y café.",
+                "respuesta_voz": "Listo.",
+            })),
+        )
+        agente = types.SimpleNamespace(llm=llm_falso, avisar=lambda *a: None, turno=lambda t: "ok")
+        cli = ClienteLiveFalso()
+        rep = ReproductorFalso()
+        ui = BurbujaFalsa()
+        hist = Historial(HOME / "f2_live_dictado.db")
+        eventos = Eventos()
+
+        sesion = SesionLive(
+            agente=agente,
+            eventos=eventos,
+            api_key="clave-test",
+            vision=False,
+            ui=ui,
+            chat=ChatFalso(),
+            historial=hist,
+            imprimir=lambda *_: None,
+            cliente_factory=lambda: cli,
+            reproductor_factory=lambda: rep,
+            capturador_factory=CapturadorFalso,
+            seguimiento=seg,
+            sincronizar_fn=sincronizar_falso,
+        )
+
+        estado_parcial = {"texto": ""}
+
+        async def guion():
+            await asyncio.sleep(0.02)
+            # 1) Parcial mid-sentence: debe teclearse al instante ANTES de final=True
+            cli.inyectar(EventoLive(tipo="transcripcion_usuario", texto="Comprar leche y pan ", final=False))
+            await asyncio.sleep(0.04)
+            estado_parcial["texto"] = pantalla["texto"]
+
+            # 2) Audio de charla del modelo mientras dictamos: debe silenciarse
+            cli.inyectar(EventoLive(tipo="audio", audio=b"\x55\x66\x77\x88"))
+            await asyncio.sleep(0.02)
+
+            # 3) Cláusula final con autocorrección hablada
+            cli.inyectar(
+                EventoLive(
+                    tipo="transcripcion_usuario",
+                    texto="Comprar leche y pan ah no perdón pan y café",
+                    final=True,
+                )
+            )
+            await asyncio.sleep(0.06)
+
+            # 4) Cierre natural sin dejar las palabras de cierre en pantalla
+            cli.inyectar(EventoLive(tipo="transcripcion_usuario", texto="para ahora de escribir porfa", final=True))
+            await asyncio.sleep(0.06)
+            eventos.poner("salir")
+
+        t = asyncio.create_task(guion())
+        rc = await sesion.ejecutar_async()
+        await t
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(estado_parcial["texto"], "Comprar leche y pan")
+        self.assertEqual(rep.encolados, [])
+        self.assertEqual(pantalla["texto"], "Comprar leche y café.")
+        self.assertFalse(seg.activo)
+        self.assertNotIn("para ahora", pantalla["texto"].lower())
+        self.assertGreaterEqual(len(llamadas_sync), 2)
+
+
+class SesionVozManosLibresTests(unittest.TestCase):
+    def setUp(self):
+        herramientas.cargar()
+        SEGUIMIENTO.detener()
+
+    def tearDown(self):
+        SEGUIMIENTO.detener()
+
+    def test_sintesis_viva_manos_libres_en_sesion_voz(self):
+        llm = ModeloFalso(
+            pedir("iniciar_seguimiento_en_vivo", objetivo="Resumen por puntos", modo="sintesis_viva"),
+            decir("Adelante, te escucho."),
+            decir(json.dumps({
+                "decision": "actualizar",
+                "texto_actualizado": "- Arquitectura modular con pruebas offline",
+                "respuesta_voz": "",
+            })),
+            decir(json.dumps({
+                "decision": "actualizar",
+                "texto_actualizado": "- Arquitectura modular con pruebas offline\n- Rotación automática de claves API",
+                "respuesta_voz": "",
+            })),
+            decir(json.dumps({
+                "decision": "detener",
+                "texto_actualizado": "- Arquitectura modular con pruebas offline\n- Rotación automática de claves API",
+                "respuesta_voz": "Listo.",
+            })),
+        )
+        agente = Agente(llm, lambda _t: False, usar_instantaneo=False)
+
+        eventos = Eventos()
+        eventos.poner("voz")  # UN solo toque de atajo; las siguientes 3 cláusulas son manos libres
+
+        grabaciones_kwargs: list[tuple[float | None, float | None]] = []
+
+        class MicContinuo:
+            def __init__(self, cantidad: int):
+                self.audios = [np.ones(100, np.int16) for _ in range(cantidad)]
+                self.tonos: list[str] = []
+
+            def tono(self, tipo: str):
+                self.tonos.append(tipo)
+
+            def grabar(self, parar=lambda: False, silencio: float | None = None, espera: float | None = None):
+                grabaciones_kwargs.append((silencio, espera))
+                return self.audios.pop(0) if self.audios else None
+
+        class VozObservadora:
+            def __init__(self):
+                self.dicho: list[str] = []
+
+            def decir(self, texto: str, parar=lambda: False):
+                limpio = para_hablar(texto)
+                self.dicho.append(limpio)
+                if limpio == "Listo.":
+                    eventos.poner("salir")
+                return True
+
+            def callar(self):
+                pass
+
+        frases = [
+            "ve armando un resumen de lo que digo",
+            "primero definimos una arquitectura modular con pruebas offline",
+            "segundo añadimos rotación automática de claves API",
+            "listo ya terminé",
+        ]
+
+        pantalla = {"texto": ""}
+
+        def sync_falso(anterior: str, nuevo: str) -> str:
+            pantalla["texto"] = nuevo
+            return nuevo
+
+        mic = MicContinuo(len(frases))
+        voz = VozObservadora()
+        ui = BurbujaFalsa()
+        hist = Historial(HOME / "f2_sesion_voz.db")
+
+        from asistente.voz import sesion as mod_sesion
+        notificar_prev = mod_sesion.notificar
+        mod_sesion.notificar = lambda *a, **k: None
+        try:
+            s = SesionVoz(
+                agente=agente,
+                microfono=mic,
+                voz=voz,
+                transcribir=lambda _audio: frases.pop(0),
+                eventos=eventos,
+                llm=llm,
+                imprimir=lambda *_: None,
+                ui=ui,
+                historial=hist,
+                seguimiento=SEGUIMIENTO,
+                sincronizar_fn=sync_falso,
+            )
+            rc = s.ejecutar()
+        finally:
+            mod_sesion.notificar = notificar_prev
+
+        self.assertEqual(rc, 0)
+        self.assertFalse(SEGUIMIENTO.activo)
+        self.assertEqual(
+            pantalla["texto"],
+            "- Arquitectura modular con pruebas offline\n- Rotación automática de claves API",
+        )
+        # Solo habló al iniciar y al terminar; cero interrupciones durante las 2 cláusulas intermedias
+        self.assertEqual(voz.dicho, ["Adelante, te escucho.", "Listo."])
+        # Pitidos solo en el turno inicial; el modo continuo no pita entre cláusulas
+        self.assertEqual(mic.tonos, ["inicio", "fin"])
+        # Las cláusulas continuas usan ventana ágil (silencio=0.42, espera=8.0)
+        self.assertEqual(grabaciones_kwargs[1:], [(0.42, 8.0), (0.42, 8.0), (0.42, 8.0)])
+
+
+class MultiClaveSTTTests(unittest.TestCase):
+    def setUp(self):
+        escuchar._claves_stt_reposo.clear()
+
+    def tearDown(self):
+        escuchar._claves_stt_reposo.clear()
+
+    def test_transcribir_gemini_rota_clave_tras_429_y_oculta_secretos(self):
+        import openai
+
+        audio = np.zeros(480, dtype=np.int16)
+        claves_probadas: list[str] = []
+
+        class Error429(openai.APIError):
+            def __init__(self, msg: str):
+                Exception.__init__(self, msg)
+                self.status_code = 429
+
+        class OpenAIFalso:
+            def __init__(self, api_key: str, **kwargs):
+                self.api_key = api_key
+                self.chat = types.SimpleNamespace(
+                    completions=types.SimpleNamespace(create=self._create)
+                )
+
+            def _create(self, **kwargs):
+                claves_probadas.append(self.api_key)
+                if self.api_key == "mala1":
+                    raise Error429("429 quota exceeded for key mala1")
+                msg = types.SimpleNamespace(content="hola apolo desde clave dos")
+                return types.SimpleNamespace(choices=[types.SimpleNamespace(message=msg)])
+
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "mala1,buena2"}), patch.object(
+            openai, "OpenAI", OpenAIFalso
+        ):
+            texto1 = escuchar._transcribir_gemini(audio)
+            texto2 = escuchar._transcribir_gemini(audio)
+
+        self.assertEqual(texto1, "hola apolo desde clave dos")
+        self.assertEqual(texto2, "hola apolo desde clave dos")
+        # En la segunda llamada 'mala1' está en reposo y se salta directamente a 'buena2'
+        self.assertEqual(claves_probadas, ["mala1", "buena2", "buena2"])
+        self.assertIn("mala1", escuchar._claves_stt_reposo)
+
+        # Si TODAS fallan con 429, el error es ErrorVoz (no permanente) y nunca filtra las claves
+        escuchar._claves_stt_reposo.clear()
+
+        class OpenAISiempre429:
+            def __init__(self, api_key: str, **kwargs):
+                self.api_key = api_key
+                self.chat = types.SimpleNamespace(
+                    completions=types.SimpleNamespace(create=self._create)
+                )
+
+            def _create(self, **kwargs):
+                raise Error429(f"429 quota exceeded for {self.api_key}")
+
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "secreta_A,secreta_B"}), patch.object(
+            openai, "OpenAI", OpenAISiempre429
+        ):
+            with self.assertRaises(ErrorVoz) as ctx:
+                escuchar._transcribir_gemini(audio)
+            self.assertNotIsInstance(ctx.exception, escuchar.ErrorPermanente)
+            self.assertNotIn("secreta_A", str(ctx.exception))
+            self.assertNotIn("secreta_B", str(ctx.exception))
+            self.assertIn("[clave-oculta]", str(ctx.exception))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -41,7 +41,7 @@ class Contexto:
 
 def cargar() -> None:
     """Importa los módulos para que sus herramientas se registren."""
-    from . import archivos, pantalla, sistema  # noqa: F401
+    from . import archivos, pantalla, seguimiento, sistema  # noqa: F401
     from . import hyprland
     hyprland.registrar_si_aplica()
 

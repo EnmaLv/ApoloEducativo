@@ -11,6 +11,7 @@ import base64
 import io
 import os
 import queue
+import time
 import wave
 from collections import deque
 from contextlib import contextmanager
@@ -18,7 +19,8 @@ from contextlib import contextmanager
 import numpy as np
 
 from ..config import (TIEMPO_LLM, VOZ_DISPOSITIVO, VOZ_ESPERA, VOZ_MAXIMO, VOZ_SILENCIO,
-                      VOZ_STT, VOZ_STT_LOCAL, VOZ_STT_MODELO, VOZ_TONOS, VOZ_UMBRAL, VOZ_VOCABULARIO)
+                      VOZ_STT, VOZ_STT_LOCAL, VOZ_STT_MODELO, VOZ_TONOS, VOZ_UMBRAL, VOZ_VOCABULARIO,
+                      obtener_claves)
 from ..registro import registrar
 from . import ErrorSinMicrofono, ErrorVoz
 
@@ -130,10 +132,20 @@ class Microfono:
         except Exception as e:
             return f"desconocido ({e})"
 
-    def grabar(self, parar=lambda: False) -> np.ndarray | None:
+    def grabar(
+        self,
+        parar=lambda: False,
+        silencio: float | None = None,
+        espera: float | None = None,
+    ) -> np.ndarray | None:
         """Graba hasta que la persona termina de hablar. `parar()` permite
         cortar antes (por ejemplo, al volver a pulsar el atajo)."""
-        cola, detector = queue.Queue(), Detector(piso=self.piso)
+        cola = queue.Queue()
+        detector = Detector(
+            silencio=VOZ_SILENCIO if silencio is None else silencio,
+            espera=VOZ_ESPERA if espera is None else espera,
+            piso=self.piso,
+        )
         with self._flujo(cola):
             while True:
                 try:
@@ -184,11 +196,38 @@ PEDIDO_GEMINI = (
     "Palabras que pueden aparecer: ")
 
 _modelo_local = None
+_claves_stt_reposo: dict[str, float] = {}
+_MARCADORES_CUOTA_STT = ("quota", "rate_limit", "rate limit", "resource_exhausted", "too many requests")
 
 
-def _error_api(nombre: str, e: Exception) -> ErrorVoz:
+def _ocultar_claves_stt(texto: str, claves: list[str] | None) -> str:
+    if not texto or not claves:
+        return texto
+    resultado = texto
+    for clave in sorted(claves, key=len, reverse=True):
+        if clave and clave in resultado:
+            resultado = resultado.replace(clave, "[clave-oculta]")
+    return resultado
+
+
+def _candidatas_stt(claves: list[str]) -> list[str]:
+    ahora = time.time()
+    activas = [c for c in claves if _claves_stt_reposo.get(c, 0.0) < ahora]
+    return activas or list(claves)
+
+
+def _es_cuota_stt(e: Exception) -> bool:
     codigo = getattr(e, "status_code", None)
-    mensaje = f"{nombre} no pudo transcribir ({codigo or type(e).__name__}): {str(e)[:140]}"
+    if codigo == 429:
+        return True
+    texto = str(e).lower()
+    return any(m in texto for m in _MARCADORES_CUOTA_STT)
+
+
+def _error_api(nombre: str, e: Exception, claves: list[str] | None = None) -> ErrorVoz:
+    codigo = getattr(e, "status_code", None)
+    detalle = _ocultar_claves_stt(str(e), claves)[:140]
+    mensaje = _ocultar_claves_stt(f"{nombre} no pudo transcribir ({codigo or type(e).__name__}): {detalle}", claves)
     return ErrorPermanente(mensaje) if codigo in (401, 403, 404) else ErrorVoz(mensaje)
 
 
@@ -209,40 +248,88 @@ def _transcribir_local(audio: np.ndarray) -> str:
 
 
 def _transcribir_groq(audio: np.ndarray) -> str:
-    clave = os.getenv("GROQ_API_KEY", "").strip()
-    if not clave:
+    claves = obtener_claves("GROQ_API_KEY")
+    if not claves:
         raise ErrorPermanente("falta GROQ_API_KEY en .env")
     from openai import APIError, OpenAI
-    cliente = OpenAI(api_key=clave, base_url="https://api.groq.com/openai/v1",
-                     timeout=TIEMPO_LLM, max_retries=1)
-    try:
-        r = cliente.audio.transcriptions.create(
-            model=VOZ_STT_MODELO, file=("voz.wav", a_wav(audio), "audio/wav"),
-            language="es", temperature=0, prompt=VOZ_VOCABULARIO)
-    except APIError as e:
-        raise _error_api("Groq", e) from e
-    return (getattr(r, "text", "") or "").strip()
+
+    wav_bytes = a_wav(audio)
+    fallos_perm: list[ErrorPermanente] = []
+    fallos_trans: list[ErrorVoz] = []
+    for clave in _candidatas_stt(claves):
+        cliente = OpenAI(api_key=clave, base_url="https://api.groq.com/openai/v1",
+                         timeout=TIEMPO_LLM, max_retries=1)
+        try:
+            r = cliente.audio.transcriptions.create(
+                model=VOZ_STT_MODELO, file=("voz.wav", wav_bytes, "audio/wav"),
+                language="es", temperature=0, prompt=VOZ_VOCABULARIO)
+        except APIError as e:
+            err = _error_api("Groq", e, claves)
+            codigo = getattr(e, "status_code", None)
+            if codigo in (401, 403, 404):
+                _claves_stt_reposo[clave] = time.time() + 3600
+                fallos_perm.append(err if isinstance(err, ErrorPermanente) else ErrorPermanente(str(err)))
+            else:
+                if _es_cuota_stt(e):
+                    _claves_stt_reposo[clave] = time.time() + 600
+                fallos_trans.append(err)
+            continue
+        _claves_stt_reposo.pop(clave, None)
+        return (getattr(r, "text", "") or "").strip()
+
+    if fallos_perm and not fallos_trans:
+        if len(fallos_perm) == 1:
+            raise fallos_perm[0]
+        raise ErrorPermanente("; ".join(str(f) for f in fallos_perm))
+    todos = fallos_trans + fallos_perm
+    if len(todos) == 1:
+        raise todos[0]
+    raise ErrorVoz("; ".join(str(f) for f in todos))
 
 
 def _transcribir_gemini(audio: np.ndarray) -> str:
-    """Gemini escucha el audio y devuelve el texto. Usa la clave que ya tienes."""
-    clave = os.getenv("GEMINI_API_KEY", "").strip()
-    if not clave:
+    """Gemini escucha el audio y devuelve el texto. Usa las claves configuradas con rotación."""
+    claves = obtener_claves("GEMINI_API_KEY")
+    if not claves:
         raise ErrorPermanente("falta GEMINI_API_KEY en .env")
     from openai import APIError, OpenAI
-    cliente = OpenAI(api_key=clave, base_url=GEMINI_URL, timeout=TIEMPO_LLM, max_retries=1)
-    try:
-        r = cliente.chat.completions.create(
-            model=VOZ_STT_GEMINI, temperature=0,
-            messages=[{"role": "user", "content": [
-                {"type": "text", "text": PEDIDO_GEMINI + VOZ_VOCABULARIO},
-                {"type": "input_audio", "input_audio": {
-                    "data": base64.b64encode(a_wav(audio)).decode(), "format": "wav"}},
-            ]}])
-    except APIError as e:
-        raise _error_api("Gemini", e) from e
-    texto = ((r.choices[0].message.content if r.choices else "") or "").strip().strip('"«»“”')
-    return "" if "[nada]" in texto.lower() else texto
+
+    audio_b64 = base64.b64encode(a_wav(audio)).decode()
+    fallos_perm: list[ErrorPermanente] = []
+    fallos_trans: list[ErrorVoz] = []
+    for clave in _candidatas_stt(claves):
+        cliente = OpenAI(api_key=clave, base_url=GEMINI_URL, timeout=TIEMPO_LLM, max_retries=1)
+        try:
+            r = cliente.chat.completions.create(
+                model=VOZ_STT_GEMINI, temperature=0,
+                messages=[{"role": "user", "content": [
+                    {"type": "text", "text": PEDIDO_GEMINI + VOZ_VOCABULARIO},
+                    {"type": "input_audio", "input_audio": {
+                        "data": audio_b64, "format": "wav"}},
+                ]}])
+        except APIError as e:
+            err = _error_api("Gemini", e, claves)
+            codigo = getattr(e, "status_code", None)
+            if codigo in (401, 403, 404):
+                _claves_stt_reposo[clave] = time.time() + 3600
+                fallos_perm.append(err if isinstance(err, ErrorPermanente) else ErrorPermanente(str(err)))
+            else:
+                if _es_cuota_stt(e):
+                    _claves_stt_reposo[clave] = time.time() + 600
+                fallos_trans.append(err)
+            continue
+        _claves_stt_reposo.pop(clave, None)
+        texto = ((r.choices[0].message.content if r.choices else "") or "").strip().strip('"«»“”')
+        return "" if "[nada]" in texto.lower() else texto
+
+    if fallos_perm and not fallos_trans:
+        if len(fallos_perm) == 1:
+            raise fallos_perm[0]
+        raise ErrorPermanente("; ".join(str(f) for f in fallos_perm))
+    todos = fallos_trans + fallos_perm
+    if len(todos) == 1:
+        raise todos[0]
+    raise ErrorVoz("; ".join(str(f) for f in todos))
 
 
 MOTORES = {"groq": _transcribir_groq, "gemini": _transcribir_gemini, "local": _transcribir_local}

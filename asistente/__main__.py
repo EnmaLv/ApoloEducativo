@@ -12,7 +12,8 @@ import sys
 
 from . import config
 from .agente import Agente
-from .config import ARCHIVO_HISTORIAL, ARCHIVO_PID, ARCHIVO_REGISTRO, ES_WINDOWS, NOMBRE, VOZ_NOMBRE, VOZ_STT, VOZ_TTS
+from .config import (ARCHIVO_HISTORIAL, ARCHIVO_PID, ARCHIVO_REGISTRO, ES_WINDOWS, NOMBRE, VOZ_NOMBRE,
+                     VOZ_STT, VOZ_TTS, obtener_claves)
 from .historial import Historial
 from .herramientas import REGISTRO
 from .llm import CadenaLLM, ErrorLLM
@@ -206,8 +207,7 @@ def modo_live(agente: Agente, llm: CadenaLLM, servicio: bool = False) -> int:
     historial = Historial(ARCHIVO_HISTORIAL)
 
     try:
-        clave_gemini = os.getenv("GEMINI_API_KEY", "").strip()
-        if clave_gemini:
+        if obtener_claves("GEMINI_API_KEY"):
             try:
                 from .voz.live import SesionLive
                 rc = SesionLive(

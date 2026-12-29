@@ -25,10 +25,12 @@ import time
 from collections import deque
 
 from ..config import ARCHIVO_PID, DIR_DATOS, ES_WINDOWS, NOMBRE, VOZ_CONFIRMAR
+from ..escritorio.accion import FRENO, AccionAbortada, sincronizar_texto_incremental
 from ..llm import ErrorLLM
 from ..registro import registrar
 from . import ErrorSinMicrofono, ErrorVoz
 from .hablar import notificar
+from .seguimiento import SEGUIMIENTO, GestorSeguimiento
 from .texto import es_alucinacion, interpretar_confirmacion, para_hablar, separar
 
 GRIS, AMARILLO, VERDE, ROJO, NEGRITA, FIN = "\033[90m", "\033[33m", "\033[32m", "\033[31m", "\033[1m", "\033[0m"
@@ -172,7 +174,9 @@ class _SinChat:
 
 class SesionVoz:
     def __init__(self, agente, microfono, voz, transcribir, eventos: Eventos, llm=None, imprimir=print,
-                 ui=None, teclado: bool = True, historial=None, chat=None):
+                 ui=None, teclado: bool = True, historial=None, chat=None,
+                 seguimiento: GestorSeguimiento = SEGUIMIENTO,
+                 sincronizar_fn=sincronizar_texto_incremental):
         self.agente, self.mic, self.voz, self.transcribir = agente, microfono, voz, transcribir
         self.eventos, self.llm, self.imprimir = eventos, llm, imprimir
         self.ui = ui or _SinBurbuja()       # la burbuja en pantalla, si la hay
@@ -180,6 +184,8 @@ class SesionVoz:
         self.historial = historial          # dónde se guarda la conversación
         self.teclado = teclado              # False = servicio en segundo plano, sin terminal
         self.origen = "voz"                 # por dónde llegó la petición en curso: voz | chat | terminal
+        self.seguimiento = seguimiento
+        self.sincronizar_fn = sincronizar_fn
         agente.modo_voz = True
         agente.ctx.confirmar = self.confirmar
 
@@ -328,9 +334,94 @@ class SesionVoz:
         else:
             inicio = time.monotonic()
             terminado = self.voz.decir(hablado, parar=self.eventos.hay)
+        if self.seguimiento.activo and origen == "voz":
+            self._acompanar_en_vivo()
+            return
         if terminado:                             # si lo interrumpieron, la burbuja sigue: viene otra frase
             sin_voz = time.monotonic() - inicio < 0.6
             self.ui.ocultar(max(4.0, len(respuesta) / 14) if sin_voz or pantalla else 2.5)
+
+    def _grabar_clausula_viva(self):
+        try:
+            return self.mic.grabar(parar=self.eventos.hay, silencio=0.42, espera=8.0)
+        except TypeError:
+            return self.mic.grabar(parar=self.eventos.hay)
+
+    def _acompanar_en_vivo(self) -> None:
+        """Bucle continuo manos libres mientras `self.seguimiento.activo` está encendido."""
+        esperas_silencio = 0
+        while self.seguimiento.activo:
+            if self.eventos.hay():
+                if self.eventos.tomar_si("voz"):
+                    self.seguimiento.detener()
+                    self._aviso("Seguimiento detenido.")
+                    self.voz.decir("Listo.")
+                break
+
+            self.ui.mostrar(
+                "escuchando",
+                pista=f"Escucha continua ({self.seguimiento.modo}) · habla con naturalidad",
+            )
+            try:
+                audio = self._grabar_clausula_viva()
+            except ErrorSinMicrofono as e:
+                self.seguimiento.detener()
+                self._aviso(f"No encuentro un micrófono: {e}", ROJO, 5)
+                break
+            except ErrorVoz as e:
+                self._aviso(str(e), ROJO, 5)
+                break
+
+            if audio is None:
+                esperas_silencio += 1
+                if self.eventos.hay():
+                    continue
+                if esperas_silencio >= 3:
+                    esperas_silencio = 0
+                    self.ui.mostrar(
+                        "escuchando",
+                        pista=f"Sigo escuchando ({self.seguimiento.modo}) · di cuando termines",
+                    )
+                continue
+
+            esperas_silencio = 0
+            try:
+                clausula = self.transcribir(audio)
+            except ErrorVoz as e:
+                self._aviso(str(e), ROJO, 5)
+                continue
+
+            if not clausula or not clausula.strip() or es_alucinacion(clausula):
+                continue
+
+            self.imprimir(f"{VERDE}tú (en vivo) > {FIN}{clausula}")
+            FRENO.armar()
+            try:
+                res = self.seguimiento.procesar_clausula_final(
+                    clausula,
+                    self.agente.llm,
+                    self.sincronizar_fn,
+                    ejecutar_agente_fn=lambda inst: self.agente.turno(inst),
+                )
+            except AccionAbortada as e:
+                self.seguimiento.detener()
+                self._aviso(str(e), AMARILLO, 4)
+                break
+
+            if res.accion == "continuar":
+                vista = res.texto_pantalla[-180:] if res.texto_pantalla else "Actualizado."
+                self.ui.mostrar("respuesta", usuario=clausula, texto=vista)
+                continue
+
+            if res.accion == "detener":
+                self._guardar("asistente", res.texto_pantalla or res.respuesta_voz or "Listo.")
+                self.voz.decir(res.respuesta_voz or "Listo.", parar=self.eventos.hay)
+                self.ui.ocultar(2.5)
+                break
+
+            if res.accion == "cambiar_tarea" and res.nueva_peticion:
+                self.atender(res.nueva_peticion, origen="voz")
+                break
 
     # --- pedir permiso ----------------------------------------------------
     def confirmar(self, texto: str) -> bool:
