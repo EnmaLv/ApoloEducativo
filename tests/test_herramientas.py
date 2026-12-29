@@ -2,14 +2,22 @@
 terminal: leer los últimos comandos y lanzar un comando en una ventana visible.
 Todo con programas falsos; no se abre ninguna terminal de verdad."""
 import os
+import re
 import stat
+import subprocess
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from entorno import TMP
 
-from asistente import config  # noqa: E402
+# En Windows Path.home() lee USERPROFILE (ignora HOME).
+os.environ["USERPROFILE"] = TMP
+os.environ["LOCALAPPDATA"] = str(Path(TMP) / "datos")
+os.environ["APPDATA"] = str(Path(TMP) / "AppData/Roaming")
+
+from asistente import config, seguridad  # noqa: E402
 from asistente.herramientas import Contexto, sistema  # noqa: E402
 from asistente.historial import PAGINA, Historial  # noqa: E402
 
@@ -84,28 +92,56 @@ class EnTerminal(unittest.TestCase):
     def setUp(self):
         self.bin = HOME / "bin_falso"
         self.bin.mkdir(exist_ok=True)
-        falsa = self.bin / "kitty"
-        falsa.write_text('#!/bin/sh\nexec "$@"\n')
-        falsa.chmod(falsa.stat().st_mode | stat.S_IEXEC)
         self._path = os.environ["PATH"]
-        os.environ["PATH"] = f"{self.bin}:{self._path}"
+        os.environ["PATH"] = f"{self.bin}{os.pathsep}{self._path}"
         os.environ.pop("TERMINAL", None)
         self.preguntas = []
         self.ctx = Contexto(lambda t: (self.preguntas.append(t), True)[1])
+        self._procesos = []
+        self._guion_win = sistema.GUION_TERMINAL_WIN
+        self._popen = sistema.subprocess.Popen
+        if config.ES_WINDOWS:
+            sistema.GUION_TERMINAL_WIN = self._guion_win.replace(
+                '$null = $Host.UI.RawUI.ReadKey("NoEcho,IncludeKeyDown")', ""
+            )
+            real_popen = self._popen
+
+            def popen_sin_ventana(*args, **kwargs):
+                kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                kwargs.setdefault("stdout", subprocess.DEVNULL)
+                kwargs.setdefault("stderr", subprocess.DEVNULL)
+                p = real_popen(*args, **kwargs)
+                self._procesos.append(p)
+                return p
+
+            sistema.subprocess.Popen = popen_sin_ventana
+        else:
+            falsa = self.bin / "kitty"
+            falsa.write_text('#!/bin/sh\nexec "$@"\n')
+            falsa.chmod(falsa.stat().st_mode | stat.S_IEXEC)
 
     def tearDown(self):
+        sistema.GUION_TERMINAL_WIN = self._guion_win
+        sistema.subprocess.Popen = self._popen
+        for p in self._procesos:
+            try:
+                p.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                p.kill()
+                p.wait(timeout=2)
         os.environ["PATH"] = self._path
 
     def _esperar_fin(self):
         codigo = Path(f"{config.ARCHIVO_TERMINAL}.codigo")
-        for _ in range(60):
+        for _ in range(100):
             if codigo.exists():
                 return
             time.sleep(0.05)
         self.fail("el comando no terminó")
 
     def test_ejecuta_a_la_vista_y_luego_se_puede_preguntar_como_quedo(self):
-        respuesta = sistema.ejecutar_en_terminal(self.ctx, "echo instalando; echo listo")
+        with patch.object(seguridad, "SEGURIDAD_MODO", "estricto"):
+            respuesta = sistema.ejecutar_en_terminal(self.ctx, "echo instalando; echo listo")
         self.assertIn("Todavía no sabes cómo terminó", respuesta)
         self.assertIn("echo instalando; echo listo", self.preguntas[0])      # se confirmó el comando exacto
         self._esperar_fin()
@@ -116,11 +152,18 @@ class EnTerminal(unittest.TestCase):
     def test_informa_del_error(self):
         sistema.ejecutar_en_terminal(self.ctx, "ls /carpeta/que/no/existe")
         self._esperar_fin()
-        self.assertIn("código 2", sistema.resultado_terminal(self.ctx))
+        resultado = sistema.resultado_terminal(self.ctx)
+        if config.ES_WINDOWS:
+            self.assertRegex(resultado, r"código [1-9]\d*")
+        else:
+            self.assertIn("código 2", resultado)
 
     def test_sudo_pide_permiso_y_avisa_de_la_contrasena(self):
-        (self.bin / "sudo").write_text('#!/bin/sh\necho "sudo recibió: $@"\n')
-        (self.bin / "sudo").chmod(0o755)
+        if config.ES_WINDOWS:
+            (self.bin / "sudo.cmd").write_bytes("@echo off\r\nchcp 65001 >nul\r\necho sudo recibió: %*\r\n".encode("utf-8"))
+        else:
+            (self.bin / "sudo").write_text('#!/bin/sh\necho "sudo recibió: $@"\n')
+            (self.bin / "sudo").chmod(0o755)
         sistema.ejecutar_en_terminal(self.ctx, "sudo pacman -S vlc")
         self.assertIn("contraseña de administrador", self.preguntas[0])
         self._esperar_fin()
@@ -128,7 +171,9 @@ class EnTerminal(unittest.TestCase):
 
     def test_sin_permiso_no_se_abre_nada(self):
         Path(f"{config.ARCHIVO_TERMINAL}.codigo").unlink(missing_ok=True)
-        self.assertIn("NO autorizó", sistema.ejecutar_en_terminal(NO, "touch nada"))
+        orden = f"New-Item -ItemType File -Force -Path '{HOME / 'nada'}'" if config.ES_WINDOWS else "touch nada"
+        with patch.object(seguridad, "SEGURIDAD_MODO", "estricto"):
+            self.assertIn("NO autorizó", sistema.ejecutar_en_terminal(NO, orden))
         time.sleep(0.2)
         self.assertFalse((HOME / "nada").exists())
 

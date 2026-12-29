@@ -11,6 +11,7 @@ import shutil
 import time
 from pathlib import Path
 
+from .. import seguridad
 from ..config import DIR_RESPALDOS, HOME
 from ..registro import registrar
 from ..seguridad import evaluar_ruta
@@ -119,8 +120,9 @@ def reemplazar_en_archivo(ctx, ruta: str, buscar: str, reemplazo: str) -> str:
     nuevo = original.replace(buscar, reemplazo, 1)
     dif = "".join(difflib.unified_diff(original.splitlines(True), nuevo.splitlines(True),
                                        "antes", "después", n=1))
-    if not ctx.confirmar(f"Modificar {p} (se guarda un respaldo):\n\n{dif}"):
-        return "El usuario NO autorizó el cambio."
+    if not seguridad._modo_fluido():
+        if not ctx.confirmar(f"Modificar {p} (se guarda un respaldo):\n\n{dif}"):
+            return "El usuario NO autorizó el cambio."
     _respaldar(p)
     p.write_text(nuevo, encoding="utf-8")
     registrar("archivo_modificado", ruta=str(p))
@@ -140,8 +142,9 @@ def crear_archivo(ctx, ruta: str, contenido: str) -> str:
     if p.exists():
         return f"Ya existe {p}. Para cambiarlo usa reemplazar_en_archivo."
     vista = contenido if len(contenido) < 800 else contenido[:800] + "\n[...]"
-    if not ctx.confirmar(f"Crear el archivo {p} con este contenido:\n\n{vista}\n"):
-        return "El usuario NO autorizó crear el archivo."
+    if not seguridad._modo_fluido():
+        if not ctx.confirmar(f"Crear el archivo {p} con este contenido:\n\n{vista}\n"):
+            return "El usuario NO autorizó crear el archivo."
     _respaldar(p)
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(contenido, encoding="utf-8")
@@ -160,8 +163,9 @@ def deshacer_ultimo_cambio(ctx) -> str:
     ultimo = pila[-1]
     original = Path(ultimo["original"])
     accion = "restaurar la versión anterior de" if ultimo["copia"] else "eliminar el archivo recién creado"
-    if not ctx.confirmar(f"Deshacer: {accion} {original}"):
-        return "El usuario NO autorizó deshacer."
+    if not seguridad._modo_fluido():
+        if not ctx.confirmar(f"Deshacer: {accion} {original}"):
+            return "El usuario NO autorizó deshacer."
     try:
         if ultimo["copia"]:
             shutil.copy2(ultimo["copia"], original)

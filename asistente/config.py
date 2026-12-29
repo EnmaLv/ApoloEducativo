@@ -28,6 +28,10 @@ ARCHIVO_TERMINAL = DIR_DATOS / "terminal.log"           # salida del último com
 # sudo, que se ejecutan en una terminal visible donde la persona escribe su
 # contraseña. Con ADMIN=0 nunca los lanza: solo dice cuál es el comando.
 ADMIN = os.getenv("ADMIN", "1") != "0"
+# Política de ejecución: "fluido" ejecuta acciones normales sin pedir confirmación
+# (mantiene bloqueos catastróficos y confirmación para sudo/elevación);
+# "estricto" pide confirmación para todo lo que no sea de solo lectura.
+SEGURIDAD_MODO = os.getenv("SEGURIDAD_MODO", "fluido").strip().lower()
 # Con HISTORIAL_TERMINAL=1 puede leer los últimos comandos que escribiste en la
 # terminal (para explicártelos). Con 0, no.
 HISTORIAL_TERMINAL = os.getenv("HISTORIAL_TERMINAL", "1") != "0"
@@ -79,12 +83,18 @@ VOZ_VELOCIDAD = os.getenv("VOZ_VELOCIDAD", "+8%")
 VOZ_PIPER_MODELO = os.getenv("VOZ_PIPER_MODELO", "")         # ruta a un .onnx de Piper
 # Micrófono
 VOZ_UMBRAL = float(os.getenv("VOZ_UMBRAL", "350"))           # volumen mínimo para contar como voz
-VOZ_SILENCIO = float(os.getenv("VOZ_SILENCIO", "1.2"))       # segundos callado = terminaste de hablar
+VOZ_SILENCIO = float(os.getenv("VOZ_SILENCIO", "0.65"))      # segundos callado = terminaste de hablar
 VOZ_ESPERA = float(os.getenv("VOZ_ESPERA", "7"))             # segundos esperando a que empieces
 VOZ_MAXIMO = float(os.getenv("VOZ_MAXIMO", "30"))            # duración máxima de una frase
 VOZ_DISPOSITIVO = os.getenv("VOZ_DISPOSITIVO") or None       # nombre o número; vacío = el predeterminado
 VOZ_TONOS = os.getenv("VOZ_TONOS", "1") != "0"               # pitido al empezar y terminar de escuchar
 VOZ_CONFIRMAR = os.getenv("VOZ_CONFIRMAR", "voz")            # voz | teclado
+# Modo de voz y visión en tiempo real (Skydive / Gemini Live)
+VOZ_MODO = os.getenv("VOZ_MODO", "turnos").strip().lower()   # turnos | live
+VOZ_LIVE_MODELO = os.getenv("VOZ_LIVE_MODELO", "gemini-live-1").strip()
+LIVE_VISION = os.getenv("LIVE_VISION", "1") != "0"
+LIVE_FPS = float(os.getenv("LIVE_FPS", "1.0"))
+PANTALLA_MAX_LADO = int(os.getenv("PANTALLA_MAX_LADO", "1280"))
 ARCHIVO_PID = DIR_DATOS / "pid"                              # para el atajo de teclado global
 
 # Variables que nunca se heredan a los comandos que ejecuta el asistente,

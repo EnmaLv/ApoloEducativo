@@ -4,18 +4,26 @@ El micrófono, el reconocimiento y el sintetizador se sustituyen por versiones
 falsas; lo que se prueba es la lógica: cuándo corta la grabación, qué se lee
 en voz alta, cómo se pide permiso hablando.
 """
+import os
 import sys
 import types
 import unittest
 import wave
 import io
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 
 from entorno import TMP
 
+# En Windows Path.home() lee USERPROFILE (ignora HOME).
+os.environ["USERPROFILE"] = TMP
+os.environ["LOCALAPPDATA"] = str(Path(TMP) / "datos")
+
+from asistente import seguridad  # noqa: E402
 from asistente.agente import Agente, instrucciones  # noqa: E402
+from asistente.config import ES_WINDOWS  # noqa: E402
 from asistente.voz import ErrorVoz, hablar  # noqa: E402
 from asistente.voz.escuchar import FRECUENCIA, MUESTRAS_BLOQUE, Detector, a_wav  # noqa: E402
 from asistente.voz.sesion import Eventos, SesionVoz  # noqa: E402
@@ -24,6 +32,10 @@ from test_agente import ModeloFalso, decir, pedir  # noqa: E402
 
 HOME = Path(TMP)
 rng = np.random.default_rng(7)
+
+
+def _cmd_crear(ruta: Path) -> str:
+    return f"New-Item -ItemType File -Force -Path '{ruta}'" if ES_WINDOWS else f"touch {ruta}"
 
 
 def sonido(segundos: float, volumen: float) -> list[np.ndarray]:
@@ -219,7 +231,8 @@ class Sintesis(unittest.TestCase):
 
         self._edge, self._flujo = sys.modules.get("edge_tts"), hablar.EN_FLUJO
         sys.modules["edge_tts"] = types.SimpleNamespace(Communicate=Comunicacion)
-        hablar.EN_FLUJO = [["tee", str(self.salida)]]
+        escribir_bytes = f"import sys, pathlib; pathlib.Path({str(self.salida)!r}).write_bytes(sys.stdin.buffer.read())"
+        hablar.EN_FLUJO = [[sys.executable, "-c", escribir_bytes]]
 
     def tearDown(self):
         hablar.EN_FLUJO = self._flujo
@@ -234,7 +247,7 @@ class Sintesis(unittest.TestCase):
         self.assertEqual(self.textos[0][0], "Listo, abrí mods.")
 
     def test_se_puede_interrumpir(self):
-        hablar.EN_FLUJO = [["sleep", "30"]]
+        hablar.EN_FLUJO = [[sys.executable, "-c", "import time; time.sleep(30)"]]
         self.assertFalse(hablar.Voz("edge").decir("un texto largo", parar=lambda: True))
 
     def test_si_falla_no_tumba_al_asistente(self):
@@ -246,7 +259,7 @@ class Sintesis(unittest.TestCase):
                 raise OSError("sin internet")
                 yield
         sys.modules["edge_tts"] = types.SimpleNamespace(Communicate=Rota)
-        hablar.EN_FLUJO = [["cat"]]
+        hablar.EN_FLUJO = [[sys.executable, "-c", "import sys; sys.stdin.buffer.read()"]]
         self.assertTrue(hablar.Voz("edge").decir("hola"))      # avisa y sigue
         hablar.EN_FLUJO = [["reproductor-que-no-existe"]]
         self.assertTrue(hablar.Voz("edge").decir("hola"))
@@ -257,13 +270,13 @@ class Sintesis(unittest.TestCase):
             def __init__(self, *a, **k):
                 raise ValueError("Invalid voice 'es-XX'.")
         sys.modules["edge_tts"] = types.SimpleNamespace(Communicate=Invalida)
-        hablar.EN_FLUJO = [["cat"]]
+        hablar.EN_FLUJO = [[sys.executable, "-c", "import sys; sys.stdin.buffer.read()"]]
         with self.assertRaises(ErrorVoz) as error:
             hablar.Voz("edge").decir("hola", estricto=True)
         self.assertIn("Invalid voice", str(error.exception))
 
     def test_reproductor_que_falla_se_avisa(self):
-        hablar.EN_FLUJO = [["sh", "-c", "cat >/dev/null; exit 2"]]
+        hablar.EN_FLUJO = [[sys.executable, "-c", "import sys; sys.stdin.buffer.read(); sys.exit(2)"]]
         with self.assertRaises(ErrorVoz):
             hablar.Voz("edge").decir("hola", estricto=True)
 
@@ -395,19 +408,22 @@ class Conversacion(unittest.TestCase):
 
     def test_permiso_por_voz_concedido(self):
         objetivo = HOME / "voz_si.txt"
-        _, voz, _, pantalla = sesion([pedir("ejecutar_comando", comando=f"touch {objetivo}"), decir("Hecho.")],
-                                     ["crea el archivo", "sí, confirmo"], [("voz",)])
+        cmd = _cmd_crear(objetivo)
+        with patch.object(seguridad, "SEGURIDAD_MODO", "estricto"):
+            _, voz, _, pantalla = sesion([pedir("ejecutar_comando", comando=cmd), decir("Hecho.")],
+                                         ["crea el archivo", "sí, confirmo"], [("voz",)])
         self.assertTrue(objetivo.exists())
         self.assertIn("Di confirmo o cancela", voz.dicho[0])
-        self.assertIn(f"touch {objetivo}", pantalla)          # el comando exacto siempre en pantalla
-        self.assertNotIn("touch", voz.dicho[0])                # y no se deletrea por voz
+        self.assertIn(cmd, pantalla)          # el comando exacto siempre en pantalla
+        self.assertNotIn("New-Item" if ES_WINDOWS else "touch", voz.dicho[0])  # y no se deletrea por voz
 
     def test_permiso_por_voz_negado_o_no_entendido(self):
-        for respuestas in (["cancela"], ["eh qué", "mmm no sé qué decir"], ["[Música]", ""]):
-            objetivo = HOME / "voz_no.txt"
-            _, voz, _, _ = sesion([pedir("ejecutar_comando", comando=f"touch {objetivo}"), decir("Vale.")],
-                                  ["crea el archivo", *respuestas], [("voz",)])
-            self.assertFalse(objetivo.exists(), respuestas)
+        with patch.object(seguridad, "SEGURIDAD_MODO", "estricto"):
+            for respuestas in (["cancela"], ["eh qué", "mmm no sé qué decir"], ["[Música]", ""]):
+                objetivo = HOME / "voz_no.txt"
+                _, voz, _, _ = sesion([pedir("ejecutar_comando", comando=_cmd_crear(objetivo)), decir("Vale.")],
+                                      ["crea el archivo", *respuestas], [("voz",)])
+                self.assertFalse(objetivo.exists(), respuestas)
 
     def test_lo_bloqueado_sigue_bloqueado_aunque_se_confirme_por_voz(self):
         agente, voz, _, _ = sesion([pedir("ejecutar_comando", comando="rm -rf ~"), decir("No puedo hacer eso.")],
@@ -433,10 +449,12 @@ class Conversacion(unittest.TestCase):
     def test_el_permiso_se_ve_entero_en_la_burbuja(self):
         ui = BurbujaFalsa()
         objetivo = HOME / "voz_burbuja.txt"
-        sesion([pedir("ejecutar_comando", comando=f"touch {objetivo}"), decir("Hecho.")],
-               ["crea el archivo", "confirmo"], [("voz",)], ui=ui)
+        cmd = _cmd_crear(objetivo)
+        with patch.object(seguridad, "SEGURIDAD_MODO", "estricto"):
+            sesion([pedir("ejecutar_comando", comando=cmd), decir("Hecho.")],
+                   ["crea el archivo", "confirmo"], [("voz",)], ui=ui)
         permisos = [d for e, d in ui.vistos if e == "permiso"]
-        self.assertIn(f"touch {objetivo}", permisos[0]["texto"])
+        self.assertIn(cmd, permisos[0]["texto"])
         self.assertIn("Te escucho", permisos[1]["pista"])
         self.assertTrue(objetivo.exists())
 
@@ -445,8 +463,9 @@ class Conversacion(unittest.TestCase):
         anterior, modulo.VOZ_CONFIRMAR = modulo.VOZ_CONFIRMAR, "teclado"
         try:
             objetivo = HOME / "voz_servicio.txt"
-            sesion([pedir("ejecutar_comando", comando=f"touch {objetivo}"), decir("Hecho.")],
-                   ["crea el archivo", "confirmo"], [("voz",)], teclado=False)
+            with patch.object(seguridad, "SEGURIDAD_MODO", "estricto"):
+                sesion([pedir("ejecutar_comando", comando=_cmd_crear(objetivo)), decir("Hecho.")],
+                       ["crea el archivo", "confirmo"], [("voz",)], teclado=False)
             self.assertTrue(objetivo.exists())
         finally:
             modulo.VOZ_CONFIRMAR = anterior
@@ -474,17 +493,19 @@ class Conversacion(unittest.TestCase):
 
     def test_permiso_con_botones_del_chat(self):
         from asistente.historial import Historial
-        for respuesta, debe_existir in ((("permiso", True), True), (("permiso", False), False),
-                                        (("chat", "sí, dale"), True), (("chat_cerrado", None), False)):
-            objetivo = HOME / f"chat_{respuesta[0]}_{debe_existir}.txt"
-            chat, h = ChatFalso(), Historial(HOME / "chat3.db")
-            _, voz, _, _ = sesion([pedir("ejecutar_comando", comando=f"touch {objetivo}"), decir("Hecho.")], [],
-                                  [("chat", "crea el archivo"), respuesta], chat=chat, historial=h)
-            self.assertEqual(objetivo.exists(), debe_existir, respuesta)
-            self.assertEqual(voz.dicho, [])                                # el permiso tampoco se pide por voz
-            pedido = [m for m in chat.enviado if m.get("evento") == "permiso"][0]
-            self.assertIn(f"touch {objetivo}", pedido["texto"])
-            self.assertIn("Autorizaste" if debe_existir else "No autorizaste", [m["texto"] for m in h.pagina() if m["rol"] == "aviso"][-1])
+        with patch.object(seguridad, "SEGURIDAD_MODO", "estricto"):
+            for respuesta, debe_existir in ((("permiso", True), True), (("permiso", False), False),
+                                            (("chat", "sí, dale"), True), (("chat_cerrado", None), False)):
+                objetivo = HOME / f"chat_{respuesta[0]}_{debe_existir}.txt"
+                cmd = _cmd_crear(objetivo)
+                chat, h = ChatFalso(), Historial(HOME / "chat3.db")
+                _, voz, _, _ = sesion([pedir("ejecutar_comando", comando=cmd), decir("Hecho.")], [],
+                                      [("chat", "crea el archivo"), respuesta], chat=chat, historial=h)
+                self.assertEqual(objetivo.exists(), debe_existir, respuesta)
+                self.assertEqual(voz.dicho, [])                                # el permiso tampoco se pide por voz
+                pedido = [m for m in chat.enviado if m.get("evento") == "permiso"][0]
+                self.assertIn(cmd, pedido["texto"])
+                self.assertIn("Autorizaste" if debe_existir else "No autorizaste", [m["texto"] for m in h.pagina() if m["rol"] == "aviso"][-1])
 
     def test_sin_microfono_ofrece_el_chat_en_vez_de_un_error_tecnico(self):
         chat, ui = ChatFalso(abierta=False), BurbujaFalsa()

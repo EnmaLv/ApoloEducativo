@@ -104,10 +104,12 @@ read -n 1 -s -r -p " Pulsa una tecla para cerrar."
 GUION_TERMINAL_WIN = r'''
 Write-Host "$env:ASISTENTE_NOMBRE va a ejecutar:`n`n    $env:ASISTENTE_ORDEN`n" -ForegroundColor White
 Remove-Item -Force -ErrorAction SilentlyContinue "$env:ASISTENTE_SALIDA.codigo"
+$global:LASTEXITCODE = $null
+$Error.Clear()
 $codigo = 0
 try {
     & ([ScriptBlock]::Create($env:ASISTENTE_ORDEN)) 2>&1 | Tee-Object -FilePath $env:ASISTENTE_SALIDA
-    if ($null -ne $LASTEXITCODE) { $codigo = $LASTEXITCODE } elseif (-not $?) { $codigo = 1 }
+    if ($null -ne $LASTEXITCODE) { $codigo = $LASTEXITCODE } elseif (-not $? -or $Error.Count -gt 0) { $codigo = 1 }
 } catch {
     $_ | Out-String | Tee-Object -FilePath $env:ASISTENTE_SALIDA -Append
     $codigo = 1
@@ -195,12 +197,14 @@ SECRETO = re.compile(r"(?i)((?:pass(?:word|wd)?|token|secret|api[_-]?key|clave|c
 def _leer_historial_shell() -> tuple[str, list[str]]:
     """Devuelve (nombre de la shell, comandos del más viejo al más nuevo)."""
     if ES_WINDOWS:
-        appdata = Path(os.getenv("APPDATA") or (HOME / "AppData/Roaming"))
-        ps_hist = appdata / "Microsoft/Windows/PowerShell/PSReadLine/ConsoleHost_history.txt"
-        if not ps_hist.is_file():
-            return "", []
-        lineas = ps_hist.read_bytes()[-60000:].decode("utf-8", errors="replace").splitlines()
-        return "powershell", [l.strip() for l in lineas if l.strip()]
+        ps_hist = HOME / "AppData/Roaming/Microsoft/Windows/PowerShell/PSReadLine/ConsoleHost_history.txt"
+        if not ps_hist.is_file() and HOME.resolve() == Path.home().resolve():
+            appdata = os.getenv("APPDATA")
+            if appdata:
+                ps_hist = Path(appdata) / "Microsoft/Windows/PowerShell/PSReadLine/ConsoleHost_history.txt"
+        if ps_hist.is_file():
+            lineas = ps_hist.read_bytes()[-60000:].decode("utf-8", errors="replace").splitlines()
+            return "powershell", [l.strip() for l in lineas if l.strip()]
     candidatos = [("fish", HOME / ".local/share/fish/fish_history"), ("zsh", HOME / ".zsh_history"),
                   ("bash", HOME / ".bash_history")]
     existentes = [(n, r) for n, r in candidatos if r.is_file()]

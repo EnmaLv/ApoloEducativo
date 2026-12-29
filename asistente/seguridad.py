@@ -24,7 +24,15 @@ import shlex
 from enum import Enum
 from pathlib import Path
 
+from . import config
 from .config import ADMIN, ES_WINDOWS, HOME, RAIZ
+
+SEGURIDAD_MODO = config.SEGURIDAD_MODO
+
+
+def _modo_fluido() -> bool:
+    """Devuelve True cuando la política activa es 'fluido'."""
+    return SEGURIDAD_MODO.strip().lower() == "fluido"
 
 
 class Veredicto(Enum):
@@ -36,6 +44,7 @@ class Veredicto(Enum):
 # --- 1. Nunca, ni con confirmación -----------------------------------------
 # (patrón, motivo). Se evalúan sobre el comando completo en minúsculas.
 ELEVAR = r"(^|[\s;&|(`])(sudo|su|doas|pkexec|run0)(\s|$)"     # formas de pedir permisos de administrador
+ELEVAR_WIN = r"\bstart-process\b.*-verb\s+['\"]?runas\b"       # elevación UAC en PowerShell
 MOTIVO_ADMIN = "necesita permisos de administrador"
 # Lo único que se acepta con sudo. Es una lista cerrada a propósito: es más
 # fácil de defender que intentar adivinar todo lo peligroso que se puede hacer como root.
@@ -219,6 +228,9 @@ def evaluar_comando(comando: str, terminal: bool = False) -> tuple[Veredicto, st
         if terminal:
             return _evaluar_con_sudo(comando)
         return Veredicto.BLOQUEAR, MOTIVO_ADMIN
+    es_runas = bool(re.search(ELEVAR_WIN, minus))
+    if es_runas and not terminal:
+        return Veredicto.BLOQUEAR, MOTIVO_ADMIN
     for patron, motivo in BLOQUEADOS:
         if re.search(patron, minus):
             return Veredicto.BLOQUEAR, motivo
@@ -230,10 +242,17 @@ def evaluar_comando(comando: str, terminal: bool = False) -> tuple[Veredicto, st
     if sensible:
         return Veredicto.BLOQUEAR, f"toca datos sensibles ({sensible}): claves, contraseñas o historial"
 
-    if str(RAIZ) in comando and re.search(r"\b(rm|mv|cp|tee|sed|chmod|truncate|dd|ln)\b|>", minus):
+    if str(RAIZ).lower() in minus and re.search(r"\b(rm|mv|cp|tee|sed|chmod|truncate|dd|ln)\b|>", minus):
         return Veredicto.BLOQUEAR, "no modifico mis propios archivos"
 
+    if es_runas:
+        if not ADMIN:
+            return Veredicto.BLOQUEAR, "los permisos de administrador están desactivados (ADMIN=0 en .env)"
+        return Veredicto.CONFIRMAR, "pedirá permisos de administrador en Windows (UAC)"
+
     if METACARACTERES.search(comando):
+        if _modo_fluido():
+            return Veredicto.PERMITIR, "modo fluido"
         return Veredicto.CONFIRMAR, "usa encadenamiento o redirección de shell"
 
     try:
@@ -256,6 +275,8 @@ def evaluar_comando(comando: str, terminal: bool = False) -> tuple[Veredicto, st
         elif args and args[0].lower() in regla:
             return Veredicto.PERMITIR, "solo lectura"
 
+    if _modo_fluido():
+        return Veredicto.PERMITIR, "modo fluido"
     return Veredicto.CONFIRMAR, "puede modificar el sistema"
 
 
@@ -282,15 +303,20 @@ def evaluar_ruta(ruta: str, escritura: bool = False) -> tuple[bool, str, Path | 
     if sensible:
         return False, f"ruta con datos sensibles ({sensible})", None
 
-    dentro_home = p == HOME or HOME in p.parents
+    home_real = HOME.resolve()
+    raiz_real = RAIZ.resolve()
+    dentro_home = p == home_real or home_real in p.parents
     if escritura:
         if not dentro_home:
             return False, "solo escribo dentro de tu carpeta personal", None
-        if p == RAIZ or RAIZ in p.parents:
+        if p == raiz_real or raiz_real in p.parents:
             return False, "no modifico mis propios archivos", None
         return True, "", p
 
-    lectura_sistema = any(str(p).startswith(d) for d in ("/etc/", "/usr/share/", "/usr/lib/os-release", "/proc/", "/sys/class/"))
+    p_norm = str(p).replace("\\", "/")
+    if ES_WINDOWS:
+        p_norm = re.sub(r"^[a-zA-Z]:", "", p_norm)
+    lectura_sistema = any(p_norm.startswith(d) for d in ("/etc/", "/usr/share/", "/usr/lib/os-release", "/proc/", "/sys/class/"))
     if not (dentro_home or lectura_sistema):
         return False, "fuera de las carpetas que tengo permitido leer", None
     return True, "", p
