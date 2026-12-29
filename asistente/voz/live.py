@@ -18,7 +18,6 @@ import base64
 import inspect
 import json
 import os
-import re
 import ssl
 import threading
 import time
@@ -250,6 +249,7 @@ class EventoLive:
     call_id: str = ""
     nombre: str = ""
     args: dict = field(default_factory=dict)
+    transcript_id: str = ""
 
 
 class ClienteGeminiLive:
@@ -291,6 +291,7 @@ class ClienteGeminiLive:
         self._fuentes_transcripcion: dict[str, str] = {}
         self._texto_transcripcion: dict[str, str] = {}
         self._texto_interim: dict[str, str] = {}
+        self._ultimo_tid_usuario: str = ""
 
     @property
     def es_duplex(self) -> bool:
@@ -368,6 +369,7 @@ class ClienteGeminiLive:
         self._fuentes_transcripcion.clear()
         self._texto_transcripcion.clear()
         self._texto_interim.clear()
+        self._ultimo_tid_usuario = ""
 
         try:
             self._ws = await self._abrir_ws()
@@ -543,14 +545,18 @@ class ClienteGeminiLive:
             self._fuentes_transcripcion[tid] = src
             self._texto_transcripcion[tid] = ""
             self._texto_interim[tid] = ""
+            if src == "user":
+                self._ultimo_tid_usuario = tid
             if self.es_duplex and src == "user":
-                salidas.append(EventoLive(tipo="interrumpido"))
+                salidas.append(EventoLive(tipo="interrumpido", transcript_id=tid))
             return salidas, None
 
         if et == "output.transcript.delta":
             tid = str(ev.get("transcript_id") or ev.get("id") or "_default")
             src = str(ev.get("source") or self._fuentes_transcripcion.get(tid, "model")).lower()
             self._fuentes_transcripcion[tid] = src
+            if src == "user":
+                self._ultimo_tid_usuario = tid
             delta = str(ev.get("text") or ev.get("delta") or "")
             ttype = str(ev.get("transcription_type") or "final").lower()
             if delta:
@@ -562,7 +568,7 @@ class ClienteGeminiLive:
                 vista = (self._texto_transcripcion.get(tid, "") + self._texto_interim.get(tid, "")).strip()
                 if vista:
                     tipo_ev = "transcripcion_usuario" if src == "user" else "transcripcion_modelo"
-                    salidas.append(EventoLive(tipo=tipo_ev, texto=vista, final=False))
+                    salidas.append(EventoLive(tipo=tipo_ev, texto=vista, final=False, transcript_id=tid))
             return salidas, None
 
         if et == "output.transcript.stop":
@@ -575,7 +581,7 @@ class ClienteGeminiLive:
                 texto_final = str(ev["text"]).strip()
             tipo_ev = "transcripcion_usuario" if src == "user" else "transcripcion_modelo"
             if texto_final:
-                salidas.append(EventoLive(tipo=tipo_ev, texto=texto_final, final=True))
+                salidas.append(EventoLive(tipo=tipo_ev, texto=texto_final, final=True, transcript_id=tid))
             if src == "model":
                 salidas.append(EventoLive(tipo="turno_completo"))
             return salidas, None
@@ -880,14 +886,7 @@ class SesionLive:
         self.agente = agente
         self.eventos = eventos
         if api_key is not None:
-            claves_limpias: list[str] = []
-            vistas: set[str] = set()
-            for parte in re.split(r"[,;\r\n]+", api_key):
-                limpia = parte.strip().strip("\"'").strip()
-                if limpia and limpia not in vistas:
-                    vistas.add(limpia)
-                    claves_limpias.append(limpia)
-            self.claves: list[str] = claves_limpias
+            self.claves: list[str] = obtener_claves("GEMINI_API_KEY", {"GEMINI_API_KEY": api_key})
         else:
             self.claves = obtener_claves("GEMINI_API_KEY")
         self._indice_clave: int = 0
@@ -927,6 +926,20 @@ class SesionLive:
         self._seguimiento_lock: asyncio.Lock = asyncio.Lock()
         self._gracia_voz_seguimiento: float = 0.0
         self._turnos_recientes: list[dict] = []
+        self._tid_usuario_actual: str = ""
+        self._utterance_usuario_en_curso: bool = False
+        self._ignorar_tids_seguimiento: set[str] = set()
+        self._ignorar_proximo_final_sin_tid: bool = False
+        self._parcial_en_vuelo: bool = False
+
+    def _limpiar_claves(self, texto: str) -> str:
+        if not texto or not self.claves:
+            return texto
+        limpio = str(texto)
+        for clave in sorted(self.claves, key=len, reverse=True):
+            if clave and clave in limpio:
+                limpio = limpio.replace(clave, "[clave-oculta]")
+        return limpio
 
     @property
     def api_key(self) -> str:
@@ -953,7 +966,7 @@ class SesionLive:
         mensajes: list[dict] = []
         if self.historial is not None:
             try:
-                mensajes = self.historial.pagina(cuantos=12) or []
+                mensajes = self.historial.pagina(cuantos=24) or []
             except Exception:
                 mensajes = []
         if not mensajes:
@@ -997,10 +1010,13 @@ class SesionLive:
                 registrar(
                     "live_rotacion_fallo",
                     indice=self._indice_clave + 1,
-                    motivo=str(exc)[:160],
+                    motivo=self._limpiar_claves(str(exc))[:160],
                 )
                 continue
             self._cliente = nuevo
+            self._ultimo_fotograma_enviado = None
+            if self._forzar_fotograma is not None:
+                self._forzar_fotograma.set()
             self.imprimir(
                 f"{GRIS}  (rotación en vivo a clave Gemini #{self._indice_clave + 1} con contexto preservado){FIN}"
             )
@@ -1062,16 +1078,32 @@ class SesionLive:
             return
 
     async def _ejecutar_herramienta(self, call_id: str, nombre: str, args: dict) -> None:
-        assert self._cliente is not None
+        cliente_origen = self._cliente
+        if cliente_origen is None:
+            return
         self._marca_ultima_herramienta = time.monotonic()
+
+        if self.seguimiento.activo and nombre != "iniciar_seguimiento_en_vivo":
+            if self._cliente is cliente_origen:
+                try:
+                    await cliente_origen.enviar_resultado_herramienta(
+                        call_id,
+                        nombre,
+                        "En modo seguimiento continuo: el copiloto local ya procesa la voz del usuario en silencio; no llames herramientas por tu cuenta.",
+                        es_error=False,
+                    )
+                except (ConnectionClosed, OSError, ErrorVoz):
+                    pass
+            return
 
         h = REGISTRO.get(nombre)
         if not h:
             err = f"La herramienta «{nombre}» no existe. Disponibles: {', '.join(REGISTRO)}"
-            try:
-                await self._cliente.enviar_resultado_herramienta(call_id, nombre, err, es_error=True)
-            except (ConnectionClosed, OSError, ErrorVoz):
-                pass
+            if self._cliente is cliente_origen:
+                try:
+                    await cliente_origen.enviar_resultado_herramienta(call_id, nombre, err, es_error=True)
+                except (ConnectionClosed, OSError, ErrorVoz):
+                    pass
             return
 
         args_dict = args or {}
@@ -1083,6 +1115,16 @@ class SesionLive:
             except Exception:
                 pass
         self.ui.mostrar("pensando", texto=f"Ejecutando {nombre}…")
+
+        if nombre == "iniciar_seguimiento_en_vivo":
+            if not self.seguimiento.activo:
+                FRENO.armar()
+            self._gracia_voz_seguimiento = time.monotonic() + 2.5
+            if self._utterance_usuario_en_curso:
+                if self._tid_usuario_actual:
+                    self._ignorar_tids_seguimiento.add(self._tid_usuario_actual)
+                else:
+                    self._ignorar_proximo_final_sin_tid = True
 
         ctx_live = Contexto(confirmar=self._confirmar_desde_hilo)
         es_error = False
@@ -1147,9 +1189,9 @@ class SesionLive:
                     fotograma_ajustado = ajustar_fotograma_live(tmp_foto, max_bytes=MAX_JPEG_LIVE)
                     img_bytes = fotograma_ajustado.jpeg
 
-            if img_bytes:
+            if img_bytes and self._cliente is cliente_origen:
                 try:
-                    await self._cliente.enviar_fotograma(img_bytes)
+                    await cliente_origen.enviar_fotograma(img_bytes)
                 except (ConnectionClosed, OSError, ErrorVoz):
                     pass
                 else:
@@ -1161,19 +1203,23 @@ class SesionLive:
             salida = str(res)
 
         registrar("herramienta", nombre=nombre, args=args_log, resultado=salida[:300], via="live")
-        if nombre == "iniciar_seguimiento_en_vivo" and not es_error:
-            self._gracia_voz_seguimiento = time.monotonic() + 2.5
+        if nombre == "iniciar_seguimiento_en_vivo":
+            if es_error:
+                self._gracia_voz_seguimiento = 0.0
+            else:
+                self._gracia_voz_seguimiento = time.monotonic() + 2.5
         elif nombre == "detener_seguimiento_en_vivo":
             self._gracia_voz_seguimiento = 0.0
-        try:
-            await self._cliente.enviar_resultado_herramienta(
-                call_id,
-                nombre,
-                _recortar(salida),
-                es_error=es_error,
-            )
-        except (ConnectionClosed, OSError, ErrorVoz):
-            pass
+        if self._cliente is cliente_origen:
+            try:
+                await cliente_origen.enviar_resultado_herramienta(
+                    call_id,
+                    nombre,
+                    _recortar(salida),
+                    es_error=es_error,
+                )
+            except (ConnectionClosed, OSError, ErrorVoz):
+                pass
         self._marca_ultima_herramienta = time.monotonic()
 
         if nombre in _HERRAMIENTAS_REFRESCO_VISION and self.vision:
@@ -1380,28 +1426,60 @@ class SesionLive:
         except asyncio.CancelledError:
             return
 
+    async def _procesar_parcial_seguimiento(self, texto_parcial: str) -> None:
+        try:
+            async with self._seguimiento_lock:
+                if not self.seguimiento.activo or self.seguimiento.modo != "dictado_vivo":
+                    return
+                try:
+                    await asyncio.to_thread(
+                        self.seguimiento.procesar_parcial,
+                        texto_parcial,
+                        self.sincronizar_fn,
+                    )
+                except AccionAbortada:
+                    self.seguimiento.detener()
+                    self._gracia_voz_seguimiento = 0.0
+                    self.ui.mostrar("aviso", texto="Detenido por emergencia (Esc x2).")
+                    self.ui.ocultar(3)
+                except Exception:
+                    pass
+        finally:
+            self._parcial_en_vuelo = False
+
     async def _procesar_clausula_seguimiento(self, texto_clausula: str) -> None:
         nueva_peticion = ""
         async with self._seguimiento_lock:
             if not self.seguimiento.activo:
                 return
             llm = getattr(self.agente, "llm", None)
+            es_acciones = self.seguimiento.modo == "acciones_vivas"
 
             def _ejecutar_paso(inst: str) -> str:
                 return self.agente.turno(inst)
 
             try:
-                res_seg = await asyncio.to_thread(
-                    self.seguimiento.procesar_clausula_final,
-                    texto_clausula,
-                    llm,
-                    self.sincronizar_fn,
-                    _ejecutar_paso,
-                )
-            except AccionAbortada as exc:
+                if es_acciones:
+                    async with self._agente_lock:
+                        res_seg = await asyncio.to_thread(
+                            self.seguimiento.procesar_clausula_final,
+                            texto_clausula,
+                            llm,
+                            self.sincronizar_fn,
+                            _ejecutar_paso,
+                        )
+                else:
+                    res_seg = await asyncio.to_thread(
+                        self.seguimiento.procesar_clausula_final,
+                        texto_clausula,
+                        llm,
+                        self.sincronizar_fn,
+                        None,
+                    )
+            except AccionAbortada:
                 self.seguimiento.detener()
                 self._gracia_voz_seguimiento = 0.0
-                self.ui.mostrar("aviso", texto=str(exc))
+                self.ui.mostrar("aviso", texto="Detenido por emergencia (Esc x2).")
                 self.ui.ocultar(3)
                 return
             except Exception as exc:
@@ -1422,6 +1500,8 @@ class SesionLive:
                 self.ui.ocultar(2.5)
             elif res_seg.accion == "cambiar_tarea" and res_seg.nueva_peticion:
                 self._gracia_voz_seguimiento = 0.0
+                if res_seg.texto_pantalla:
+                    self._guardar("asistente", res_seg.texto_pantalla, via="voz")
                 nueva_peticion = res_seg.nueva_peticion
 
         if nueva_peticion:
@@ -1449,21 +1529,36 @@ class SesionLive:
                         if self.escuchando:
                             self.ui.mostrar("escuchando", pista="Modo Live activo · Alt+Espacio pausa")
                     elif ev.tipo == "transcripcion_usuario":
-                        FRENO.armar()
+                        tid = ev.transcript_id
+                        if tid:
+                            self._tid_usuario_actual = tid
+                        self._utterance_usuario_en_curso = not ev.final
                         self._ultimo_texto_usuario = ev.texto
+
+                        ignorar_seguimiento = (
+                            (bool(tid) and tid in self._ignorar_tids_seguimiento)
+                            or (not tid and self._ignorar_proximo_final_sin_tid)
+                        )
+
                         if ev.final:
+                            if tid:
+                                self._ignorar_tids_seguimiento.discard(tid)
+                            else:
+                                self._ignorar_proximo_final_sin_tid = False
+                            self._tid_usuario_actual = ""
                             self.imprimir(f"{VERDE}tú (live) > {FIN}{ev.texto}")
                             self._guardar("usuario", ev.texto, via="voz")
-                            if self.seguimiento.activo:
+                            if self.seguimiento.activo and not ignorar_seguimiento:
                                 self._gracia_voz_seguimiento = 0.0
                                 self._reproductor.vaciar()
                                 self._registrar_tarea(
                                     asyncio.create_task(self._procesar_clausula_seguimiento(ev.texto))
                                 )
-                            else:
+                            elif not self.seguimiento.activo:
+                                FRENO.armar()
                                 self.ui.mostrar("pensando", usuario=ev.texto)
                         else:
-                            if self.seguimiento.activo:
+                            if self.seguimiento.activo and not ignorar_seguimiento:
                                 self._gracia_voz_seguimiento = 0.0
                                 self._reproductor.vaciar()
                                 self.ui.mostrar(
@@ -1471,20 +1566,16 @@ class SesionLive:
                                     usuario=ev.texto,
                                     pista=f"En vivo ({self.seguimiento.modo}) · di cuando termines",
                                 )
-                                if self.seguimiento.modo == "dictado_vivo" and not self._seguimiento_lock.locked():
-                                    async with self._seguimiento_lock:
-                                        if self.seguimiento.activo and self.seguimiento.modo == "dictado_vivo":
-                                            try:
-                                                await asyncio.to_thread(
-                                                    self.seguimiento.procesar_parcial,
-                                                    ev.texto,
-                                                    self.sincronizar_fn,
-                                                )
-                                            except AccionAbortada:
-                                                self.seguimiento.detener()
-                                            except Exception:
-                                                pass
-                            else:
+                                if (
+                                    self.seguimiento.modo == "dictado_vivo"
+                                    and not self._parcial_en_vuelo
+                                    and not self._seguimiento_lock.locked()
+                                ):
+                                    self._parcial_en_vuelo = True
+                                    self._registrar_tarea(
+                                        asyncio.create_task(self._procesar_parcial_seguimiento(ev.texto))
+                                    )
+                            elif not self.seguimiento.activo:
                                 self.ui.mostrar("escuchando", usuario=ev.texto)
                     elif ev.tipo == "transcripcion_modelo":
                         if self.seguimiento.activo and time.monotonic() > self._gracia_voz_seguimiento:
@@ -1504,14 +1595,15 @@ class SesionLive:
                             asyncio.create_task(self._ejecutar_herramienta(ev.call_id, ev.nombre, ev.args))
                         )
                     elif ev.tipo == "error":
-                        if _es_error_cuota_o_clave(ev.texto) and self._indice_clave + 1 < len(self.claves):
+                        texto_err = self._limpiar_claves(ev.texto)
+                        if _es_error_cuota_o_clave(texto_err) and self._indice_clave + 1 < len(self.claves):
                             error_cuota_reciente = True
                             if await self._rotar_clave_live():
                                 rotado = True
                                 break
-                        self.imprimir(f"{ROJO}  Error Live: {ev.texto}{FIN}")
-                        self.ui.mostrar("aviso", texto=ev.texto)
-                        self._guardar("aviso", ev.texto, via="voz")
+                        self.imprimir(f"{ROJO}  Error Live: {texto_err}{FIN}")
+                        self.ui.mostrar("aviso", texto=texto_err)
+                        self._guardar("aviso", texto_err, via="voz")
                     elif ev.tipo == "cerrado":
                         if error_cuota_reciente and self._indice_clave + 1 < len(self.claves):
                             if await self._rotar_clave_live():
@@ -1542,6 +1634,11 @@ class SesionLive:
         self._agente_lock = asyncio.Lock()
         self._seguimiento_lock = asyncio.Lock()
         self._gracia_voz_seguimiento = 0.0
+        self._tid_usuario_actual = ""
+        self._utterance_usuario_en_curso = False
+        self._ignorar_tids_seguimiento.clear()
+        self._ignorar_proximo_final_sin_tid = False
+        self._parcial_en_vuelo = False
         self._ultimo_fotograma_enviado = None
         self._marca_ultima_herramienta = 0.0
         self._marca_ultimo_envio_vision = 0.0
@@ -1592,7 +1689,7 @@ class SesionLive:
                             fase="inicio",
                             desde=clave_fallida,
                             hacia=self._indice_clave + 1,
-                            motivo=str(exc)[:160],
+                            motivo=self._limpiar_claves(str(exc))[:160],
                         )
                         continue
                     raise
@@ -1622,8 +1719,9 @@ class SesionLive:
             await self._salir.wait()
             return 0
         except ErrorVoz as exc:
-            self.imprimir(f"{ROJO}No se pudo mantener el modo Live: {exc}{FIN}")
-            self.ui.mostrar("aviso", texto=str(exc))
+            detalle_err = self._limpiar_claves(str(exc))
+            self.imprimir(f"{ROJO}No se pudo mantener el modo Live: {detalle_err}{FIN}")
+            self.ui.mostrar("aviso", texto=detalle_err)
             return 1
         finally:
             if ctx_agente is not None:

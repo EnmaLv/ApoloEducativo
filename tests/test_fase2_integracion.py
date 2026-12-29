@@ -27,7 +27,8 @@ from entorno import TMP  # noqa: E402
 
 from asistente import herramientas  # noqa: E402
 from asistente.agente import Agente  # noqa: E402
-from asistente.herramientas import REGISTRO  # noqa: E402
+from asistente.escritorio.accion import FRENO  # noqa: E402
+from asistente.herramientas import REGISTRO, herramienta  # noqa: E402
 from asistente.herramientas import hyprland  # noqa: E402
 from asistente.historial import Historial  # noqa: E402
 from asistente.voz import ErrorVoz, escuchar  # noqa: E402
@@ -42,6 +43,7 @@ from test_live import (  # noqa: E402
     ChatFalso,
     ClienteLiveFalso,
     ReproductorFalso,
+    _fotograma,
 )
 
 HOME = Path(TMP)
@@ -301,6 +303,256 @@ class LiveMulticlaveYSeguimientoTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("para ahora", pantalla["texto"].lower())
         self.assertGreaterEqual(len(llamadas_sync), 2)
 
+    async def test_ignora_herramientas_no_solicitadas_durante_seguimiento_activo(self):
+        seg = GestorSeguimiento(intervalo_parcial=0.0)
+        seg.iniciar("Dictado continuo", modo="dictado_vivo")
+
+        escribir_llamado = {"n": 0}
+        original_escribir = REGISTRO.get("escribir_en_pantalla")
+        try:
+            @herramienta("escribir_en_pantalla", "Prueba bloqueo seguimiento")
+            def _escribir_prueba(ctx, texto: str = "") -> str:
+                escribir_llamado["n"] += 1
+                return f"Escrito: {texto}"
+
+            cli = ClienteLiveFalso()
+            eventos = Eventos()
+            sesion = SesionLive(
+                agente=types.SimpleNamespace(avisar=lambda *a: None, turno=lambda t: "ok"),
+                eventos=eventos,
+                api_key="clave-test",
+                vision=False,
+                imprimir=lambda *_: None,
+                cliente_factory=lambda: cli,
+                reproductor_factory=ReproductorFalso,
+                capturador_factory=CapturadorFalso,
+                seguimiento=seg,
+            )
+
+            async def guion():
+                await asyncio.sleep(0.02)
+                cli.inyectar(
+                    EventoLive(
+                        tipo="herramienta",
+                        call_id="call-dup-1",
+                        nombre="escribir_en_pantalla",
+                        args={"texto": "texto duplicado"},
+                    )
+                )
+                await asyncio.sleep(0.04)
+                eventos.poner("salir")
+
+            t = asyncio.create_task(guion())
+            rc = await sesion.ejecutar_async()
+            await t
+        finally:
+            if original_escribir is not None:
+                REGISTRO["escribir_en_pantalla"] = original_escribir
+            seg.detener()
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(escribir_llamado["n"], 0)
+        self.assertEqual(len(cli.resultados_herramientas), 1)
+        call_id, nombre, salida, es_error = cli.resultados_herramientas[0]
+        self.assertEqual((call_id, nombre, es_error), ("call-dup-1", "escribir_en_pantalla", False))
+        self.assertIn("modo seguimiento continuo", salida.lower())
+
+    async def test_turno_activacion_no_se_filtra_al_seguimiento_pero_el_siguiente_si(self):
+        herramientas.cargar()
+        SEGUIMIENTO.detener()
+        try:
+            pantalla = {"texto": ""}
+            llamadas_sync: list[tuple[str, str]] = []
+
+            def sync_falso(anterior: str, nuevo: str) -> str:
+                llamadas_sync.append((anterior, nuevo))
+                pantalla["texto"] = nuevo
+                return nuevo
+
+            llm_falso = ModeloFalso(
+                decir(json.dumps({
+                    "decision": "actualizar",
+                    "texto_actualizado": "Hola mundo.",
+                    "respuesta_voz": "",
+                })),
+            )
+            agente = types.SimpleNamespace(llm=llm_falso, avisar=lambda *a: None, turno=lambda t: "ok")
+            cli = ClienteLiveFalso()
+            hist = Historial(HOME / "f2_live_orden_activacion.db")
+            eventos = Eventos()
+
+            sesion = SesionLive(
+                agente=agente,
+                eventos=eventos,
+                api_key="clave-test",
+                vision=False,
+                historial=hist,
+                imprimir=lambda *_: None,
+                cliente_factory=lambda: cli,
+                reproductor_factory=ReproductorFalso,
+                capturador_factory=CapturadorFalso,
+                seguimiento=SEGUIMIENTO,
+                sincronizar_fn=sync_falso,
+            )
+
+            async def guion():
+                await asyncio.sleep(0.02)
+                # 1) Parcial del turno de activación
+                cli.inyectar(
+                    EventoLive(
+                        tipo="transcripcion_usuario",
+                        texto="escribe lo que digo",
+                        final=False,
+                        transcript_id="t1",
+                    )
+                )
+                await asyncio.sleep(0.01)
+                # 2) Gemini activa seguimiento ANTES de que cierre t1
+                cli.inyectar(
+                    EventoLive(
+                        tipo="herramienta",
+                        call_id="call-start-1",
+                        nombre="iniciar_seguimiento_en_vivo",
+                        args={"objetivo": "Dictar en vivo", "modo": "dictado_vivo"},
+                    )
+                )
+                await asyncio.sleep(0.03)
+                # 3) Llega el final de t1: NO debe escribirse en el documento
+                cli.inyectar(
+                    EventoLive(
+                        tipo="transcripcion_usuario",
+                        texto="escribe lo que digo",
+                        final=True,
+                        transcript_id="t1",
+                    )
+                )
+                await asyncio.sleep(0.04)
+                # 4) Nuevo turno t2: SÍ debe escribirse
+                cli.inyectar(
+                    EventoLive(
+                        tipo="transcripcion_usuario",
+                        texto="Hola mundo",
+                        final=True,
+                        transcript_id="t2",
+                    )
+                )
+                await asyncio.sleep(0.06)
+                eventos.poner("salir")
+
+            t = asyncio.create_task(guion())
+            rc = await sesion.ejecutar_async()
+            await t
+        finally:
+            SEGUIMIENTO.detener()
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(pantalla["texto"], "Hola mundo.")
+        self.assertNotIn("escribe lo que digo", pantalla["texto"].lower())
+        # El turno de activación sí se guarda normalmente en el historial
+        msgs_usr = [m["texto"] for m in hist.pagina() if m["rol"] == "usuario"]
+        self.assertIn("escribe lo que digo", msgs_usr)
+        self.assertIn("Hola mundo", msgs_usr)
+
+    async def test_rotar_clave_live_resetea_fotograma_y_envia_captura_a_nueva_clave(self):
+        cli1 = ClienteLiveFalso()
+        cli2 = ClienteLiveFalso()
+        claves_pedidas: list[str] = []
+
+        def factory(clave: str):
+            claves_pedidas.append(clave)
+            return cli1 if clave == "clave-uno" else cli2
+
+        foto_constante = _fotograma(90, b"JPEG_PANTALLA_ACTUAL")
+
+        def capturar_constante(**kwargs):
+            return foto_constante
+
+        eventos = Eventos()
+        sesion = SesionLive(
+            agente=types.SimpleNamespace(avisar=lambda *a: None, turno=lambda t: "ok"),
+            eventos=eventos,
+            api_key="clave-uno,clave-dos",
+            vision=True,
+            fps=20.0,
+            imprimir=lambda *_: None,
+            cliente_factory=factory,
+            reproductor_factory=ReproductorFalso,
+            capturador_factory=CapturadorFalso,
+            capturar_fn=capturar_constante,
+        )
+
+        async def guion():
+            await asyncio.sleep(0.08)
+            # Cuota agotada en cli1 -> rotar a cli2 debe forzar envío inmediato aunque la pantalla no cambió
+            cli1.inyectar(EventoLive(tipo="error", texto="429 RESOURCE_EXHAUSTED"))
+            cli1.inyectar(EventoLive(tipo="cerrado"))
+            await asyncio.sleep(0.10)
+            eventos.poner("salir")
+
+        t = asyncio.create_task(guion())
+        rc = await sesion.ejecutar_async()
+        await t
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(claves_pedidas, ["clave-uno", "clave-dos"])
+        self.assertEqual(cli1.fotogramas_enviados, [b"JPEG_PANTALLA_ACTUAL"])
+        self.assertGreaterEqual(len(cli2.fotogramas_enviados), 1)
+        self.assertEqual(cli2.fotogramas_enviados[0], b"JPEG_PANTALLA_ACTUAL")
+
+    async def test_freno_no_se_desarma_por_deltas_interinos_y_aborta_seguimiento(self):
+        seg = GestorSeguimiento(intervalo_parcial=0.0)
+        seg.iniciar("Dictado continuo", modo="dictado_vivo")
+
+        from asistente.escritorio.accion import AccionAbortada
+
+        def sync_abortable(anterior: str, nuevo: str) -> str:
+            FRENO.verificar()
+            return nuevo
+
+        cli = ClienteLiveFalso()
+        ui = BurbujaFalsa()
+        eventos = Eventos()
+        sesion = SesionLive(
+            agente=types.SimpleNamespace(avisar=lambda *a: None, turno=lambda t: "ok"),
+            eventos=eventos,
+            api_key="clave-test",
+            vision=False,
+            ui=ui,
+            imprimir=lambda *_: None,
+            cliente_factory=lambda: cli,
+            reproductor_factory=ReproductorFalso,
+            capturador_factory=CapturadorFalso,
+            seguimiento=seg,
+            sincronizar_fn=sync_abortable,
+        )
+
+        async def guion():
+            await asyncio.sleep(0.02)
+            FRENO.disparar()
+            cli.inyectar(
+                EventoLive(
+                    tipo="transcripcion_usuario",
+                    texto="texto que no debe desarmar freno ",
+                    final=False,
+                    transcript_id="t-freno",
+                )
+            )
+            await asyncio.sleep(0.06)
+            eventos.poner("salir")
+
+        try:
+            t = asyncio.create_task(guion())
+            rc = await sesion.ejecutar_async()
+            await t
+            self.assertEqual(rc, 0)
+            self.assertTrue(FRENO.abortado())
+            self.assertFalse(seg.activo)
+            avisos = [d.get("texto", "") for estado, d in ui.vistos if estado == "aviso"]
+            self.assertTrue(any("Esc x2" in a for a in avisos), f"Avisos: {avisos}")
+        finally:
+            FRENO.armar()
+            seg.detener()
+
 
 class SesionVozManosLibresTests(unittest.TestCase):
     def setUp(self):
@@ -458,7 +710,7 @@ class MultiClaveSTTTests(unittest.TestCase):
         self.assertEqual(texto2, "hola apolo desde clave dos")
         # En la segunda llamada 'mala1' está en reposo y se salta directamente a 'buena2'
         self.assertEqual(claves_probadas, ["mala1", "buena2", "buena2"])
-        self.assertIn("mala1", escuchar._claves_stt_reposo)
+        self.assertIn("gemini:mala1", escuchar._claves_stt_reposo)
 
         # Si TODAS fallan con 429, el error es ErrorVoz (no permanente) y nunca filtra las claves
         escuchar._claves_stt_reposo.clear()

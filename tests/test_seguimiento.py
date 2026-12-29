@@ -323,6 +323,41 @@ class TestSeguimientoClausulaFinal(unittest.TestCase):
         self.assertEqual(r3.accion, "continuar")
         self.assertEqual(r3.texto_pantalla, "Primera frase. segunda frase tercera frase")
 
+    def test_procesar_clausula_final_es_noop_si_se_detuvo_durante_llm(self):
+        casos = [
+            ("dictado_vivo", {"decision": "actualizar", "texto_actualizado": "Cambio no deseado", "respuesta_voz": ""}),
+            ("dictado_vivo", {"decision": "detener", "texto_actualizado": "Rollback no deseado", "respuesta_voz": "Listo."}),
+            ("dictado_vivo", {"decision": "cambiar_tarea", "texto_actualizado": "Rollback", "nueva_peticion": "abre chrome", "respuesta_voz": ""}),
+            ("acciones_vivas", {"decision": "actuar", "instruccion_accion": "Dibuja un círculo", "respuesta_voz": ""}),
+        ]
+        for modo, resp_llm in casos:
+            with self.subTest(modo=modo, decision=resp_llm["decision"]):
+                gestor = GestorSeguimiento()
+                gestor.iniciar("Objetivo prueba", modo=modo, texto_inicial="Base.")
+                gestor.texto_en_pantalla = "Base. borrador"
+                pantalla = _PantallaSimulada(inicial="Base. borrador")
+                acciones_llamadas: list[str] = []
+
+                class _LLMQueDetieneEnVuelo:
+                    def completar(self, mensajes, herramientas=None):
+                        gestor.detener()
+                        return {"role": "assistant", "content": json.dumps(resp_llm, ensure_ascii=False)}
+
+                res = gestor.procesar_clausula_final(
+                    "cláusula en vuelo",
+                    _LLMQueDetieneEnVuelo(),
+                    pantalla,
+                    ejecutar_agente_fn=lambda inst: acciones_llamadas.append(inst) or "ok",
+                )
+                self.assertFalse(gestor.activo)
+                self.assertEqual(res, ResultadoSeguimiento(
+                    accion="detener",
+                    texto_pantalla="Base. borrador",
+                    respuesta_voz="",
+                ))
+                self.assertEqual(pantalla.transiciones, [])
+                self.assertEqual(acciones_llamadas, [])
+
 
 class TestHerramientasSeguimiento(unittest.TestCase):
     def tearDown(self):

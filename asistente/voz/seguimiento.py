@@ -298,6 +298,12 @@ class GestorSeguimiento:
                 else doc_actual
             )
             with self._lock:
+                if not self.activo:
+                    return ResultadoSeguimiento(
+                        accion="detener",
+                        texto_pantalla=self.texto_en_pantalla,
+                        respuesta_voz="",
+                    )
                 if modo in ("dictado_vivo", "sintesis_viva"):
                     if self.texto_en_pantalla != texto_final:
                         self.texto_en_pantalla = sincronizar_fn(self.texto_en_pantalla, texto_final)
@@ -318,6 +324,12 @@ class GestorSeguimiento:
                 else doc_actual
             )
             with self._lock:
+                if not self.activo:
+                    return ResultadoSeguimiento(
+                        accion="detener",
+                        texto_pantalla=self.texto_en_pantalla,
+                        respuesta_voz="",
+                    )
                 if modo in ("dictado_vivo", "sintesis_viva"):
                     if self.texto_en_pantalla != texto_final:
                         self.texto_en_pantalla = sincronizar_fn(self.texto_en_pantalla, texto_final)
@@ -352,6 +364,13 @@ class GestorSeguimiento:
             )
 
         # decision == "actuar"
+        with self._lock:
+            if not self.activo:
+                return ResultadoSeguimiento(
+                    accion="detener",
+                    texto_pantalla=self.texto_en_pantalla,
+                    respuesta_voz="",
+                )
         if ejecutar_agente_fn is not None and instruccion_accion:
             ejecutar_agente_fn(instruccion_accion)
         with self._lock:

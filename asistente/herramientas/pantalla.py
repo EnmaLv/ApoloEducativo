@@ -143,7 +143,7 @@ def hacer_clic(
         res = clic_punto(None, None, boton=boton, doble=doble)
         registrar("pantalla_clic", posicion="actual", boton=boton, doble=doble)
         return res
-    except (AccionAbortada, ValueError, RuntimeError) as e:
+    except (AccionAbortada, ValueError, TypeError, RuntimeError) as e:
         return str(e)
 
 
@@ -190,7 +190,7 @@ def escribir_en_pantalla(
             enter=presionar_enter,
         )
         return res
-    except (AccionAbortada, ValueError, RuntimeError) as e:
+    except (AccionAbortada, ValueError, TypeError, RuntimeError) as e:
         return str(e)
 
 
@@ -210,7 +210,7 @@ def presionar_tecla(ctx, teclas: str) -> str:
         res = presionar_combinacion(teclas)
         registrar("pantalla_tecla", teclas=teclas[:40])
         return res
-    except (AccionAbortada, ValueError, RuntimeError) as e:
+    except (AccionAbortada, ValueError, TypeError, RuntimeError) as e:
         return str(e)
 
 
@@ -265,7 +265,7 @@ def desplazar_pantalla(
         res = desplazar(dy_lineas=dy, dx_lineas=dx, x=x, y=y)
         registrar("pantalla_desplazar", direccion=d, cantidad=pasos, objetivo=objetivo[:80])
         return res
-    except (AccionAbortada, ValueError, RuntimeError) as e:
+    except (AccionAbortada, ValueError, TypeError, RuntimeError) as e:
         return str(e)
 
 
@@ -381,5 +381,5 @@ def arrastrar_en_pantalla(
             boton=boton,
         )
         return res
-    except (AccionAbortada, ValueError, RuntimeError) as e:
+    except (AccionAbortada, ValueError, TypeError, RuntimeError) as e:
         return str(e)

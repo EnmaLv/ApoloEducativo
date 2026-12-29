@@ -210,9 +210,9 @@ def _ocultar_claves_stt(texto: str, claves: list[str] | None) -> str:
     return resultado
 
 
-def _candidatas_stt(claves: list[str]) -> list[str]:
+def _candidatas_stt(motor: str, claves: list[str]) -> list[str]:
     ahora = time.time()
-    activas = [c for c in claves if _claves_stt_reposo.get(c, 0.0) < ahora]
+    activas = [c for c in claves if _claves_stt_reposo.get(f"{motor}:{c}", 0.0) < ahora]
     return activas or list(claves)
 
 
@@ -256,7 +256,7 @@ def _transcribir_groq(audio: np.ndarray) -> str:
     wav_bytes = a_wav(audio)
     fallos_perm: list[ErrorPermanente] = []
     fallos_trans: list[ErrorVoz] = []
-    for clave in _candidatas_stt(claves):
+    for clave in _candidatas_stt("groq", claves):
         cliente = OpenAI(api_key=clave, base_url="https://api.groq.com/openai/v1",
                          timeout=TIEMPO_LLM, max_retries=1)
         try:
@@ -267,14 +267,14 @@ def _transcribir_groq(audio: np.ndarray) -> str:
             err = _error_api("Groq", e, claves)
             codigo = getattr(e, "status_code", None)
             if codigo in (401, 403, 404):
-                _claves_stt_reposo[clave] = time.time() + 3600
+                _claves_stt_reposo[f"groq:{clave}"] = time.time() + 3600
                 fallos_perm.append(err if isinstance(err, ErrorPermanente) else ErrorPermanente(str(err)))
             else:
                 if _es_cuota_stt(e):
-                    _claves_stt_reposo[clave] = time.time() + 600
+                    _claves_stt_reposo[f"groq:{clave}"] = time.time() + 600
                 fallos_trans.append(err)
             continue
-        _claves_stt_reposo.pop(clave, None)
+        _claves_stt_reposo.pop(f"groq:{clave}", None)
         return (getattr(r, "text", "") or "").strip()
 
     if fallos_perm and not fallos_trans:
@@ -297,7 +297,7 @@ def _transcribir_gemini(audio: np.ndarray) -> str:
     audio_b64 = base64.b64encode(a_wav(audio)).decode()
     fallos_perm: list[ErrorPermanente] = []
     fallos_trans: list[ErrorVoz] = []
-    for clave in _candidatas_stt(claves):
+    for clave in _candidatas_stt("gemini", claves):
         cliente = OpenAI(api_key=clave, base_url=GEMINI_URL, timeout=TIEMPO_LLM, max_retries=1)
         try:
             r = cliente.chat.completions.create(
@@ -311,14 +311,14 @@ def _transcribir_gemini(audio: np.ndarray) -> str:
             err = _error_api("Gemini", e, claves)
             codigo = getattr(e, "status_code", None)
             if codigo in (401, 403, 404):
-                _claves_stt_reposo[clave] = time.time() + 3600
+                _claves_stt_reposo[f"gemini:{clave}"] = time.time() + 3600
                 fallos_perm.append(err if isinstance(err, ErrorPermanente) else ErrorPermanente(str(err)))
             else:
                 if _es_cuota_stt(e):
-                    _claves_stt_reposo[clave] = time.time() + 600
+                    _claves_stt_reposo[f"gemini:{clave}"] = time.time() + 600
                 fallos_trans.append(err)
             continue
-        _claves_stt_reposo.pop(clave, None)
+        _claves_stt_reposo.pop(f"gemini:{clave}", None)
         texto = ((r.choices[0].message.content if r.choices else "") or "").strip().strip('"«»“”')
         return "" if "[nada]" in texto.lower() else texto
 

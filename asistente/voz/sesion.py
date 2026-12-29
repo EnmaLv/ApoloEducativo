@@ -350,78 +350,91 @@ class SesionVoz:
     def _acompanar_en_vivo(self) -> None:
         """Bucle continuo manos libres mientras `self.seguimiento.activo` está encendido."""
         esperas_silencio = 0
-        while self.seguimiento.activo:
-            if self.eventos.hay():
-                if self.eventos.tomar_si("voz"):
-                    self.seguimiento.detener()
-                    self._aviso("Seguimiento detenido.")
-                    self.voz.decir("Listo.")
-                break
-
-            self.ui.mostrar(
-                "escuchando",
-                pista=f"Escucha continua ({self.seguimiento.modo}) · habla con naturalidad",
-            )
-            try:
-                audio = self._grabar_clausula_viva()
-            except ErrorSinMicrofono as e:
-                self.seguimiento.detener()
-                self._aviso(f"No encuentro un micrófono: {e}", ROJO, 5)
-                break
-            except ErrorVoz as e:
-                self._aviso(str(e), ROJO, 5)
-                break
-
-            if audio is None:
-                esperas_silencio += 1
+        nueva_peticion = ""
+        try:
+            while self.seguimiento.activo:
                 if self.eventos.hay():
-                    continue
-                if esperas_silencio >= 3:
-                    esperas_silencio = 0
-                    self.ui.mostrar(
-                        "escuchando",
-                        pista=f"Sigo escuchando ({self.seguimiento.modo}) · di cuando termines",
-                    )
-                continue
+                    if self.eventos.tomar_si("voz"):
+                        self.seguimiento.detener()
+                        self._aviso("Seguimiento detenido.")
+                        self.voz.decir("Listo.")
+                    else:
+                        self.seguimiento.detener()
+                    break
 
-            esperas_silencio = 0
-            try:
-                clausula = self.transcribir(audio)
-            except ErrorVoz as e:
-                self._aviso(str(e), ROJO, 5)
-                continue
-
-            if not clausula or not clausula.strip() or es_alucinacion(clausula):
-                continue
-
-            self.imprimir(f"{VERDE}tú (en vivo) > {FIN}{clausula}")
-            FRENO.armar()
-            try:
-                res = self.seguimiento.procesar_clausula_final(
-                    clausula,
-                    self.agente.llm,
-                    self.sincronizar_fn,
-                    ejecutar_agente_fn=lambda inst: self.agente.turno(inst),
+                self.ui.mostrar(
+                    "escuchando",
+                    pista=f"Escucha continua ({self.seguimiento.modo}) · habla con naturalidad",
                 )
-            except AccionAbortada as e:
+                try:
+                    audio = self._grabar_clausula_viva()
+                except ErrorSinMicrofono as e:
+                    self.seguimiento.detener()
+                    self._aviso(f"No encuentro un micrófono: {e}", ROJO, 5)
+                    break
+                except ErrorVoz as e:
+                    self.seguimiento.detener()
+                    self._aviso(str(e), ROJO, 5)
+                    break
+
+                if audio is None:
+                    esperas_silencio += 1
+                    if self.eventos.hay():
+                        continue
+                    if esperas_silencio >= 3:
+                        esperas_silencio = 0
+                        self.ui.mostrar(
+                            "escuchando",
+                            pista=f"Sigo escuchando ({self.seguimiento.modo}) · di cuando termines",
+                        )
+                    continue
+
+                esperas_silencio = 0
+                try:
+                    clausula = self.transcribir(audio)
+                except ErrorVoz as e:
+                    self._aviso(str(e), ROJO, 5)
+                    continue
+
+                if not clausula or not clausula.strip() or es_alucinacion(clausula):
+                    continue
+
+                self.imprimir(f"{VERDE}tú (en vivo) > {FIN}{clausula}")
+                FRENO.armar()
+                try:
+                    res = self.seguimiento.procesar_clausula_final(
+                        clausula,
+                        self.agente.llm,
+                        self.sincronizar_fn,
+                        ejecutar_agente_fn=lambda inst: self.agente.turno(inst),
+                    )
+                except AccionAbortada as e:
+                    self.seguimiento.detener()
+                    self._aviso(str(e), AMARILLO, 4)
+                    break
+
+                if res.accion == "continuar":
+                    vista = res.texto_pantalla[-180:] if res.texto_pantalla else "Actualizado."
+                    self.ui.mostrar("respuesta", usuario=clausula, texto=vista)
+                    continue
+
+                if res.accion == "detener":
+                    self._guardar("asistente", res.texto_pantalla or res.respuesta_voz or "Listo.")
+                    self.voz.decir(res.respuesta_voz or "Listo.", parar=self.eventos.hay)
+                    self.ui.ocultar(2.5)
+                    break
+
+                if res.accion == "cambiar_tarea" and res.nueva_peticion:
+                    if res.texto_pantalla:
+                        self._guardar("asistente", res.texto_pantalla)
+                    nueva_peticion = res.nueva_peticion
+                    break
+        finally:
+            if self.seguimiento.activo:
                 self.seguimiento.detener()
-                self._aviso(str(e), AMARILLO, 4)
-                break
 
-            if res.accion == "continuar":
-                vista = res.texto_pantalla[-180:] if res.texto_pantalla else "Actualizado."
-                self.ui.mostrar("respuesta", usuario=clausula, texto=vista)
-                continue
-
-            if res.accion == "detener":
-                self._guardar("asistente", res.texto_pantalla or res.respuesta_voz or "Listo.")
-                self.voz.decir(res.respuesta_voz or "Listo.", parar=self.eventos.hay)
-                self.ui.ocultar(2.5)
-                break
-
-            if res.accion == "cambiar_tarea" and res.nueva_peticion:
-                self.atender(res.nueva_peticion, origen="voz")
-                break
+        if nueva_peticion:
+            self.atender(nueva_peticion, origen="voz")
 
     # --- pedir permiso ----------------------------------------------------
     def confirmar(self, texto: str) -> bool:
