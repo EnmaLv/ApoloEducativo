@@ -4,9 +4,11 @@ from __future__ import annotations
 from ..escritorio.accesibilidad import ElementoUI, TablaElementos, _normalizar, inspeccionar_ventana
 from ..escritorio.accion import (
     AccionAbortada,
+    arrastrar_punto,
     clic_elemento,
     clic_punto,
     desplazar,
+    dibujar_trazo,
     escribir_texto,
     presionar_combinacion,
 )
@@ -262,6 +264,122 @@ def desplazar_pantalla(
 
         res = desplazar(dy_lineas=dy, dx_lineas=dx, x=x, y=y)
         registrar("pantalla_desplazar", direccion=d, cantidad=pasos, objetivo=objetivo[:80])
+        return res
+    except (AccionAbortada, ValueError, RuntimeError) as e:
+        return str(e)
+
+
+def _a_pantalla(x: int | float, y: int | float) -> tuple[int, int]:
+    if ULTIMO_FOTOGRAMA is not None:
+        return ULTIMO_FOTOGRAMA.a_pantalla(x, y)
+    return int(round(x)), int(round(y))
+
+
+@herramienta(
+    "arrastrar_en_pantalla",
+    "Arrastra el ratón desde (x1, y1) hasta (x2, y2) (o entre `desde_objetivo` y `hasta_objetivo`), "
+    "o dibuja un trazo continuo multipunto con `puntos=[[x1,y1],[x2,y2],...]` "
+    "para dibujar cajas, líneas, flechas y mapas mentales en Paint/pizarras, mover controles deslizantes o arrastrar elementos.",
+    {
+        "x1": {"type": "integer", "description": "Coordenada X inicial en la última captura."},
+        "y1": {"type": "integer", "description": "Coordenada Y inicial en la última captura."},
+        "x2": {"type": "integer", "description": "Coordenada X final en la última captura."},
+        "y2": {"type": "integer", "description": "Coordenada Y final en la última captura."},
+        "desde_objetivo": {
+            "type": "string",
+            "description": "ID '#N' o nombre del elemento origen (alternativa a x1, y1).",
+        },
+        "hasta_objetivo": {
+            "type": "string",
+            "description": "ID '#N' o nombre del elemento destino (alternativa a x2, y2).",
+        },
+        "puntos": {
+            "type": "array",
+            "description": "Lista de puntos [[x1, y1], [x2, y2], ...] en la última captura para dibujar un trazo continuo.",
+            "items": {
+                "type": "array",
+                "items": {"type": "number"},
+                "minItems": 2,
+                "maxItems": 2,
+            },
+        },
+        "boton": {
+            "type": "string",
+            "enum": ["izquierdo", "derecho", "medio"],
+            "description": "Botón del ratón (por defecto 'izquierdo').",
+        },
+        "pasos": {
+            "type": "integer",
+            "description": "Cantidad de pasos de interpolación para arrastre simple (por defecto 16).",
+        },
+        "ventana": {"type": "string", "description": "Ventana objetivo opcional si se usan objetivos '#N'."},
+    },
+)
+def arrastrar_en_pantalla(
+    ctx,
+    x1: int | None = None,
+    y1: int | None = None,
+    x2: int | None = None,
+    y2: int | None = None,
+    desde_objetivo: str = "",
+    hasta_objetivo: str = "",
+    puntos: list[list[float]] | None = None,
+    boton: str = "izquierdo",
+    pasos: int = 16,
+    ventana: str = "",
+) -> str:
+    try:
+        if puntos is not None:
+            if len(puntos) < 2:
+                return "Se requieren al menos 2 puntos en `puntos` para dibujar un trazo."
+            pts_fisicos: list[tuple[int, int]] = []
+            for p in puntos:
+                if not isinstance(p, (list, tuple)) or len(p) != 2:
+                    return "Cada punto de `puntos` debe ser una pareja [x, y]."
+                pts_fisicos.append(_a_pantalla(p[0], p[1]))
+            res = dibujar_trazo(pts_fisicos, boton=boton)
+            registrar("pantalla_arrastrar", modo="trazo", puntos=len(pts_fisicos), boton=boton)
+            return res
+
+        if desde_objetivo and desde_objetivo.strip():
+            el1, tabla = _resolver_objetivo(desde_objetivo, ventana=ventana)
+            if el1 is None:
+                titulo = tabla.ventana_titulo or "la ventana activa"
+                return (
+                    f'No encontré el elemento origen "{desde_objetivo}" en "{titulo}". '
+                    "Usa ver_pantalla para inspeccionar los controles disponibles."
+                )
+            px1, py1 = el1.centro()
+        elif x1 is not None and y1 is not None:
+            px1, py1 = _a_pantalla(x1, y1)
+        else:
+            return "Indica (x1, y1) / `desde_objetivo` y (x2, y2) / `hasta_objetivo`, o una lista `puntos`."
+
+        if hasta_objetivo and hasta_objetivo.strip():
+            el2, tabla = _resolver_objetivo(hasta_objetivo, ventana=ventana)
+            if el2 is None:
+                titulo = tabla.ventana_titulo or "la ventana activa"
+                return (
+                    f'No encontré el elemento destino "{hasta_objetivo}" en "{titulo}". '
+                    "Usa ver_pantalla para inspeccionar los controles disponibles."
+                )
+            px2, py2 = el2.centro()
+        elif x2 is not None and y2 is not None:
+            px2, py2 = _a_pantalla(x2, y2)
+        else:
+            return "Indica también el destino (x2, y2) o `hasta_objetivo`."
+
+        pasos_seg = max(1, min(100, int(pasos)))
+        res = arrastrar_punto(px1, py1, px2, py2, boton=boton, pasos=pasos_seg)
+        registrar(
+            "pantalla_arrastrar",
+            modo="arrastre",
+            x1=px1,
+            y1=py1,
+            x2=px2,
+            y2=py2,
+            boton=boton,
+        )
         return res
     except (AccionAbortada, ValueError, RuntimeError) as e:
         return str(e)

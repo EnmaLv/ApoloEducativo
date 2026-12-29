@@ -11,10 +11,123 @@ from typing import Callable
 
 from openai import APIError, OpenAI
 
-from .config import PROVEEDORES, TIEMPO_LLM
+from .config import PROVEEDORES, TIEMPO_LLM, obtener_claves
 from .registro import registrar
 
-REPOSO = 120  # segundos que se salta un proveedor tras fallar
+REPOSO = 120        # segundos que se salta un proveedor tras fallo transitorio
+REPOSO_CUOTA = 900  # segundos (15 min) tras 401/403/429 o cuota agotada
+
+_MARCADORES_CUOTA = (
+    "quota",
+    "rate_limit",
+    "rate limit",
+    "resource_exhausted",
+    "too many requests",
+    "exhausted",
+)
+
+
+def _familia_proveedor(nombre_slot: str) -> str:
+    """Devuelve la familia base del slot (p. ej. 'gemini#2' -> 'gemini')."""
+    return nombre_slot.split("#", 1)[0]
+
+
+def _calcular_reposo(error: Exception) -> int:
+    """Elige cooldown largo ante límites de cuota/clave inválida y corto ante fallos transitorios."""
+    codigo = getattr(error, "status_code", None)
+    if codigo in (401, 403, 429):
+        return REPOSO_CUOTA
+    texto = str(error).lower()
+    if any(m in texto for m in _MARCADORES_CUOTA):
+        return REPOSO_CUOTA
+    return REPOSO
+
+
+def _ocultar_claves(texto: str, claves: list[str]) -> str:
+    """Enmascara cualquier clave configurada para impedir fugas en logs o excepciones."""
+    if not texto or not claves:
+        return texto
+    resultado = texto
+    for clave in sorted(claves, key=len, reverse=True):
+        if clave and clave in resultado:
+            resultado = resultado.replace(clave, "[clave-oculta]")
+    return resultado
+
+
+def _extraer_texto_contenido(contenido) -> str:
+    """Extrae texto plano de `content` (str o lista multimodal estilo OpenAI)."""
+    if isinstance(contenido, str):
+        return contenido
+    if isinstance(contenido, list):
+        partes: list[str] = []
+        for item in contenido:
+            if isinstance(item, dict) and item.get("type") == "text":
+                t = str(item.get("text", "")).strip()
+                if t:
+                    partes.append(t)
+        return " ".join(partes)
+    return ""
+
+
+def resumir_contexto_reciente(
+    mensajes: list[dict],
+    max_mensajes: int = 12,
+    max_chars: int = 2400,
+) -> str:
+    """Formatea los últimos turnos de usuario/asistente como bloque de contexto en texto plano.
+
+    Acepta tanto el formato OpenAI (`{"role": "user"|"assistant", "content": ...}`)
+    como el de `Historial.pagina` (`{"rol": "usuario"|"asistente", "texto": ...}`).
+    """
+    if not mensajes or max_mensajes <= 0 or max_chars <= 0:
+        return ""
+
+    encabezado = "## Contexto reciente de esta conversación (continúa con naturalidad desde aquí)"
+    turnos: list[tuple[str, str]] = []
+    for m in mensajes:
+        if not isinstance(m, dict) or m.get("_efimero_imagen"):
+            continue
+        rol_bruto = str(m.get("role") or m.get("rol") or "").strip().lower()
+        if rol_bruto in ("user", "usuario"):
+            etiqueta = "Usuario"
+        elif rol_bruto in ("assistant", "asistente"):
+            etiqueta = "Asistente"
+        else:
+            continue
+
+        if "content" in m:
+            texto = _extraer_texto_contenido(m.get("content"))
+        else:
+            texto = _extraer_texto_contenido(m.get("texto", ""))
+        texto = " ".join(texto.split())
+        if texto:
+            turnos.append((etiqueta, texto))
+
+    if not turnos:
+        return ""
+
+    recientes = turnos[-max_mensajes:]
+    if len(encabezado) >= max_chars:
+        return encabezado[:max_chars]
+
+    lineas_inversas: list[str] = []
+    disponible = max_chars - len(encabezado)
+    for etiqueta, texto in reversed(recientes):
+        prefijo = f"\n- {etiqueta}: "
+        linea = prefijo + texto
+        if len(linea) <= disponible:
+            lineas_inversas.append(linea)
+            disponible -= len(linea)
+        elif not lineas_inversas and disponible > len(prefijo) + 3:
+            corte = disponible - len(prefijo) - 3
+            lineas_inversas.append(f"{prefijo}{texto[:corte].rstrip()}...")
+            break
+        else:
+            break
+
+    if not lineas_inversas:
+        return ""
+    return encabezado + "".join(reversed(lineas_inversas))
 
 
 class ErrorLLM(Exception):
@@ -94,7 +207,7 @@ def _limpiar(mensajes: list[dict], proveedor: str) -> list[dict]:
     for m in mensajes:
         origen = m.get("_proveedor")
         m = {k: v for k, v in m.items() if not k.startswith("_")}
-        if m.get("role") == "assistant" and origen != proveedor:
+        if m.get("role") == "assistant" and _familia_proveedor(str(origen or "")) != _familia_proveedor(proveedor):
             limpio = {"role": "assistant", "content": m.get("content") or ""}
             if m.get("tool_calls"):
                 limpio["tool_calls"] = [
@@ -156,12 +269,22 @@ def _acumular_tool_call(acumulador: dict[int, dict], tc) -> None:
 class CadenaLLM:
     def __init__(self):
         self.clientes = []
+        self._claves_activas: list[str] = []
         for p in PROVEEDORES:
-            clave = os.getenv(p["clave"], "").strip()
-            if clave:
-                cliente = OpenAI(api_key=clave, base_url=p["base_url"],
+            claves = obtener_claves(p["clave"])
+            if not claves:
+                continue
+            self._claves_activas.extend(claves)
+            if len(claves) == 1:
+                cliente = OpenAI(api_key=claves[0], base_url=p["base_url"],
                                  timeout=TIEMPO_LLM, max_retries=0)
                 self.clientes.append((p["nombre"], p["modelo"], cliente))
+            else:
+                for idx, clave in enumerate(claves):
+                    slot_nombre = f"{p['nombre']}#{idx + 1}"
+                    cliente = OpenAI(api_key=clave, base_url=p["base_url"],
+                                     timeout=TIEMPO_LLM, max_retries=0)
+                    self.clientes.append((slot_nombre, p["modelo"], cliente))
         self.en_reposo: dict[str, float] = {}
         self.ultimo = None
 
@@ -205,10 +328,14 @@ class CadenaLLM:
                         reintento_sin_imagen = True
                         mensajes_intento = _quitar_imagenes(mensajes_intento)
                         continue
-                    motivo = f"{nombre}: {codigo or type(e).__name__} {str(e)[:160]}"
+                    detalle_err = _ocultar_claves(str(e), self._claves_activas)[:160]
+                    motivo = _ocultar_claves(
+                        f"{nombre}: {codigo or type(e).__name__} {detalle_err}",
+                        self._claves_activas,
+                    )
                     fallos.append(motivo)
                     registrar("fallo_proveedor", detalle=motivo)
-                    self.en_reposo[nombre] = time.time() + REPOSO
+                    self.en_reposo[nombre] = time.time() + _calcular_reposo(e)
                     break
         raise ErrorLLM("Ningún proveedor respondió:\n  - " + "\n  - ".join(fallos))
 
@@ -280,11 +407,15 @@ class CadenaLLM:
                         reintento_sin_imagen = True
                         mensajes_intento = _quitar_imagenes(mensajes_intento)
                         continue
-                    motivo = f"{nombre}: {codigo or type(e).__name__} {str(e)[:160]}"
+                    detalle_err = _ocultar_claves(str(e), self._claves_activas)[:160]
+                    motivo = _ocultar_claves(
+                        f"{nombre}: {codigo or type(e).__name__} {detalle_err}",
+                        self._claves_activas,
+                    )
                     if emitio_texto:
                         motivo += " (interrumpido a mitad de stream)"
                     fallos.append(motivo)
                     registrar("fallo_proveedor", detalle=motivo, parcial=emitio_texto)
-                    self.en_reposo[nombre] = time.time() + REPOSO
+                    self.en_reposo[nombre] = time.time() + _calcular_reposo(e)
                     break
         raise ErrorLLM("Ningún proveedor respondió:\n  - " + "\n  - ".join(fallos))

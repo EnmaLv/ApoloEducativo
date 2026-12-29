@@ -1,5 +1,6 @@
 """Configuración central. Todo lo que se pueda querer cambiar vive aquí o en .env."""
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -100,6 +101,20 @@ ARCHIVO_PID = DIR_DATOS / "pid"                              # para el atajo de 
 # Variables que nunca se heredan a los comandos que ejecuta el asistente,
 # para que un `env` o `printenv` no le entregue las claves al modelo.
 VARIABLES_SECRETAS = tuple(p["clave"] for p in PROVEEDORES)
+
+
+def obtener_claves(nombre_var: str, entorno: dict | None = None) -> list[str]:
+    """Devuelve claves de API deduplicadas (separadas por coma, `;` o salto de línea) preservando el orden."""
+    fuente = entorno if entorno is not None else os.environ
+    bruto = str(fuente.get(nombre_var, "") or "")
+    claves: list[str] = []
+    vistas: set[str] = set()
+    for parte in re.split(r"[,;\r\n]+", bruto):
+        limpia = parte.strip().strip("\"'").strip()
+        if limpia and limpia not in vistas:
+            vistas.add(limpia)
+            claves.append(limpia)
+    return claves
 
 
 def entorno_limpio() -> dict:

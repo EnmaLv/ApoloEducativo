@@ -40,6 +40,8 @@ _SM_YVIRTUALSCREEN = 77
 _SM_CXVIRTUALSCREEN = 78
 _SM_CYVIRTUALSCREEN = 79
 _WHEEL_DELTA = 120
+_VK_BACK = 0x08
+_VK_RETURN = 0x0D
 _VK_ESCAPE = 0x1B
 
 _ULONG_PTR = ctypes.c_uint64 if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_uint32
@@ -674,6 +676,232 @@ def escribir_texto(
     sufijo = " y Enter pulsado." if enter else "."
     destino = f' en #{el.id} "{el.nombre}"' if el is not None else ""
     return f"Texto escrito ({len(texto)} caracteres){destino}{sufijo}"
+
+
+def calcular_edicion_incremental(anterior: str, nuevo: str) -> tuple[int, str]:
+    """Calcula `(retrocesos, sufijo_nuevo)` con el prefijo común más largo.
+
+    Normaliza saltos de línea (`\\r\\n` y `\\r` -> `\\n`) antes de comparar.
+    """
+    ant = (anterior or "").replace("\r\n", "\n").replace("\r", "\n")
+    nvo = (nuevo or "").replace("\r\n", "\n").replace("\r", "\n")
+    limite = min(len(ant), len(nvo))
+    k = 0
+    while k < limite and ant[k] == nvo[k]:
+        k += 1
+    return len(ant) - k, nvo[k:]
+
+
+def sincronizar_texto_incremental(anterior: str, nuevo: str) -> str:
+    """Sincroniza el texto en pantalla de `anterior` a `nuevo` con el mínimo de teclas.
+
+    Devuelve el texto normalizado que representa el estado exacto en pantalla.
+    """
+    FRENO.verificar()
+    nuevo_norm = (nuevo or "").replace("\r\n", "\n").replace("\r", "\n")
+    retrocesos, sufijo = calcular_edicion_incremental(anterior, nuevo_norm)
+    if retrocesos == 0 and not sufijo:
+        return nuevo_norm
+
+    if ES_WINDOWS:
+        FRENO.iniciar()
+        if retrocesos > 0:
+            for idx in range(retrocesos):
+                if idx % 25 == 0:
+                    FRENO.verificar()
+                _enviar_inputs([
+                    _evento_tecla(_VK_BACK, arriba=False),
+                    _evento_tecla(_VK_BACK, arriba=True),
+                ])
+                if idx + 1 < retrocesos:
+                    time.sleep(0.0015)
+
+        if sufijo:
+            bruto = sufijo.encode("utf-16-le")
+            unidades = struct.unpack(f"<{len(bruto) // 2}H", bruto)
+            for idx, unidad in enumerate(unidades):
+                if idx % 25 == 0:
+                    FRENO.verificar()
+                if unidad == 0x000A:
+                    _enviar_inputs([
+                        _evento_tecla(_VK_RETURN, arriba=False),
+                        _evento_tecla(_VK_RETURN, arriba=True),
+                    ])
+                else:
+                    _enviar_inputs([
+                        _evento_unicode(unidad, arriba=False),
+                        _evento_unicode(unidad, arriba=True),
+                    ])
+                if idx + 1 < len(unidades):
+                    time.sleep(0.0015)
+    else:
+        if retrocesos > 0:
+            for inicio in range(0, retrocesos, 25):
+                FRENO.verificar()
+                lote = min(25, retrocesos - inicio)
+                if shutil.which("xdotool"):
+                    if not _correr_linux(["xdotool", "key", "--clearmodifiers", "--repeat", str(lote), "BackSpace"]):
+                        raise RuntimeError("xdotool falló al borrar texto.")
+                elif shutil.which("wtype"):
+                    argv = ["wtype"]
+                    for _ in range(lote):
+                        argv += ["-k", "BackSpace"]
+                    if not _correr_linux(argv):
+                        raise RuntimeError("wtype falló al borrar texto.")
+                elif shutil.which("ydotool"):
+                    argv = ["ydotool", "key"]
+                    for _ in range(lote):
+                        argv += ["14:1", "14:0"]
+                    if not _correr_linux(argv):
+                        raise RuntimeError("ydotool falló al borrar texto.")
+                else:
+                    raise RuntimeError("No hay herramienta disponible (xdotool/wtype/ydotool) para borrar texto.")
+
+        if sufijo:
+            lineas = sufijo.split("\n")
+            for i, linea in enumerate(lineas):
+                FRENO.verificar()
+                if linea:
+                    if shutil.which("wtype"):
+                        if not _correr_linux(["wtype", "--", linea]):
+                            raise RuntimeError("wtype falló al escribir texto.")
+                    elif shutil.which("xdotool"):
+                        if not _correr_linux(["xdotool", "type", "--clearmodifiers", "--", linea]):
+                            raise RuntimeError("xdotool falló al escribir texto.")
+                    elif shutil.which("ydotool"):
+                        if not _correr_linux(["ydotool", "type", "--", linea]):
+                            raise RuntimeError("ydotool falló al escribir texto.")
+                    else:
+                        raise RuntimeError("No hay herramienta disponible (wtype/xdotool/ydotool) para escribir.")
+                if i + 1 < len(lineas):
+                    FRENO.verificar()
+                    presionar_combinacion("enter")
+
+    return nuevo_norm
+
+
+def _flags_boton(boton: str) -> tuple[int, int]:
+    flags_map = {
+        "izquierdo": (_MOUSEEVENTF_LEFTDOWN, _MOUSEEVENTF_LEFTUP),
+        "derecho": (_MOUSEEVENTF_RIGHTDOWN, _MOUSEEVENTF_RIGHTUP),
+        "medio": (_MOUSEEVENTF_MIDDLEDOWN, _MOUSEEVENTF_MIDDLEUP),
+    }
+    return flags_map[boton]
+
+
+def _ejecutar_trazo(
+    puntos: list[tuple[int, int]],
+    boton: str,
+    pasos_por_segmento: int,
+    duracion_segmento: float,
+) -> None:
+    """Ejecuta un arrastre/trazo continuo garantizando la liberación del botón en `finally:`."""
+    asegurar_dpi()
+    FRENO.verificar()
+    b = _normalizar_boton(boton)
+    if len(puntos) < 2:
+        raise ValueError("Se requieren al menos 2 puntos para dibujar un trazo.")
+
+    pts = [(int(p[0]), int(p[1])) for p in puntos]
+    pasos = max(1, int(pasos_por_segmento))
+    pausa_paso = max(0.0, float(duracion_segmento)) / pasos
+
+    mover_cursor(pts[0][0], pts[0][1])
+    time.sleep(0.015)
+    FRENO.verificar()
+
+    presionado = False
+    if ES_WINDOWS:
+        FRENO.iniciar()
+        down, up = _flags_boton(b)
+        try:
+            _enviar_inputs([_evento_raton(flags=down)])
+            presionado = True
+            for (ax, ay), (bx, by) in zip(pts, pts[1:]):
+                for s in range(1, pasos + 1):
+                    FRENO.verificar()
+                    ix = round(ax + (bx - ax) * s / pasos)
+                    iy = round(ay + (by - ay) * s / pasos)
+                    mover_cursor(ix, iy)
+                    if pausa_paso > 0:
+                        time.sleep(pausa_paso)
+            time.sleep(0.015)
+        finally:
+            if presionado:
+                try:
+                    _enviar_inputs([_evento_raton(flags=up)])
+                except Exception:
+                    pass
+    else:
+        cod_xdo = {"izquierdo": "1", "medio": "2", "derecho": "3"}[b]
+        ydo_down = {"izquierdo": "0x40", "derecho": "0x41", "medio": "0x42"}[b]
+        ydo_up = {"izquierdo": "0x80", "derecho": "0x81", "medio": "0x82"}[b]
+        usa_ydo = bool(shutil.which("ydotool"))
+        usa_xdo = not usa_ydo and bool(shutil.which("xdotool"))
+        if not usa_ydo and not usa_xdo:
+            raise RuntimeError("No hay herramienta disponible (ydotool/xdotool) para arrastrar.")
+
+        try:
+            if usa_ydo:
+                if not _correr_linux(["ydotool", "click", ydo_down]):
+                    raise RuntimeError("ydotool falló al presionar el botón del ratón.")
+            else:
+                if not _correr_linux(["xdotool", "mousedown", cod_xdo]):
+                    raise RuntimeError("xdotool falló al presionar el botón del ratón.")
+            presionado = True
+            for (ax, ay), (bx, by) in zip(pts, pts[1:]):
+                for s in range(1, pasos + 1):
+                    FRENO.verificar()
+                    ix = round(ax + (bx - ax) * s / pasos)
+                    iy = round(ay + (by - ay) * s / pasos)
+                    mover_cursor(ix, iy)
+                    if pausa_paso > 0:
+                        time.sleep(pausa_paso)
+            time.sleep(0.015)
+        finally:
+            if presionado:
+                try:
+                    if usa_ydo:
+                        _correr_linux(["ydotool", "click", ydo_up])
+                    else:
+                        _correr_linux(["xdotool", "mouseup", cod_xdo])
+                except Exception:
+                    pass
+
+
+def arrastrar_punto(
+    x1: int,
+    y1: int,
+    x2: int,
+    y2: int,
+    boton: str = "izquierdo",
+    pasos: int = 16,
+    duracion: float = 0.16,
+) -> str:
+    """Arrastra el ratón de `(x1, y1)` a `(x2, y2)` en píxeles físicos liberando siempre el botón."""
+    b = _normalizar_boton(boton)
+    _ejecutar_trazo(
+        [(int(x1), int(y1)), (int(x2), int(y2))],
+        boton=b,
+        pasos_por_segmento=max(1, int(pasos)),
+        duracion_segmento=max(0.0, float(duracion)),
+    )
+    return f"Arrastre {b} de ({int(x1)}, {int(y1)}) a ({int(x2)}, {int(y2)})."
+
+
+def dibujar_trazo(
+    puntos: list[tuple[int, int]],
+    boton: str = "izquierdo",
+    duracion_segmento: float = 0.08,
+) -> str:
+    """Dibuja un trazo continuo pasando por `puntos` en píxeles físicos liberando siempre el botón."""
+    b = _normalizar_boton(boton)
+    if not puntos or len(puntos) < 2:
+        raise ValueError("Se requieren al menos 2 puntos para dibujar un trazo.")
+    dur = max(0.0, float(duracion_segmento))
+    pasos = max(2, min(16, int(round(max(dur, 0.01) / 0.01))))
+    _ejecutar_trazo(puntos, boton=b, pasos_por_segmento=pasos, duracion_segmento=dur)
+    return f"Trazo {b} dibujado ({len(puntos)} puntos)."
 
 
 def desplazar(
