@@ -1,15 +1,15 @@
 {
   "name": "Apolo Educativo",
   "short_name": "Apolo",
-  "description": "Tutor educativo accesible y amigable por voz y botones grandes, pensado para mentes neurodivergentes.",
+  "description": "Tutor educativo visual y por voz, sin teclado y con calma, diseñado para mentes neurodivergentes.",
   "lang": "es",
   "dir": "ltr",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
   "orientation": "portrait-primary",
-  "background_color": "#F6F8F5",
-  "theme_color": "#1E3A5F",
+  "background_color": "#F7F6F2",
+  "theme_color": "#2563EB",
   "categories": ["education", "kids", "accessibility"],
   "icons": [
     {

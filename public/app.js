@@ -8,14 +8,25 @@
   "use strict";
 
   const CLAVE_TOKEN = "apolo-jwt-sesion";
-  const CLAVE_ESQUEMA = "apolo-esquema";
+  const CLAVE_TEMA = "apolo-tema";
   const CLAVE_FUENTE = "apolo-fuente-grande";
   const CLAVE_AUTO_VOZ = "apolo-auto-voz";
+  const CLAVE_RITMO_VOZ = "apolo-ritmo-voz";
+
+  const NOMBRES_AMBITO = {
+    lenguaje: "Palabras y retos visuales",
+    comprension: "Lectura y calma",
+    ciencias_glosario: "Ciencias y naturaleza",
+    organizacion: "Ordenar mis tareas",
+    creatividad: "Historias y creatividad",
+    salud_habitos: "Hábitos y bienestar"
+  };
 
   const BOTONES_RESPALDO = [
     { id: "confirmar_paso", texto: "Ya hice este paso", icono: "✅" },
-    { id: "necesito_pista", texto: "Dame otra pista", icono: "💡" },
-    { id: "repetir_mas_simple", texto: "Explícalo más sencillo", icono: "🐢" }
+    { id: "pedir_pista", texto: "Dame otra pista", icono: "💡" },
+    { id: "ejemplo_visual", texto: "Ver ejemplo visual", icono: "🎨" },
+    { id: "ver_estrellas", texto: "Ver mis estrellas", icono: "⭐" }
   ];
 
   const estado = {
@@ -38,6 +49,7 @@
     ultimaRespuesta: null,
     ocupado: false,
     autoVoz: true,
+    vozLenta: false,
     grabando: false,
     mediaRecorder: null,
     streamAudio: null,
@@ -58,15 +70,18 @@
   function mapearElementos() {
     [
       "anunciador-polite", "anunciador-alerta", "etiqueta-usuario",
-      "resumen-logros", "contador-estrellas", "contador-medallas", "btn-ver-medallas",
-      "btn-tema", "btn-fuente", "btn-modo-profe",
+      "resumen-logros", "contador-estrellas", "btn-ver-medallas",
+      "btn-voz-cabecera", "btn-tema", "btn-fuente", "btn-modo-profe", "btn-modo-profe-pie",
       "vista-bienvenida", "banner-guia-compartida", "texto-guia-compartida",
       "btn-entrar-nino", "estado-bienvenida", "btn-abrir-profe-bienvenida",
       "vista-estudio", "btn-tab-mision", "btn-tab-guias", "btn-instalar-pwa",
       "panel-mision", "banner-celebracion", "texto-celebracion", "btn-cerrar-celebracion",
-      "icono-mision-activa", "titulo-mision-activa", "etiqueta-paso", "btn-reiniciar-guia",
-      "barra-progreso", "lista-pasos-puntos", "estado-pensando",
+      "icono-mision-activa", "titulo-mision-activa", "etiqueta-paso",
+      "btn-cambiar-guia", "btn-reiniciar-guia",
+      "barra-progreso", "lista-pasos-puntos",
+      "estado-pensando", "texto-estado-pensando",
       "mensaje-apolo", "btn-escuchar-apolo", "btn-auto-voz", "texto-auto-voz",
+      "btn-ritmo-voz", "texto-ritmo-voz",
       "caja-reto-visual", "texto-reto-visual",
       "bloque-opciones-rapidas", "contenedor-opciones-rapidas",
       "bloque-botones-sugeridos", "contenedor-botones-sugeridos",
@@ -75,7 +90,8 @@
       "caja-error", "texto-error", "btn-cerrar-error",
       "acordeon-historial", "lista-historial",
       "panel-guias", "rejilla-guias",
-      "modal-medallas", "modal-total-estrellas", "lista-medallas",
+      "modal-medallas", "modal-total-estrellas", "texto-resumen-estrellas",
+      "texto-resumen-medallas", "lista-medallas",
       "modal-compartir", "compartir-descripcion", "input-enlace-compartir",
       "btn-copiar-enlace", "enlace-whatsapp", "enlace-telegram", "btn-compartir-nativo",
       "modal-profe", "profe-paso-auth", "profe-estado-auth", "btn-google-oauth", "btn-profe-rapido",
@@ -87,6 +103,16 @@
   }
 
   /* ==================== UTILIDADES ACCESIBLES ==================== */
+  function formatearCantidad(cantidad, singular, plural) {
+    const n = Number(cantidad) || 0;
+    return `${n} ${n === 1 ? singular : plural}`;
+  }
+
+  function nombreLegibleAmbito(clave) {
+    if (!clave) return "Guía educativa";
+    return NOMBRES_AMBITO[clave] || "Guía educativa";
+  }
+
   function anunciar(mensaje, urgente = false) {
     const nodo = urgente ? el["anunciador-alerta"] : el["anunciador-polite"];
     if (!nodo) return;
@@ -150,16 +176,17 @@
     return `${base}/?guia=${encodeURIComponent(guiaId)}`;
   }
 
-  function actualizarEstadoPensando(activo, texto = "Apolo está pensando tu siguiente pista...") {
+  function actualizarEstadoPensando(activo, texto = "Apolo está preparando tu pista…") {
     estado.ocupado = activo;
     el["estado-pensando"].hidden = !activo;
-    const spanTexto = el["estado-pensando"].querySelector("span:last-child");
-    if (spanTexto) spanTexto.textContent = texto;
+    if (el["texto-estado-pensando"]) {
+      el["texto-estado-pensando"].textContent = texto;
+    }
 
-    // Deshabilitar controles para evitar envíos duplicados
     el["btn-hablar"].disabled = activo && !estado.grabando;
     el["btn-enviar-texto"].disabled = activo;
     el["btn-reiniciar-guia"].disabled = activo;
+    el["btn-cambiar-guia"].disabled = activo;
     document.querySelectorAll(".btn-accion-sugerida, .btn-opcion-rapida").forEach((btn) => {
       btn.disabled = activo;
     });
@@ -169,30 +196,31 @@
     }
   }
 
-  /* ==================== TEMA Y FUENTE GRANDE ==================== */
-  function obtenerEsquemaActual() {
-    const meta = document.querySelector('meta[name="color-scheme"]');
-    const contenido = meta ? meta.content : "light dark";
-    if (contenido === "dark" || contenido === "light") return contenido;
-    return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+  /* ==================== TEMA INSTANTÁNEO Y FUENTE GRANDE ==================== */
+  function aplicarTema(tema) {
+    const limpio = tema === "oscuro" ? "oscuro" : "claro";
+    document.documentElement.dataset.tema = limpio;
+
+    const metaEsquema = document.querySelector('meta[name="color-scheme"]');
+    if (metaEsquema) {
+      metaEsquema.content = limpio === "oscuro" ? "dark" : "light";
+    }
+    const metaTema = document.querySelector('meta[name="theme-color"]');
+    if (metaTema) {
+      metaTema.content = limpio === "oscuro" ? "#131722" : "#F7F6F2";
+    }
+    if (el["btn-tema"]) {
+      el["btn-tema"].setAttribute("aria-pressed", String(limpio === "oscuro"));
+      el["btn-tema"].setAttribute("aria-label", limpio === "oscuro" ? "Cambiar a modo día" : "Cambiar a modo noche");
+    }
   }
 
   function alternarTema() {
-    const actual = obtenerEsquemaActual();
-    const objetivo = actual === "dark" ? "light" : "dark";
-    const sistemaOscuro = window.matchMedia("(prefers-color-scheme: dark)").matches;
-    const esquemaSistema = sistemaOscuro ? "dark" : "light";
-    const meta = document.querySelector('meta[name="color-scheme"]');
-
-    if (objetivo === esquemaSistema) {
-      guardarPref(CLAVE_ESQUEMA, null);
-      if (meta) meta.content = "light dark";
-    } else {
-      guardarPref(CLAVE_ESQUEMA, objetivo);
-      if (meta) meta.content = objetivo;
-    }
-
-    anunciar(objetivo === "dark" ? "Modo calma oscuro activado" : "Modo claro activado");
+    const actual = document.documentElement.dataset.tema === "oscuro" ? "oscuro" : "claro";
+    const siguiente = actual === "oscuro" ? "claro" : "oscuro";
+    aplicarTema(siguiente);
+    guardarPref(CLAVE_TEMA, siguiente);
+    anunciar(siguiente === "oscuro" ? "Modo noche suave activado" : "Modo día activado");
   }
 
   function aplicarFuenteGrande(activa) {
@@ -204,10 +232,10 @@
     const activa = !document.documentElement.classList.contains("fuente-grande");
     aplicarFuenteGrande(activa);
     guardarPref(CLAVE_FUENTE, activa ? "1" : null);
-    anunciar(activa ? "Fuente grande activada" : "Tamaño de letra normal");
+    anunciar(activa ? "Letra grande activada" : "Tamaño de letra normal");
   }
 
-  /* ==================== VOZ DE APOLO (TTS) ==================== */
+  /* ==================== VOZ DE APOLO (TTS CON RITMO ADAPTABLE) ==================== */
   function elegirVozEspanol() {
     if (!("speechSynthesis" in window)) return null;
     const voces = window.speechSynthesis.getVoices() || [];
@@ -225,7 +253,7 @@
       window.speechSynthesis.cancel();
       const locucion = new SpeechSynthesisUtterance(texto);
       locucion.lang = "es-MX";
-      locucion.rate = 0.92;
+      locucion.rate = estado.vozLenta ? 0.8 : 0.94;
       locucion.pitch = 1.0;
       const voz = elegirVozEspanol();
       if (voz) {
@@ -238,8 +266,42 @@
 
   function aplicarEstadoAutoVoz(activa) {
     estado.autoVoz = activa;
-    el["btn-auto-voz"].setAttribute("aria-pressed", String(activa));
-    el["texto-auto-voz"].textContent = activa ? "Lectura automática: Sí" : "Lectura automática: No";
+    if (el["btn-auto-voz"]) {
+      el["btn-auto-voz"].setAttribute("aria-pressed", String(activa));
+    }
+    if (el["texto-auto-voz"]) {
+      el["texto-auto-voz"].textContent = activa ? "Voz automática: Sí" : "Voz automática: No";
+    }
+    if (el["btn-voz-cabecera"]) {
+      el["btn-voz-cabecera"].setAttribute("aria-pressed", String(activa));
+    }
+  }
+
+  function alternarAutoVoz() {
+    const nuevo = !estado.autoVoz;
+    aplicarEstadoAutoVoz(nuevo);
+    guardarPref(CLAVE_AUTO_VOZ, nuevo ? "1" : "0");
+    if (!nuevo && "speechSynthesis" in window) {
+      try { window.speechSynthesis.cancel(); } catch (_) {}
+    }
+    anunciar(nuevo ? "Voz automática activada" : "Voz automática desactivada");
+  }
+
+  function aplicarRitmoVoz(lenta) {
+    estado.vozLenta = lenta;
+    if (el["btn-ritmo-voz"]) {
+      el["btn-ritmo-voz"].setAttribute("aria-pressed", String(lenta));
+    }
+    if (el["texto-ritmo-voz"]) {
+      el["texto-ritmo-voz"].textContent = lenta ? "Ritmo: Lento" : "Ritmo: Normal";
+    }
+  }
+
+  function alternarRitmoVoz() {
+    const lenta = !estado.vozLenta;
+    aplicarRitmoVoz(lenta);
+    guardarPref(CLAVE_RITMO_VOZ, lenta ? "lento" : "normal");
+    anunciar(lenta ? "Ritmo de voz lento activado" : "Ritmo de voz normal activado");
   }
 
   /* ==================== CLIENTE HTTP HACIA /api/* ==================== */
@@ -288,8 +350,7 @@
   function obtenerPasoObjeto(guia, numeroPaso) {
     if (!guia || !Array.isArray(guia.pasos)) return null;
     const indice = Math.max(0, (Number(numeroPaso) || 1) - 1);
-    const paso = guia.pasos[indice];
-    return paso || null;
+    return guia.pasos[indice] || null;
   }
 
   function actualizarCabeceraUsuario() {
@@ -299,7 +360,7 @@
       el["resumen-logros"].hidden = false;
       el["profe-nombre-sesion"].textContent = nombre;
     } else {
-      el["etiqueta-usuario"].textContent = "Tu espacio tranquilo para aprender";
+      el["etiqueta-usuario"].textContent = "Paso a paso";
       el["resumen-logros"].hidden = true;
     }
   }
@@ -311,8 +372,14 @@
     const medallas = Array.isArray(estado.progreso.medallas) ? estado.progreso.medallas : [];
 
     el["contador-estrellas"].textContent = String(estrellas);
-    el["contador-medallas"].textContent = String(medallas.length);
+    el["btn-ver-medallas"].setAttribute(
+      "aria-label",
+      `${formatearCantidad(estrellas, "estrella", "estrellas")} y ${formatearCantidad(medallas.length, "medalla", "medallas")}. Ver logros`
+    );
+
     el["modal-total-estrellas"].textContent = String(estrellas);
+    el["texto-resumen-estrellas"].textContent = estrellas === 1 ? "estrella conseguida" : "estrellas conseguidas";
+    el["texto-resumen-medallas"].textContent = `${formatearCantidad(medallas.length, "medalla", "medallas")} ${medallas.length === 1 ? "desbloqueada" : "desbloqueadas"}`;
 
     limpiarHijos(el["lista-medallas"]);
     if (medallas.length === 0) {
@@ -344,15 +411,11 @@
     limpiarHijos(el["lista-pasos-puntos"]);
     for (let i = 1; i <= total; i += 1) {
       const li = document.createElement("li");
-      li.className = "paso-punto";
+      li.className = "progreso-segmento";
       if (i < actual) {
         li.classList.add("completado");
-        li.textContent = `⭐ ${i}`;
       } else if (i === actual) {
         li.classList.add("activo");
-        li.textContent = `Paso ${i}`;
-      } else {
-        li.textContent = String(i);
       }
       el["lista-pasos-puntos"].appendChild(li);
     }
@@ -362,10 +425,13 @@
     const lista = (Array.isArray(botones) && botones.length > 0) ? botones : BOTONES_RESPALDO;
     limpiarHijos(el["contenedor-botones-sugeridos"]);
 
-    lista.forEach((btnInfo) => {
+    lista.forEach((btnInfo, indice) => {
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "btn-accion-sugerida";
+      if (btnInfo.id === "confirmar_paso" || indice === 0) {
+        btn.classList.add("es-principal");
+      }
       btn.disabled = estado.ocupado;
 
       const icono = document.createElement("span");
@@ -436,7 +502,7 @@
     const totalPasos = respuesta.total_pasos || estado.progreso.total_pasos || (guia && guia.pasos ? guia.pasos.length : 4);
     renderizarPuntosProgreso(pasoActual, totalPasos);
 
-    const textoCorto = respuesta.mensaje_corto || "Estoy aquí para ayudarte paso a paso.";
+    const textoCorto = String(respuesta.mensaje_corto || "Estoy aquí para ayudarte paso a paso.").trim();
     el["mensaje-apolo"].textContent = textoCorto;
 
     const reto = (respuesta.reto_visual || "").trim();
@@ -450,7 +516,6 @@
     renderizarOpcionesRapidas(guia, pasoActual);
     renderizarBotonesSugeridos(respuesta.botones_sugeridos);
 
-    // Celebración suave cuando gana estrella
     if (respuesta.gana_estrella) {
       const logro = respuesta.mensaje_logro || "¡Muy bien hecho! Seguimos avanzando con calma.";
       el["texto-celebracion"].textContent = logro;
@@ -476,7 +541,7 @@
     estado.historial.forEach((entrada) => {
       const rolRaw = String(entrada.rol || entrada.role || entrada.emisor || "apolo").toLowerCase();
       const esUsuario = rolRaw.includes("user") || rolRaw.includes("usuario") || rolRaw.includes("nino") || rolRaw.includes("estudiante");
-      const texto = entrada.texto || entrada.mensaje || entrada.contenido || entrada.mensaje_corto || "";
+      const texto = String(entrada.texto || entrada.mensaje || entrada.contenido || entrada.mensaje_corto || "").trim();
       if (!texto) return;
 
       const caja = document.createElement("div");
@@ -507,47 +572,43 @@
     }
 
     estado.guias.forEach((guia) => {
+      const ambito = guia.ambito || "lenguaje";
+      const totalPasos = Array.isArray(guia.pasos) ? guia.pasos.length : 4;
+
       const card = document.createElement("article");
       card.className = "tarjeta-guia";
+      card.dataset.ambito = ambito;
       if (guia.id === estado.guiaActivaId) {
         card.classList.add("activa");
       }
 
-      const top = document.createElement("div");
-      top.className = "guia-top";
+      const encabezado = document.createElement("div");
+      encabezado.className = "guia-encabezado";
 
-      const icono = document.createElement("span");
-      icono.className = "guia-icono-grande";
-      icono.setAttribute("aria-hidden", "true");
-      icono.textContent = guia.icono || "📘";
+      const medallon = document.createElement("span");
+      medallon.className = "guia-medallon";
+      medallon.setAttribute("aria-hidden", "true");
+      medallon.textContent = guia.icono || "📘";
+
+      const metaBloque = document.createElement("div");
+      metaBloque.className = "guia-meta-bloque";
+
+      const tagAmbito = document.createElement("span");
+      tagAmbito.className = "etiqueta-ambito";
+      tagAmbito.textContent = nombreLegibleAmbito(ambito);
+
+      const textoPasos = document.createElement("span");
+      textoPasos.className = "guia-pasos-texto numero-tabular";
+      textoPasos.textContent = formatearCantidad(totalPasos, "paso corto", "pasos cortos");
+
+      metaBloque.appendChild(tagAmbito);
+      metaBloque.appendChild(textoPasos);
+      encabezado.appendChild(medallon);
+      encabezado.appendChild(metaBloque);
 
       const titulo = document.createElement("h3");
       titulo.className = "guia-titulo";
       titulo.textContent = guia.titulo || "Guía educativa";
-
-      top.appendChild(icono);
-      top.appendChild(titulo);
-
-      const meta = document.createElement("div");
-      meta.className = "guia-meta";
-      if (guia.ambito) {
-        const tag = document.createElement("span");
-        tag.className = "etiqueta-guia";
-        tag.textContent = guia.ambito;
-        meta.appendChild(tag);
-      }
-      if (guia.nivel_neuro) {
-        const tagNivel = document.createElement("span");
-        tagNivel.className = "etiqueta-guia";
-        tagNivel.textContent = guia.nivel_neuro;
-        meta.appendChild(tagNivel);
-      }
-      if (Array.isArray(guia.pasos)) {
-        const tagPasos = document.createElement("span");
-        tagPasos.className = "etiqueta-guia";
-        tagPasos.textContent = `${guia.pasos.length} pasos`;
-        meta.appendChild(tagPasos);
-      }
 
       const desc = document.createElement("p");
       desc.className = "guia-desc";
@@ -559,7 +620,7 @@
       const btnEmpezar = document.createElement("button");
       btnEmpezar.type = "button";
       btnEmpezar.className = "btn-primario btn-tactil";
-      btnEmpezar.textContent = "🚀 Empezar Misión";
+      btnEmpezar.textContent = "Empezar guía";
       btnEmpezar.addEventListener("click", () => {
         iniciarGuia(guia.id);
       });
@@ -567,7 +628,8 @@
       const btnCompartir = document.createElement("button");
       btnCompartir.type = "button";
       btnCompartir.className = "btn-secundario btn-tactil";
-      btnCompartir.textContent = "🔗 Compartir Guía en Redes";
+      btnCompartir.textContent = "Compartir";
+      btnCompartir.setAttribute("aria-label", `Compartir guía ${guia.titulo || "educativa"}`);
       btnCompartir.addEventListener("click", () => {
         abrirModalCompartir(guia);
       });
@@ -575,8 +637,8 @@
       acciones.appendChild(btnEmpezar);
       acciones.appendChild(btnCompartir);
 
-      card.appendChild(top);
-      card.appendChild(meta);
+      card.appendChild(encabezado);
+      card.appendChild(titulo);
       card.appendChild(desc);
       card.appendChild(acciones);
       el["rejilla-guias"].appendChild(card);
@@ -605,7 +667,7 @@
         el["btn-google-oauth"].hidden = false;
       }
     } catch (_) {
-      // Mantenemos defaults seguros si /api/salud aún no responde
+      // Mantenemos valores por defecto seguros si /api/salud aún no responde
     }
   }
 
@@ -616,7 +678,7 @@
     if (estado.guiaCompartidaUrl) {
       const guiaLink = obtenerGuiaPorId(estado.guiaCompartidaUrl);
       if (guiaLink) {
-        el["texto-guia-compartida"].textContent = `Misión lista: ${guiaLink.icono || "🎯"} ${guiaLink.titulo}`;
+        el["texto-guia-compartida"].textContent = `Guía lista: ${guiaLink.icono || "🎯"} ${guiaLink.titulo}`;
         el["banner-guia-compartida"].hidden = false;
       }
     }
@@ -662,7 +724,7 @@
 
   async function entrarComoInvitado(nombre) {
     el["btn-entrar-nino"].disabled = true;
-    el["estado-bienvenida"].textContent = "Preparando tu espacio tranquilo...";
+    el["estado-bienvenida"].textContent = "Preparando tu espacio tranquilo…";
     try {
       const datos = await apiFetch("/api/auth/invitado", {
         method: "POST",
@@ -726,7 +788,7 @@
     if (!texto && !accion_boton) return;
 
     ocultarError();
-    actualizarEstadoPensando(true, "Apolo está pensando tu siguiente pista...");
+    actualizarEstadoPensando(true, "Apolo está preparando tu pista…");
 
     if (texto) {
       estado.historial.push({ rol: "usuario", texto });
@@ -767,7 +829,7 @@
     if (estado.ocupado) return;
     ocultarError();
     el["banner-celebracion"].hidden = true;
-    actualizarEstadoPensando(true, "Reiniciando tu misión desde el paso 1...");
+    actualizarEstadoPensando(true, "Reiniciando tu guía desde el paso 1…");
 
     try {
       const datos = await apiFetch("/api/progreso/reiniciar", {
@@ -804,8 +866,8 @@
     el["btn-hablar"].setAttribute("aria-pressed", String(grabando));
     el["icono-microfono"].textContent = grabando ? "⏹️" : "🎤";
     el["texto-microfono"].textContent = grabando
-      ? "Te escucho... Toca otra vez para enviar"
-      : "Toca para hablar con Apolo";
+      ? "Te estoy escuchando… Toca para enviar"
+      : "Hablar con Apolo";
     if (textoEstado) {
       el["estado-microfono"].textContent = textoEstado;
     }
@@ -831,7 +893,7 @@
     }
 
     ocultarError();
-    actualizarEstadoPensando(true, "Apolo está escuchando tu mensaje y pensando...");
+    actualizarEstadoPensando(true, "Apolo está escuchando tu mensaje…");
 
     const formData = new FormData();
     const extension = blobAudio.type.includes("mp4") ? "m4a" : (blobAudio.type.includes("ogg") ? "ogg" : "webm");
@@ -847,7 +909,7 @@
       });
 
       if (datos.transcripcion) {
-        el["texto-transcripcion"].textContent = `Dijiste: "${datos.transcripcion}"`;
+        el["texto-transcripcion"].textContent = `Dijiste: «${datos.transcripcion}»`;
         el["texto-transcripcion"].hidden = false;
         estado.historial.push({ rol: "usuario", texto: datos.transcripcion });
       }
@@ -864,10 +926,10 @@
         renderizarHistorial();
         renderizarRespuestaApolo(datos.respuesta, true);
       }
-      el["estado-microfono"].textContent = "¡Listo! Toca el micrófono cuando quieras volver a hablar.";
+      el["estado-microfono"].textContent = "¡Listo! Toca el botón verde cuando quieras volver a hablar.";
     } catch (error) {
       mostrarError(error.message);
-      el["estado-microfono"].textContent = "Hubo un problema con el audio. Puedes intentar de nuevo o usar los botones.";
+      el["estado-microfono"].textContent = "Hubo un problema con el audio. Intenta de nuevo o usa los botones.";
     } finally {
       actualizarEstadoPensando(false);
     }
@@ -876,7 +938,7 @@
   function iniciarReconocimientoRespaldo() {
     const Reconocimiento = window.SpeechRecognition || window.webkitSpeechRecognition;
     if (!Reconocimiento) {
-      mostrarError("Tu navegador no permite grabar voz aquí. Usa los botones grandes o el teclado opcional.");
+      mostrarError("Tu navegador no permite grabar voz aquí. Usa los botones grandes o la opción de escribir.");
       return;
     }
 
@@ -887,22 +949,22 @@
     estado.reconocimientoVoz = rec;
 
     rec.onstart = () => {
-      actualizarUiMicrofono(true, "Habla con calma... Toca otra vez cuando termines.");
+      actualizarUiMicrofono(true, "Habla con calma… Toca otra vez cuando termines.");
     };
     rec.onresult = (evento) => {
       const frase = evento.results?.[0]?.[0]?.transcript || "";
       if (frase) {
-        el["texto-transcripcion"].textContent = `Dijiste: "${frase}"`;
+        el["texto-transcripcion"].textContent = `Dijiste: «${frase}»`;
         el["texto-transcripcion"].hidden = false;
         enviarMensajeChat({ mensaje: frase });
       }
     };
     rec.onerror = () => {
-      actualizarUiMicrofono(false, "No pude escucharte bien. Intenta otra vez o usa los botones grandes.");
+      actualizarUiMicrofono(false, "No pude escucharte bien. Intenta otra vez o usa los botones.");
     };
     rec.onend = () => {
       estado.reconocimientoVoz = null;
-      actualizarUiMicrofono(false, "Usa tu voz para responder. No necesitas teclado.");
+      actualizarUiMicrofono(false, "Toca el botón verde para responder con tu voz.");
     };
 
     try {
@@ -916,24 +978,21 @@
   async function alternarMicrofono() {
     if (estado.ocupado && !estado.grabando) return;
 
-    // Detener si ya está grabando
     if (estado.grabando) {
       if (estado.mediaRecorder && estado.mediaRecorder.state !== "inactive") {
         estado.mediaRecorder.stop();
-        actualizarUiMicrofono(false, "Enviando tu voz a Apolo...");
+        actualizarUiMicrofono(false, "Enviando tu voz a Apolo…");
       } else if (estado.reconocimientoVoz) {
         estado.reconocimientoVoz.stop();
-        actualizarUiMicrofono(false, "Procesando tu voz...");
+        actualizarUiMicrofono(false, "Procesando tu voz…");
       }
       return;
     }
 
-    // Pausar lectura de Apolo antes de escuchar al estudiante
     if ("speechSynthesis" in window) {
       try { window.speechSynthesis.cancel(); } catch (_) {}
     }
 
-    // Prioridad 1: MediaRecorder -> POST /api/voz
     if (navigator.mediaDevices && typeof navigator.mediaDevices.getUserMedia === "function" && "MediaRecorder" in window) {
       try {
         const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
@@ -960,16 +1019,14 @@
 
         estado.mediaRecorder = recorder;
         recorder.start();
-        actualizarUiMicrofono(true, "🎙️ Te escucho... Toca otra vez para enviar");
-        anunciar("Micrófono encendido. Te escucho.");
+        actualizarUiMicrofono(true, "Habla con calma y toca de nuevo para enviar.");
+        anunciar("Micrófono encendido. Te estoy escuchando.");
         return;
       } catch (_) {
         detenerPistasAudio();
-        // Si no hay permiso o falla MediaRecorder, intentamos respaldo Web Speech
       }
     }
 
-    // Prioridad 2: SpeechRecognition en español
     iniciarReconocimientoRespaldo();
   }
 
@@ -977,10 +1034,10 @@
   function abrirModalCompartir(guia) {
     const enlaceInfo = guia.enlace_compartir || {};
     const urlDirecta = enlaceInfo.url_directa || construirUrlGuia(guia.id);
-    const textoInvitacion = enlaceInfo.texto_invitacion || `Prueba la misión "${guia.titulo}" en Apolo Educativo:`;
+    const textoInvitacion = enlaceInfo.texto_invitacion || `Prueba la guía «${guia.titulo}» en Apolo Educativo:`;
     const textoCompleto = `${textoInvitacion} ${urlDirecta}`;
 
-    el["compartir-descripcion"].textContent = `Comparte "${guia.titulo}" para que entren directo a esta misión.`;
+    el["compartir-descripcion"].textContent = `Comparte «${guia.titulo}» para abrir esta guía directamente.`;
     el["input-enlace-compartir"].value = urlDirecta;
 
     el["enlace-whatsapp"].href = enlaceInfo.whatsapp || `https://wa.me/?text=${encodeURIComponent(textoCompleto)}`;
@@ -1071,7 +1128,7 @@
     }
   }
 
-  /* ==================== MODO PROFE / FAMILIA Y GOOGLE OAUTH ==================== */
+  /* ==================== MODO DOCENTE / FAMILIA Y GOOGLE OAUTH ==================== */
   function cargarScriptExterno(url) {
     return new Promise((resolve, reject) => {
       if (document.querySelector(`script[src="${url}"]`)) {
@@ -1094,7 +1151,7 @@
       return;
     }
 
-    el["profe-estado-auth"].textContent = "Abriendo ventana segura de Google...";
+    el["profe-estado-auth"].textContent = "Abriendo ventana segura de Google…";
     try {
       await cargarScriptExterno("https://www.gstatic.com/firebasejs/10.14.1/firebase-app-compat.js");
       await cargarScriptExterno("https://www.gstatic.com/firebasejs/10.14.1/firebase-auth-compat.js");
@@ -1142,13 +1199,23 @@
       .map((linea) => linea.trim())
       .filter(Boolean);
 
-    if (!titulo || !descripcion_corta || pasos.length < 2) {
-      el["profe-estado-crear"].textContent = "Escribe un título, una descripción corta y al menos 2 pasos.";
+    if (!titulo || !descripcion_corta) {
+      el["profe-estado-crear"].textContent = "Escribe un título y una descripción corta.";
+      return;
+    }
+
+    if (descripcion_corta.split(/\s+/).filter(Boolean).length > 20) {
+      el["profe-estado-crear"].textContent = "La descripción corta debe tener máximo 20 palabras.";
+      return;
+    }
+
+    if (pasos.length < 3 || pasos.length > 5) {
+      el["profe-estado-crear"].textContent = "Escribe entre 3 y 5 pasos cortos (uno por línea).";
       return;
     }
 
     el["btn-guardar-guia"].disabled = true;
-    el["profe-estado-crear"].textContent = "Guardando tu guía educativa...";
+    el["profe-estado-crear"].textContent = "Guardando tu guía educativa…";
 
     try {
       const datos = await apiFetch("/api/guias", {
@@ -1200,17 +1267,14 @@
   function registrarEventos() {
     el["btn-tema"].addEventListener("click", alternarTema);
     el["btn-fuente"].addEventListener("click", alternarFuenteGrande);
+    el["btn-voz-cabecera"].addEventListener("click", alternarAutoVoz);
 
     window.addEventListener("storage", (e) => {
-      if (e.key === CLAVE_ESQUEMA) {
-        const meta = document.querySelector('meta[name="color-scheme"]');
-        if (meta) {
-          meta.content = (e.newValue === "light" || e.newValue === "dark") ? e.newValue : "light dark";
-        }
+      if (e.key === CLAVE_TEMA) {
+        aplicarTema(e.newValue === "oscuro" ? "oscuro" : "claro");
       }
     });
 
-    // Selector de nombre sin teclado
     document.querySelectorAll(".btn-nombre").forEach((btn) => {
       btn.addEventListener("click", () => {
         document.querySelectorAll(".btn-nombre").forEach((otro) => otro.setAttribute("aria-pressed", "false"));
@@ -1224,6 +1288,7 @@
     });
 
     el["btn-modo-profe"].addEventListener("click", abrirModalProfe);
+    el["btn-modo-profe-pie"].addEventListener("click", abrirModalProfe);
     el["btn-abrir-profe-bienvenida"].addEventListener("click", abrirModalProfe);
 
     el["btn-ver-medallas"].addEventListener("click", () => {
@@ -1232,6 +1297,7 @@
 
     el["btn-tab-mision"].addEventListener("click", () => mostrarVista("mision"));
     el["btn-tab-guias"].addEventListener("click", () => mostrarVista("guias"));
+    el["btn-cambiar-guia"].addEventListener("click", () => mostrarVista("guias"));
 
     el["btn-reiniciar-guia"].addEventListener("click", reiniciarGuiaActual);
     el["btn-cerrar-celebracion"].addEventListener("click", () => {
@@ -1245,13 +1311,8 @@
       hablar(texto);
     });
 
-    el["btn-auto-voz"].addEventListener("click", () => {
-      const nuevo = !estado.autoVoz;
-      aplicarEstadoAutoVoz(nuevo);
-      guardarPref(CLAVE_AUTO_VOZ, nuevo ? "1" : "0");
-      anunciar(nuevo ? "Lectura automática activada" : "Lectura automática desactivada");
-    });
-
+    el["btn-auto-voz"].addEventListener("click", alternarAutoVoz);
+    el["btn-ritmo-voz"].addEventListener("click", alternarRitmoVoz);
     el["btn-hablar"].addEventListener("click", alternarMicrofono);
 
     el["form-teclado"].addEventListener("submit", (e) => {
@@ -1262,7 +1323,6 @@
       enviarMensajeChat({ mensaje });
     });
 
-    // Copia con Invoker Commands + fallback único
     if ("CommandEvent" in window) {
       document.addEventListener("command", (evento) => {
         if (evento.command === "--copy") {
@@ -1281,11 +1341,10 @@
       });
     }
 
-    // Modo Profe / Familia
     el["btn-google-oauth"].addEventListener("click", iniciarSesionGoogleFirebase);
     el["btn-profe-rapido"].addEventListener("click", async () => {
       el["btn-profe-rapido"].disabled = true;
-      el["profe-estado-auth"].textContent = "Preparando sesión docente...";
+      el["profe-estado-auth"].textContent = "Preparando sesión docente…";
       try {
         const datos = await apiFetch("/api/auth/invitado", {
           method: "POST",
@@ -1306,7 +1365,6 @@
 
     el["form-crear-guia"].addEventListener("submit", manejarCrearGuia);
 
-    // Botón instalar PWA
     window.addEventListener("beforeinstallprompt", (evento) => {
       evento.preventDefault();
       estado.eventoInstalacionPwa = evento;
@@ -1335,21 +1393,22 @@
   /* ==================== ARRANQUE ==================== */
   async function iniciar() {
     mapearElementos();
+    aplicarTema(document.documentElement.dataset.tema === "oscuro" ? "oscuro" : "claro");
     aplicarFuenteGrande(leerPref(CLAVE_FUENTE) === "1");
     aplicarEstadoAutoVoz(leerPref(CLAVE_AUTO_VOZ) !== "0");
+    aplicarRitmoVoz(leerPref(CLAVE_RITMO_VOZ) === "lento");
     registrarEventos();
     registrarServiceWorker();
     renderizarBotonesSugeridos(BOTONES_RESPALDO);
 
     await cargarSalud();
 
-    // Autenticación automática en 0 clics dentro de Telegram Mini App
     const tg = window.Telegram && window.Telegram.WebApp;
     if (tg && tg.initData) {
       try {
         tg.ready();
         if (typeof tg.expand === "function") tg.expand();
-        el["estado-bienvenida"].textContent = "Conectando tu sesión de Telegram...";
+        el["estado-bienvenida"].textContent = "Conectando tu sesión de Telegram…";
         await autenticarOAuth({ telegram_init_data: tg.initData });
         const guiaInicial = estado.guiaCompartidaUrl && obtenerGuiaPorId(estado.guiaCompartidaUrl)
           ? estado.guiaCompartidaUrl
@@ -1363,7 +1422,6 @@
       }
     }
 
-    // Reanudar sesión activa si existe JWT en sessionStorage
     const tokenGuardado = leerStorage(CLAVE_TOKEN);
     if (tokenGuardado) {
       estado.token = tokenGuardado;
@@ -1388,7 +1446,6 @@
       }
     }
 
-    // Cargar catálogo público de guías para mostrar vista previa si viene ?guia=...
     try {
       await cargarGuias();
     } catch (_) {}

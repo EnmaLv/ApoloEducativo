@@ -1,21 +1,28 @@
 <!doctype html>
-<html lang="es">
+<html lang="es" data-tema="claro">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta name="color-scheme" content="light dark">
+  <meta name="color-scheme" content="light">
+  <meta name="theme-color" content="#F7F6F2">
   <script>
     try {
-      var esquemaGuardado = localStorage.getItem("apolo-esquema");
-      if (esquemaGuardado === "light" || esquemaGuardado === "dark") {
-        document.querySelector('meta[name="color-scheme"]').content = esquemaGuardado;
+      var temaGuardado = localStorage.getItem("apolo-tema");
+      if (!temaGuardado) {
+        var esquemaAnterior = localStorage.getItem("apolo-esquema");
+        if (esquemaAnterior === "dark") temaGuardado = "oscuro";
       }
+      var temaFinal = temaGuardado === "oscuro" ? "oscuro" : "claro";
+      document.documentElement.dataset.tema = temaFinal;
+      var metaEsquema = document.querySelector('meta[name="color-scheme"]');
+      if (metaEsquema) metaEsquema.content = temaFinal === "oscuro" ? "dark" : "light";
+      var metaTema = document.querySelector('meta[name="theme-color"]');
+      if (metaTema) metaTema.content = temaFinal === "oscuro" ? "#131722" : "#F7F6F2";
       if (localStorage.getItem("apolo-fuente-grande") === "1") {
         document.documentElement.classList.add("fuente-grande");
       }
     } catch (_) {}
   </script>
-  <meta name="theme-color" content="#1E3A5F">
   <meta name="description" content="Apolo Educativo: tutor visual y por voz, sin teclado y con calma, diseñado para mentes neurodivergentes.">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="default">
@@ -26,7 +33,7 @@
   <link rel="apple-touch-icon" href="/iconos/apolo-192.png">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Lexend:wght@400;500;600;700&family=Nunito:wght@500;600;700;800&display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Lexend:wght@400;500;600;700&family=Nunito:wght@600;700;800&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="/estilos.css">
   <!-- Compatibilidad opcional para Telegram Mini App (carga sin bloquear) -->
   <script src="https://telegram.org/js/telegram-web-app.js" defer></script>
@@ -34,48 +41,44 @@
 <body>
   <a href="#contenido-principal" class="enlace-salto visually-hidden">Saltar al contenido principal</a>
 
-  <!-- Región live centralizada para lectores de pantalla -->
+  <!-- Regiones live centralizadas para lectores de pantalla -->
   <div id="anunciador-polite" class="visually-hidden" role="status" aria-live="polite" aria-atomic="true"></div>
   <div id="anunciador-alerta" class="visually-hidden" role="alert" aria-live="assertive" aria-atomic="true"></div>
 
-  <!-- Cabecera calmada y predecible -->
+  <!-- Cabecera compacta de una sola fila (serena y sin ruido visual) -->
   <header class="cabecera">
     <div class="cabecera-interior">
       <div class="marca">
-        <img src="/iconos/apolo.svg" alt="" width="44" height="44" class="marca-icono">
+        <img src="/iconos/apolo.svg" alt="" width="38" height="38" class="marca-icono">
         <div class="marca-texto">
-          <span class="marca-nombre">Apolo Educativo</span>
-          <span id="etiqueta-usuario" class="marca-subtitulo">Tu espacio tranquilo para aprender</span>
+          <span class="marca-nombre">Apolo</span>
+          <span id="etiqueta-usuario" class="marca-subtitulo">Paso a paso</span>
         </div>
       </div>
 
       <div class="cabecera-controles">
-        <!-- Indicador de progreso global (visible tras iniciar sesión) -->
+        <!-- Píldora única de estrellas y medallas (visible tras iniciar sesión) -->
         <div id="resumen-logros" class="resumen-logros" hidden>
-          <span class="pildora-logro" aria-label="Estrellas conseguidas">
-            <span aria-hidden="true">⭐</span>
-            <span id="contador-estrellas">0</span>
-          </span>
-          <button type="button" id="btn-ver-medallas" class="pildora-logro pildora-boton" aria-haspopup="dialog">
-            <span aria-hidden="true">🏅</span>
-            <span id="contador-medallas">0</span>
-            <span class="texto-medallas-corta">Medallas</span>
+          <button type="button" id="btn-ver-medallas" class="pildora-estrellas" aria-haspopup="dialog" aria-label="0 estrellas conseguidas. Abrir tus estrellas y medallas">
+            <span class="estrella-icono" aria-hidden="true">⭐</span>
+            <span id="contador-estrellas" class="numero-tabular">0</span>
           </button>
         </div>
 
-        <nav aria-label="Accesibilidad y cuenta" class="barra-accesibilidad">
-          <button type="button" id="btn-tema" class="btn-chip" aria-label="Cambiar entre modo claro y modo calma oscuro">
+        <nav aria-label="Preferencias de lectura" class="barra-accesibilidad">
+          <button type="button" id="btn-voz-cabecera" class="btn-control" aria-pressed="true" aria-label="Voz automática">
+            <span class="icono-voz-si" aria-hidden="true">🔊</span>
+            <span class="icono-voz-no" aria-hidden="true">🔇</span>
+          </button>
+          <button type="button" id="btn-fuente" class="btn-control" aria-pressed="false" aria-label="Letra grande">
+            <span aria-hidden="true">Aa</span>
+          </button>
+          <button type="button" id="btn-tema" class="btn-control" aria-pressed="false" aria-label="Modo noche">
             <span class="icono-tema-claro" aria-hidden="true">🌙</span>
             <span class="icono-tema-oscuro" aria-hidden="true">☀️</span>
-            <span class="etiqueta-chip-corta">Calma</span>
           </button>
-          <button type="button" id="btn-fuente" class="btn-chip" aria-pressed="false" aria-label="Activar o desactivar fuente grande">
-            <span aria-hidden="true">Aa</span>
-            <span class="etiqueta-chip-corta">Grande</span>
-          </button>
-          <button type="button" id="btn-modo-profe" class="btn-chip btn-profe" aria-haspopup="dialog">
-            <span aria-hidden="true">🧑‍🏫</span>
-            <span>Profe / Familia</span>
+          <button type="button" id="btn-modo-profe" class="btn-enlace-cabecera" aria-haspopup="dialog">
+            Para profes
           </button>
         </nav>
       </div>
@@ -83,76 +86,76 @@
   </header>
 
   <main id="contenido-principal" class="principal">
-    <!-- Vista 1: Bienvenida en 1 solo toque (cero teclado) -->
+    <!-- Pantalla 1: Bienvenida limpia y acogedora -->
     <section id="vista-bienvenida" class="tarjeta-bienvenida" aria-labelledby="titulo-bienvenida">
-      <img src="/iconos/apolo.svg" alt="Apolo, tu compañero de aprendizaje" width="112" height="112" class="bienvenida-avatar">
+      <img src="/iconos/apolo.svg" alt="Apolo, tu compañero de aprendizaje" width="96" height="96" class="bienvenida-avatar">
       <h1 id="titulo-bienvenida" tabindex="-1">Hola, soy Apolo</h1>
       <p class="bienvenida-texto">
-        Vamos a aprender paso a paso, con voz y botones grandes. Sin prisas y sin necesidad de escribir.
+        Aprende paso a paso, con voz y botones claros. Sin prisas y sin necesidad de escribir.
       </p>
 
       <div id="banner-guia-compartida" class="banner-guia-compartida" hidden>
         <span aria-hidden="true">🎯</span>
-        <span id="texto-guia-compartida">Tienes una misión lista para empezar.</span>
+        <span id="texto-guia-compartida">Tienes una guía lista para empezar.</span>
       </div>
 
       <fieldset class="selector-nombre" aria-describedby="ayuda-nombre">
         <legend class="selector-nombre-titulo">¿Cómo quieres que te llame?</legend>
-        <p id="ayuda-nombre" class="texto-ayuda">Toca una opción. No necesitas teclado.</p>
+        <p id="ayuda-nombre" class="texto-ayuda">Elige un apodo con un toque.</p>
         <div class="chips-nombre">
           <button type="button" class="btn-nombre" data-nombre="Explorador" aria-pressed="true">
-            <span aria-hidden="true">🧭</span> Explorador
+            <span class="icono-apodo" aria-hidden="true">🧭</span>
+            <span>Explorador</span>
           </button>
           <button type="button" class="btn-nombre" data-nombre="Estrella" aria-pressed="false">
-            <span aria-hidden="true">⭐</span> Estrella
+            <span class="icono-apodo" aria-hidden="true">⭐</span>
+            <span>Estrella</span>
           </button>
           <button type="button" class="btn-nombre" data-nombre="Valiente" aria-pressed="false">
-            <span aria-hidden="true">🦁</span> Valiente
+            <span class="icono-apodo" aria-hidden="true">🦁</span>
+            <span>Valiente</span>
           </button>
           <button type="button" class="btn-nombre" data-nombre="Curioso" aria-pressed="false">
-            <span aria-hidden="true">🔎</span> Curioso
+            <span class="icono-apodo" aria-hidden="true">🔎</span>
+            <span>Curioso</span>
           </button>
         </div>
       </fieldset>
 
       <button type="button" id="btn-entrar-nino" class="btn-primario btn-gigante">
-        <span aria-hidden="true">🚀</span>
-        <span>Entrar a Aprender</span>
+        Empezar a aprender
       </button>
 
       <div id="estado-bienvenida" class="estado-suave" role="status" aria-live="polite"></div>
 
       <div class="nota-profe-bienvenida">
         <button type="button" id="btn-abrir-profe-bienvenida" class="btn-enlace">
-          Soy profe o familia y quiero crear o compartir una guía
+          Acceso para docentes y familias
         </button>
       </div>
     </section>
 
-    <!-- Vista 2: Espacio Principal de Aprendizaje (tras iniciar sesión) -->
+    <!-- Pantalla 2: Espacio Principal de Aprendizaje (1 pantalla = 1 foco claro) -->
     <div id="vista-estudio" class="vista-estudio" hidden>
-      <!-- Navegación clara entre Misión Actual y Guías -->
-      <nav aria-label="Navegación de aprendizaje" class="barra-vistas">
+      <!-- Navegación simple entre Misión actual y Elegir guía -->
+      <nav aria-label="Vistas de estudio" class="barra-vistas">
         <button type="button" id="btn-tab-mision" class="btn-tab" aria-current="page">
-          <span aria-hidden="true">🎯</span>
-          <span>Misión actual</span>
+          Misión actual
         </button>
         <button type="button" id="btn-tab-guias" class="btn-tab">
-          <span aria-hidden="true">📚</span>
-          <span>Elegir guía</span>
+          Elegir guía
         </button>
         <button type="button" id="btn-instalar-pwa" class="btn-tab btn-instalar" hidden>
-          <span aria-hidden="true">📲</span>
-          <span>Instalar app</span>
+          Instalar app
         </button>
       </nav>
 
-      <!-- Panel A: Misión Actual (una tarjeta clara, baja carga cognitiva) -->
+      <!-- Panel A: Misión Actual -->
       <section id="panel-mision" class="panel-mision" aria-labelledby="titulo-mision-activa">
         <!-- Celebración suave (sin destellos) -->
         <div id="banner-celebracion" class="banner-celebracion" hidden role="status" aria-live="polite">
           <span class="celebracion-estrella" aria-hidden="true">⭐</span>
-          <div>
+          <div class="celebracion-cuerpo">
             <p class="celebracion-titulo">¡Ganaste una estrella!</p>
             <p id="texto-celebracion" class="celebracion-detalle"></p>
           </div>
@@ -162,92 +165,104 @@
         </div>
 
         <article class="tarjeta-apolo">
-          <!-- Cabecera de progreso del paso -->
+          <!-- Cabecera de la actividad + acciones limpias -->
           <div class="mision-cabecera">
             <div class="mision-titulo-grupo">
               <span id="icono-mision-activa" class="mision-icono" aria-hidden="true">🌟</span>
-              <div>
+              <div class="mision-titulo-texto">
                 <h1 id="titulo-mision-activa" class="mision-titulo" tabindex="-1">Tu misión con Apolo</h1>
-                <p id="etiqueta-paso" class="mision-paso-texto">Paso 1 de 4</p>
+                <div class="mision-acciones-inline">
+                  <button type="button" id="btn-cambiar-guia" class="btn-texto-accion">Cambiar guía</button>
+                  <span class="separador-punto" aria-hidden="true">·</span>
+                  <button type="button" id="btn-reiniciar-guia" class="btn-texto-accion">Reiniciar</button>
+                </div>
               </div>
             </div>
-            <button type="button" id="btn-reiniciar-guia" class="btn-chip btn-reiniciar" aria-label="Reiniciar esta guía desde el paso 1">
-              <span aria-hidden="true">🔄</span>
-              <span class="etiqueta-chip-corta">Reiniciar</span>
-            </button>
+            <p id="etiqueta-paso" class="mision-paso-texto numero-tabular">Paso 1 de 4</p>
           </div>
 
-          <!-- Barra visual por bolitas/pasos -->
-          <div class="progreso-visual" aria-label="Avance de la misión">
-            <progress id="barra-progreso" max="4" value="1" class="barra-nativa visually-hidden">Paso 1 de 4</progress>
-            <ol id="lista-pasos-puntos" class="pasos-puntos" aria-hidden="true"></ol>
+          <!-- Barra de progreso continua por segmentos (estilo Duolingo) -->
+          <div class="progreso-visual">
+            <progress id="barra-progreso" max="4" value="1" aria-label="Avance de la misión" class="visually-hidden">Paso 1 de 4</progress>
+            <ol id="lista-pasos-puntos" class="progreso-segmentos" aria-hidden="true"></ol>
           </div>
 
-          <!-- Estado de espera tranquilizador -->
+          <!-- Estado de espera tranquilizador (con ID explícito, sin colisión) -->
           <div id="estado-pensando" class="estado-pensando" hidden role="status" aria-live="polite">
             <span class="puntos-calma" aria-hidden="true">
               <span></span><span></span><span></span>
             </span>
-            <span>Apolo está pensando tu siguiente pista...</span>
+            <span id="texto-estado-pensando" class="texto-estado-pensando">Apolo está preparando tu pista…</span>
           </div>
 
-          <!-- Mensaje corto de Apolo + lectura por voz -->
+          <!-- Mensaje protagonista de Apolo + controles de escucha -->
           <div class="apolo-bloque">
             <div class="apolo-burbuja">
-              <img src="/iconos/apolo.svg" alt="" width="48" height="48" class="apolo-avatar-burbuja">
-              <p id="mensaje-apolo" class="mensaje-apolo">
-                Hola, estoy listo para acompañarte. Toca un botón grande o el micrófono para empezar.
-              </p>
+              <img src="/iconos/apolo.svg" alt="" width="52" height="52" class="apolo-avatar-burbuja">
+              <p id="mensaje-apolo" class="mensaje-apolo">Hola, estoy listo para acompañarte. Toca Hablar con Apolo o elige una opción para empezar.</p>
             </div>
 
-            <div class="controles-voz-apolo">
-              <button type="button" id="btn-escuchar-apolo" class="btn-secundario btn-tactil">
+            <div class="controles-voz-apolo" role="group" aria-label="Controles de voz de Apolo">
+              <button type="button" id="btn-escuchar-apolo" class="btn-voz-util btn-escuchar">
                 <span aria-hidden="true">🔊</span>
-                <span>Escuchar a Apolo</span>
+                <span>Escuchar</span>
               </button>
-              <button type="button" id="btn-auto-voz" class="btn-chip btn-auto-voz" aria-pressed="true">
-                <span aria-hidden="true">🗣️</span>
-                <span id="texto-auto-voz">Lectura automática: Sí</span>
+              <button type="button" id="btn-auto-voz" class="btn-voz-util" aria-pressed="true">
+                <span id="texto-auto-voz">Voz automática: Sí</span>
+              </button>
+              <button type="button" id="btn-ritmo-voz" class="btn-voz-util" aria-pressed="false" aria-label="Velocidad de voz de Apolo">
+                <span id="texto-ritmo-voz">Ritmo: Normal</span>
               </button>
             </div>
           </div>
 
-          <!-- Recuadro destacado de Reto Visual -->
+          <!-- Apoyo visual tipo pizarra limpia -->
           <div id="caja-reto-visual" class="caja-reto-visual" hidden>
-            <p class="reto-etiqueta">
-              <span aria-hidden="true">👀</span>
-              <span>Reto visual</span>
-            </p>
+            <p class="reto-etiqueta">Pista visual</p>
             <p id="texto-reto-visual" class="reto-texto"></p>
           </div>
 
-          <!-- Chips de opciones rápidas del paso (si la guía las incluye) -->
+          <!-- Opciones rápidas del paso (si la guía las incluye) -->
           <div id="bloque-opciones-rapidas" class="bloque-acciones" hidden>
-            <p class="etiqueta-bloque">Elige con un toque:</p>
+            <p class="etiqueta-bloque">Elige tu respuesta:</p>
             <div id="contenedor-opciones-rapidas" class="rejilla-opciones-rapidas"></div>
           </div>
 
-          <!-- Botones grandes dinámicos sugeridos por Apolo -->
-          <div id="bloque-botones-sugeridos" class="bloque-acciones">
-            <p class="etiqueta-bloque">¿Qué quieres hacer ahora?</p>
-            <div id="contenedor-botones-sugeridos" class="rejilla-botones-grandes"></div>
-          </div>
-
-          <!-- Botón Central Gigante de Voz (Modo Cero Teclado) -->
+          <!-- Botón protagonista de voz (Cero Teclado) -->
           <div class="zona-microfono">
             <button type="button" id="btn-hablar" class="btn-microfono" aria-pressed="false" aria-describedby="estado-microfono">
               <span id="icono-microfono" class="microfono-icono" aria-hidden="true">🎤</span>
-              <span id="texto-microfono" class="microfono-texto">Toca para hablar con Apolo</span>
+              <span id="texto-microfono" class="microfono-texto">Hablar con Apolo</span>
+              <span class="ondas-voz" aria-hidden="true">
+                <span></span><span></span><span></span>
+              </span>
             </button>
             <p id="estado-microfono" class="estado-microfono" role="status" aria-live="polite">
-              Usa tu voz para responder. No necesitas teclado.
+              Toca el botón verde para responder con tu voz.
             </p>
             <p id="texto-transcripcion" class="burbuja-transcripcion" hidden></p>
           </div>
 
-          <!-- Opción discreta plegable para quien sí prefiera escribir -->
-          <details class="acordeon-suave acordeon-teclado">
-            <summary>¿Prefieres escribir con teclado?</summary>
+          <!-- Rejilla par 2x2 de botones de apoyo -->
+          <div id="bloque-botones-sugeridos" class="bloque-acciones">
+            <p class="etiqueta-bloque">O elige una ayuda:</p>
+            <div id="contenedor-botones-sugeridos" class="rejilla-botones-grandes"></div>
+          </div>
+        </article>
+
+        <!-- Error amigable recuperable -->
+        <div id="caja-error" class="caja-error" hidden role="alert">
+          <span aria-hidden="true">⚠️</span>
+          <p id="texto-error" class="texto-error"></p>
+          <button type="button" id="btn-cerrar-error" class="btn-icono-pequeno" aria-label="Cerrar aviso">
+            <span aria-hidden="true">✕</span>
+          </button>
+        </div>
+
+        <!-- Opciones secundarias discretas fuera del foco principal -->
+        <div class="zona-secundaria">
+          <details id="acordeon-teclado" class="acordeon-discreto">
+            <summary>Escribir con teclado</summary>
             <form id="form-teclado" class="form-teclado">
               <label for="input-mensaje" class="etiqueta-campo">Tu mensaje para Apolo</label>
               <div class="fila-teclado">
@@ -261,39 +276,26 @@
                   maxlength="400"
                 >
                 <button type="submit" id="btn-enviar-texto" class="btn-primario btn-enviar-texto">
-                  <span aria-hidden="true">📨</span>
-                  <span>Enviar</span>
+                  Enviar
                 </button>
               </div>
             </form>
           </details>
-        </article>
 
-        <!-- Error amigable recuperable -->
-        <div id="caja-error" class="caja-error" hidden role="alert">
-          <span aria-hidden="true">⚠️</span>
-          <p id="texto-error" class="texto-error"></p>
-          <button type="button" id="btn-cerrar-error" class="btn-icono-pequeno" aria-label="Cerrar aviso">
-            <span aria-hidden="true">✕</span>
-          </button>
-        </div>
-
-        <!-- Acordeón limpio de conversación anterior -->
-        <section class="acordeon-seccion" aria-label="Historial de conversación">
-          <details id="acordeon-historial" class="acordeon-suave">
-            <summary>Conversación anterior</summary>
+          <details id="acordeon-historial" class="acordeon-discreto">
+            <summary>Ver pasos anteriores</summary>
             <div id="lista-historial" class="lista-historial">
               <p class="texto-ayuda">Aún no hay mensajes anteriores en esta sesión.</p>
             </div>
           </details>
-        </section>
+        </div>
       </section>
 
-      <!-- Panel B: Selector visual de guías educativas compartibles -->
+      <!-- Panel B: Catálogo visual de guías educativas -->
       <section id="panel-guias" class="panel-guias" aria-labelledby="titulo-guias" hidden>
         <div class="guias-cabecera">
           <h2 id="titulo-guias">Elige una guía educativa</h2>
-          <p class="texto-ayuda">Cada misión tiene pasos cortos, claros y puedes compartirla con un toque.</p>
+          <p class="texto-ayuda">Cada guía tiene pasos cortos, pistas visuales y se puede compartir con un toque.</p>
         </div>
 
         <div id="rejilla-guias" class="rejilla-guias"></div>
@@ -302,21 +304,30 @@
   </main>
 
   <footer class="pie">
-    <p>Apolo Educativo · Diseñado para aprender con calma, voz y accesibilidad.</p>
+    <p>Apolo Educativo · Aprender paso a paso con calma y accesibilidad.</p>
+    <button type="button" id="btn-modo-profe-pie" class="btn-enlace-pie" aria-haspopup="dialog">
+      Para docentes y familias
+    </button>
   </footer>
 
-  <!-- Modal nativo: Medallas desbloqueadas -->
+  <!-- Modal nativo: Estrellas y medallas -->
   <dialog id="modal-medallas" closedby="any" aria-labelledby="titulo-modal-medallas">
     <div class="modal-interior">
       <div class="modal-cabecera">
-        <h1 id="titulo-modal-medallas">Tus medallas y estrellas</h1>
+        <h1 id="titulo-modal-medallas">Tus estrellas y medallas</h1>
         <form method="dialog">
-          <button type="submit" class="btn-icono-pequeno" aria-label="Cerrar medallas">✕</button>
+          <button type="submit" class="btn-icono-pequeno" aria-label="Cerrar estrellas y medallas">✕</button>
         </form>
       </div>
       <div class="modal-resumen-estrellas">
         <span aria-hidden="true" class="estrella-grande">⭐</span>
-        <p><strong id="modal-total-estrellas">0</strong> estrellas conseguidas</p>
+        <div>
+          <p class="resumen-numero-linea">
+            <strong id="modal-total-estrellas" class="numero-tabular">0</strong>
+            <span id="texto-resumen-estrellas">estrellas conseguidas</span>
+          </p>
+          <p id="texto-resumen-medallas" class="resumen-sublinea">0 medallas desbloqueadas</p>
+        </div>
       </div>
       <ul id="lista-medallas" class="lista-medallas"></ul>
       <form method="dialog" class="modal-acciones">
@@ -325,26 +336,25 @@
     </div>
   </dialog>
 
-  <!-- Modal nativo: Compartir guía en redes (WhatsApp, Telegram, Copiar enlace) -->
+  <!-- Modal nativo: Compartir guía en redes -->
   <dialog id="modal-compartir" closedby="any" aria-labelledby="titulo-modal-compartir">
     <div class="modal-interior">
       <div class="modal-cabecera">
-        <h1 id="titulo-modal-compartir">Compartir guía en redes</h1>
+        <h1 id="titulo-modal-compartir">Compartir guía</h1>
         <form method="dialog">
           <button type="submit" class="btn-icono-pequeno" aria-label="Cerrar ventana de compartir">✕</button>
         </form>
       </div>
       <p id="compartir-descripcion" class="texto-ayuda">
-        Quien abra este enlace entrará directamente a esta misión.
+        Quien abra este enlace entrará directamente a esta guía.
       </p>
       <div class="campo-grupo">
-        <label for="input-enlace-compartir" class="etiqueta-campo">Enlace directo de la guía</label>
+        <label for="input-enlace-compartir" class="etiqueta-campo">Enlace directo</label>
         <div class="fila-copiar">
           <input id="input-enlace-compartir" type="text" class="campo-texto" readonly>
           <span class="copy">
             <button type="button" id="btn-copiar-enlace" class="btn-secundario btn-tactil" command="--copy" commandfor="input-enlace-compartir">
-              <span aria-hidden="true">📋</span>
-              <span>Copiar</span>
+              Copiar
             </button>
             <span class="tip-copia" role="status"></span>
           </span>
@@ -352,92 +362,88 @@
       </div>
       <div class="rejilla-compartir">
         <a id="enlace-whatsapp" href="#" target="_blank" rel="noopener noreferrer" class="btn-red btn-whatsapp">
-          <span aria-hidden="true">💬</span>
-          <span>WhatsApp</span>
+          WhatsApp
         </a>
         <a id="enlace-telegram" href="#" target="_blank" rel="noopener noreferrer" class="btn-red btn-telegram">
-          <span aria-hidden="true">✈️</span>
-          <span>Telegram</span>
+          Telegram
         </a>
         <button type="button" id="btn-compartir-nativo" class="btn-red btn-nativo" hidden>
-          <span aria-hidden="true">🔗</span>
-          <span>Más opciones</span>
+          Más opciones
         </button>
       </div>
     </div>
   </dialog>
 
-  <!-- Modal nativo: Modo Profe / Familia (Auth + Crear guía compartible) -->
+  <!-- Modal nativo: Modo Profe / Familia -->
   <dialog id="modal-profe" closedby="any" aria-labelledby="titulo-modal-profe">
     <div class="modal-interior">
       <div class="modal-cabecera">
-        <h1 id="titulo-modal-profe">Modo Profe / Familia</h1>
+        <h1 id="titulo-modal-profe">Para docentes y familias</h1>
         <form method="dialog">
-          <button type="submit" class="btn-icono-pequeno" aria-label="Cerrar modo profe y familia">✕</button>
+          <button type="submit" class="btn-icono-pequeno" aria-label="Cerrar panel de docentes y familias">✕</button>
         </form>
       </div>
 
       <!-- Paso 1: Acceso docente / familiar -->
       <div id="profe-paso-auth" class="profe-bloque">
         <p class="texto-ayuda">
-          Crea tus propias guías paso a paso y compártelas en WhatsApp o Telegram.
+          Crea guías paso a paso y compártelas por enlace, WhatsApp o Telegram.
         </p>
         <div id="profe-estado-auth" class="estado-suave" role="status" aria-live="polite"></div>
         <button type="button" id="btn-google-oauth" class="btn-secundario btn-tactil" hidden>
-          <span aria-hidden="true">🔐</span>
-          <span>Entrar con Google</span>
+          Entrar con Google
         </button>
         <button type="button" id="btn-profe-rapido" class="btn-primario btn-tactil" autofocus>
-          <span aria-hidden="true">🧑‍🏫</span>
-          <span>Continuar como Profe / Familia</span>
+          Continuar como docente o familia
         </button>
       </div>
 
-      <!-- Paso 2: Creador sencillo de guías compartibles -->
+      <!-- Paso 2: Creador de guías compartibles (validado contra AMBITOS_PERMITIDOS y 3–5 pasos) -->
       <form id="form-crear-guia" class="profe-bloque" hidden>
         <p class="profe-sesion-info">
-          Sesión activa: <strong id="profe-nombre-sesion">Profe / Familia</strong>
+          Sesión activa: <strong id="profe-nombre-sesion">Docente</strong>
         </p>
 
         <div class="campo-grupo">
           <label for="guia-titulo" class="etiqueta-campo">Título de la guía</label>
-          <input id="guia-titulo" type="text" class="campo-texto" required maxlength="80" placeholder="Ejemplo: Sumas con frutas">
+          <input id="guia-titulo" type="text" class="campo-texto" required maxlength="110" placeholder="Ejemplo: Detective de vocales">
         </div>
 
         <div class="fila-dos-columnas">
           <div class="campo-grupo">
-            <label for="guia-icono" class="etiqueta-campo">Icono (emoji)</label>
-            <input id="guia-icono" type="text" class="campo-texto" maxlength="4" value="🌟">
+            <label for="guia-icono" class="etiqueta-campo">Icono</label>
+            <input id="guia-icono" type="text" class="campo-texto campo-icono" maxlength="4" value="🌟">
           </div>
           <div class="campo-grupo">
-            <label for="guia-ambito" class="etiqueta-campo">Área</label>
-            <select id="guia-ambito" class="campo-texto">
-              <option value="lenguaje">Lenguaje visual</option>
-              <option value="matematicas">Matemáticas</option>
-              <option value="ciencias">Ciencias</option>
-              <option value="emociones">Emociones y calma</option>
-              <option value="vida_diaria">Vida diaria</option>
+            <label for="guia-ambito" class="etiqueta-campo">Materia</label>
+            <select id="guia-ambito" class="campo-texto campo-select">
+              <option value="lenguaje">Palabras y retos visuales</option>
+              <option value="comprension">Lectura y calma</option>
+              <option value="ciencias_glosario">Ciencias y naturaleza</option>
+              <option value="organizacion">Ordenar mis tareas</option>
+              <option value="creatividad">Historias y creatividad</option>
+              <option value="salud_habitos">Hábitos y bienestar</option>
             </select>
           </div>
         </div>
 
         <div class="campo-grupo">
-          <label for="guia-descripcion" class="etiqueta-campo">Descripción corta (1 línea)</label>
-          <input id="guia-descripcion" type="text" class="campo-texto" required maxlength="140" placeholder="Aprende a contar y sumar jugando en 3 pasos.">
+          <label for="guia-descripcion" class="etiqueta-campo">Descripción corta</label>
+          <span id="ayuda-descripcion" class="texto-ayuda">Una frase clara (máximo 20 palabras).</span>
+          <input id="guia-descripcion" type="text" class="campo-texto" aria-describedby="ayuda-descripcion" required maxlength="180" placeholder="Aprende a reconocer vocales en tres pasos sencillos.">
         </div>
 
         <div class="campo-grupo">
           <label for="guia-pasos" class="etiqueta-campo">Pasos (uno por línea)</label>
-          <span id="ayuda-pasos" class="texto-ayuda">Escribe entre 2 y 6 pasos cortos y claros.</span>
-          <textarea id="guia-pasos" class="campo-texto campo-textarea" rows="4" aria-describedby="ayuda-pasos" required placeholder="Cuenta 2 manzanas rojas&#10;Agrega 1 manzana verde&#10;Dime cuántas hay en total"></textarea>
+          <span id="ayuda-pasos" class="texto-ayuda">Escribe entre 3 y 5 pasos cortos y claros.</span>
+          <textarea id="guia-pasos" class="campo-texto campo-textarea" rows="4" aria-describedby="ayuda-pasos" required placeholder="Encuentra la vocal A en la primera palabra&#10;Encuentra la vocal E en la segunda palabra&#10;Di en voz alta una palabra con la vocal O"></textarea>
         </div>
 
         <div id="profe-estado-crear" class="estado-suave" role="status" aria-live="polite"></div>
 
         <div class="modal-acciones">
           <button type="submit" id="btn-guardar-guia" class="btn-primario btn-tactil">
-            <span aria-hidden="true">✨</span>
-            <span>Crear y compartir guía</span>
+            Crear y compartir guía
           </button>
         </div>
       </form>

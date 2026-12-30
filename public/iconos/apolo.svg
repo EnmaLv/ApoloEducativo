@@ -1,24 +1,44 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-labelledby="titulo-apolo">
   <title id="titulo-apolo">Apolo Educativo</title>
-  <rect width="512" height="512" rx="112" fill="#1E3A5F"/>
-  <!-- Halo sereno -->
-  <circle cx="256" cy="256" r="184" fill="#2A9D8F" fill-opacity="0.2"/>
-  <circle cx="256" cy="256" r="152" fill="#F6F8F5"/>
-  <!-- Hoja / orejitas amables de búho/compañero -->
-  <path d="M168 176c0-28 24-44 48-28l40 26 40-26c24-16 48 0 48 28v104c0 54-40 94-88 94s-88-40-88-94V176z" fill="#1E3A5F"/>
-  <!-- Frente calmada -->
-  <path d="M188 212c0-20 18-32 36-32h64c18 0 36 12 36 32v48c0 38-30 68-68 68s-68-30-68-68v-48z" fill="#2A9D8F"/>
-  <!-- Ojos serenos y amigables -->
-  <circle cx="222" cy="238" r="24" fill="#F6F8F5"/>
-  <circle cx="290" cy="238" r="24" fill="#F6F8F5"/>
-  <circle cx="224" cy="238" r="11" fill="#1E3A5F"/>
-  <circle cx="292" cy="238" r="11" fill="#1E3A5F"/>
-  <circle cx="228" cy="233" r="4" fill="#FFFFFF"/>
-  <circle cx="296" cy="233" r="4" fill="#FFFFFF"/>
-  <!-- Sonrisa / pico suave -->
-  <path d="M242 266c6 8 22 8 28 0" fill="none" stroke="#F4A261" stroke-width="10" stroke-linecap="round"/>
-  <!-- Estrella cálida guía -->
-  <path d="M256 96l10 22 24 3-18 16 5 24-21-12-21 12 5-24-18-16 24-3 10-22z" fill="#F4A261"/>
-  <!-- Libro abierto base -->
-  <path d="M168 358c28-14 62-12 88 8 26-20 60-22 88-8v26c-28-12-60-10-88 10-28-20-60-22-88-10v-26z" fill="#F4A261"/>
+  <!-- Fondo suave redondeado estilo editorial infantil -->
+  <rect width="512" height="512" rx="124" fill="#EFF6FF"/>
+  <circle cx="256" cy="272" r="184" fill="#DBEAFE"/>
+
+  <!-- Estrella cálida guía sobre la cabeza -->
+  <path d="M256 64l11 24 26 3-19 18 5 26-23-13-23 13 5-26-19-18 26-3 11-24z" fill="#F59E0B"/>
+
+  <!-- Cuerpo redondeado y orejitas suaves de búho amigable -->
+  <path d="M138 202c0-34 28-54 58-34l60 36 60-36c30-20 58 0 58 34v112c0 72-52 124-118 124s-118-52-118-124V202z" fill="#2563EB"/>
+
+  <!-- Alitas suaves laterales -->
+  <path d="M138 262c-24 14-32 48-18 76 10 20 26 28 38 24-12-24-18-52-20-100z" fill="#1D4ED8"/>
+  <path d="M374 262c24 14 32 48 18 76-10 20-26 28-38 24 12-24 18-52 20-100z" fill="#1D4ED8"/>
+
+  <!-- Pancita luminosa suave -->
+  <ellipse cx="256" cy="348" rx="76" ry="62" fill="#DBEAFE"/>
+  <path d="M226 336c8 8 20 8 28 0M258 336c8 8 20 8 28 0M242 362c8 8 20 8 28 0" fill="none" stroke="#93C5FD" stroke-width="8" stroke-linecap="round"/>
+
+  <!-- Antifaz facial claro de alto contraste -->
+  <circle cx="212" cy="248" r="54" fill="#FFFFFF"/>
+  <circle cx="300" cy="248" r="54" fill="#FFFFFF"/>
+
+  <!-- Ojos expresivos y amables -->
+  <circle cx="216" cy="248" r="24" fill="#18181B"/>
+  <circle cx="296" cy="248" r="24" fill="#18181B"/>
+  <circle cx="225" cy="239" r="9" fill="#FFFFFF"/>
+  <circle cx="305" cy="239" r="9" fill="#FFFFFF"/>
+  <circle cx="208" cy="257" r="4" fill="#FFFFFF"/>
+  <circle cx="288" cy="257" r="4" fill="#FFFFFF"/>
+
+  <!-- Mejillas cálidas suaves -->
+  <ellipse cx="174" cy="284" rx="14" ry="8" fill="#FDE68A" fill-opacity="0.85"/>
+  <ellipse cx="338" cy="284" rx="14" ry="8" fill="#FDE68A" fill-opacity="0.85"/>
+
+  <!-- Piquito amigable y sonriente -->
+  <path d="M238 274c0-8 8-14 18-14s18 6 18 14c0 12-10 24-18 28-8-4-18-16-18-28z" fill="#F59E0B"/>
+  <path d="M244 276c6 6 18 6 24 0" fill="none" stroke="#B45309" stroke-width="4.5" stroke-linecap="round"/>
+
+  <!-- Patitas cálidas -->
+  <rect x="206" y="422" width="32" height="18" rx="9" fill="#F59E0B"/>
+  <rect x="274" y="422" width="32" height="18" rx="9" fill="#F59E0B"/>
 </svg>
