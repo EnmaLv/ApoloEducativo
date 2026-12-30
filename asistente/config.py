@@ -1,110 +1,48 @@
-"""Configuración central. Todo lo que se pueda querer cambiar vive aquí o en .env."""
+"""Configuración central de Apolo Educativo para entorno Cloud Serverless (Vercel + local).
+
+Mantiene compatibilidad con las variables heredadas de AsistenteApolo (.env)
+y evita escribir fuera de /tmp cuando se ejecuta en funciones serverless.
+"""
 import os
 import re
 import sys
+import tempfile
 from pathlib import Path
 
 from dotenv import load_dotenv
 
 RAIZ = Path(__file__).resolve().parent.parent
-load_dotenv(RAIZ / ".env")
+_ARCHIVO_ENV = RAIZ / ".env"
+if _ARCHIVO_ENV.is_file():
+    load_dotenv(_ARCHIVO_ENV)
 
-NOMBRE = os.getenv("ASISTENTE_NOMBRE", "Apolo")
+NOMBRE = os.getenv("ASISTENTE_NOMBRE", "Apolo Educativo")
 HOME = Path.home()
 ES_WINDOWS = sys.platform == "win32"
+ES_VERCEL = bool(os.getenv("VERCEL") or os.getenv("VERCEL_ENV"))
+ES_SERVERLESS = ES_VERCEL or bool(os.getenv("AWS_LAMBDA_FUNCTION_NAME"))
 
-# Datos del asistente (registro, respaldos). Fuera del repositorio a propósito.
-if ES_WINDOWS:
-    _BASE_DATOS = Path(os.getenv("LOCALAPPDATA") or (HOME / "AppData/Local"))
-else:
-    _BASE_DATOS = Path(os.getenv("XDG_DATA_HOME", HOME / ".local/share"))
-DIR_DATOS = _BASE_DATOS / "apolo"
-DIR_RESPALDOS = DIR_DATOS / "respaldos"
+# En Vercel Serverless el sistema de archivos es de solo lectura excepto /tmp.
+_DIR_TEMP_BASE = Path(tempfile.gettempdir()) / "apolo_educativo"
+DIR_DATOS = Path(os.getenv("APOLO_DIR_DATOS") or _DIR_TEMP_BASE)
 ARCHIVO_REGISTRO = DIR_DATOS / "registro.jsonl"
 ARCHIVO_PERSONALIDAD = RAIZ / "personalidad.md"
-ARCHIVO_HISTORIAL = DIR_DATOS / "historial.db"          # la conversación, para la ventana de chat
-ARCHIVO_TERMINAL = DIR_DATOS / "terminal.log"           # salida del último comando lanzado en una terminal
+ARCHIVO_HISTORIAL = DIR_DATOS / "historial.db"
 
-# Permisos de administrador. Con ADMIN=1 el asistente puede PROPONER comandos con
-# sudo, que se ejecutan en una terminal visible donde la persona escribe su
-# contraseña. Con ADMIN=0 nunca los lanza: solo dice cuál es el comando.
-ADMIN = os.getenv("ADMIN", "1") != "0"
-# Política de ejecución: "fluido" ejecuta acciones normales sin pedir confirmación
-# (mantiene bloqueos catastróficos y confirmación para sudo/elevación);
-# "estricto" pide confirmación para todo lo que no sea de solo lectura.
-SEGURIDAD_MODO = os.getenv("SEGURIDAD_MODO", "fluido").strip().lower()
-# Con HISTORIAL_TERMINAL=1 puede leer los últimos comandos que escribiste en la
-# terminal (para explicártelos). Con 0, no.
-HISTORIAL_TERMINAL = os.getenv("HISTORIAL_TERMINAL", "1") != "0"
-
-# Límites del agente
-MAX_PASOS = 8              # llamadas a herramientas encadenadas por turno
-MAX_MENSAJES = 30          # mensajes de historial que se envían al modelo
-MAX_SALIDA = 3000          # caracteres de salida de una herramienta que ve el modelo
-TIEMPO_COMANDO = 30        # segundos antes de matar un comando
-TIEMPO_LLM = 40            # segundos de espera por proveedor
-
-# Cadena de respaldo: se intenta en este orden. Los tres hablan el protocolo
-# de OpenAI, por eso basta una sola librería. Los modelos se cambian en .env
-# sin tocar código (los gratuitos rotan cada pocos meses).
-PROVEEDORES = [
-    {
-        "nombre": "gemini",
-        "base_url": "https://generativelanguage.googleapis.com/v1beta/openai/",
-        "clave": "GEMINI_API_KEY",
-        "modelo": os.getenv("GEMINI_MODELO") or "gemini-3.5-flash",
-    },
-    {
-        "nombre": "groq",
-        "base_url": "https://api.groq.com/openai/v1",
-        "clave": "GROQ_API_KEY",
-        "modelo": os.getenv("GROQ_MODELO", "openai/gpt-oss-120b"),
-    },
-    {
-        "nombre": "openrouter",
-        "base_url": "https://openrouter.ai/api/v1",
-        "clave": "OPENROUTER_API_KEY",
-        "modelo": os.getenv("OPENROUTER_MODELO", "openrouter/free"),
-    },
-]
-
-# --- Voz ---------------------------------------------------------------------
-# Reconocimiento (voz -> texto): Whisper en Groq. Usa una cuota aparte de la del
-# chat, así que hablar no gasta los tokens de Gemini.
-VOZ_STT = os.getenv("VOZ_STT", "groq")                       # groq | local
-VOZ_STT_MODELO = os.getenv("VOZ_STT_MODELO", "whisper-large-v3-turbo")
-VOZ_STT_LOCAL = os.getenv("VOZ_STT_LOCAL", "base")           # modelo de faster-whisper
+# Variables heredadas mantenidas para compatibilidad con seguridad.py y voz/texto.py
+ADMIN = os.getenv("ADMIN", "0") != "0"
+SEGURIDAD_MODO = os.getenv("SEGURIDAD_MODO", "estricto").strip().lower()
 VOZ_VOCABULARIO = os.getenv(
     "VOZ_VOCABULARIO",
-    f"{NOMBRE}, Hyprland, CachyOS, KDE Plasma, Firefox, Dolphin, Minecraft, terminal, carpeta, archivo.")
-# Síntesis (texto -> voz): edge-tts, gratis y sin clave.
-VOZ_TTS = os.getenv("VOZ_TTS", "edge")                       # edge | piper | ninguno
-VOZ_NOMBRE = os.getenv("VOZ_NOMBRE", "es-VE-PaolaNeural")
-VOZ_VELOCIDAD = os.getenv("VOZ_VELOCIDAD", "+8%")
-VOZ_PIPER_MODELO = os.getenv("VOZ_PIPER_MODELO", "")         # ruta a un .onnx de Piper
-# Micrófono
-VOZ_UMBRAL = float(os.getenv("VOZ_UMBRAL", "350"))           # volumen mínimo para contar como voz
-VOZ_SILENCIO = float(os.getenv("VOZ_SILENCIO", "0.65"))      # segundos callado = terminaste de hablar
-VOZ_ESPERA = float(os.getenv("VOZ_ESPERA", "7"))             # segundos esperando a que empieces
-VOZ_MAXIMO = float(os.getenv("VOZ_MAXIMO", "30"))            # duración máxima de una frase
-VOZ_DISPOSITIVO = os.getenv("VOZ_DISPOSITIVO") or None       # nombre o número; vacío = el predeterminado
-VOZ_TONOS = os.getenv("VOZ_TONOS", "1") != "0"               # pitido al empezar y terminar de escuchar
-VOZ_CONFIRMAR = os.getenv("VOZ_CONFIRMAR", "voz")            # voz | teclado
-# Modo de voz y visión en tiempo real (Skydive / Gemini Live)
-VOZ_MODO = os.getenv("VOZ_MODO", "turnos").strip().lower()   # turnos | live
-VOZ_LIVE_MODELO = os.getenv("VOZ_LIVE_MODELO", "gemini-live-1").strip()
-VOZ_LIVE_PENSAMIENTO = (os.getenv("VOZ_LIVE_PENSAMIENTO") or "low").strip().lower()
-LIVE_VISION = os.getenv("LIVE_VISION", "1") != "0"
-LIVE_FPS = float(os.getenv("LIVE_FPS") or "1.0")
-PANTALLA_MAX_LADO = int(os.getenv("PANTALLA_MAX_LADO") or "1280")
-GUI_MODO = (os.getenv("GUI_MODO") or "visible").strip().lower()          # visible | auto | background
-GUI_CURSOR_DURACION_MS = int(os.getenv("GUI_CURSOR_DURACION_MS") or "240")
-ABRIR_MODO = (os.getenv("ABRIR_MODO") or "buscador").strip().lower()     # buscador | directo
-ARCHIVO_PID = DIR_DATOS / "pid"                              # para el atajo de teclado global
+    f"{NOMBRE}, matemáticas, lectura, ciencias, historia, pasos, pista, ayuda.",
+)
 
-# Variables que nunca se heredan a los comandos que ejecuta el asistente,
-# para que un `env` o `printenv` no le entregue las claves al modelo.
-VARIABLES_SECRETAS = tuple(p["clave"] for p in PROVEEDORES)
+# Límites del tutor en entorno serverless
+MAX_PASOS = int(os.getenv("MAX_PASOS", "6"))
+MAX_MENSAJES = int(os.getenv("MAX_MENSAJES", "30"))
+TIEMPO_LLM = int(os.getenv("TIEMPO_LLM", "30"))
+RATE_LIMIT_POR_MINUTO = int(os.getenv("RATE_LIMIT_POR_MINUTO", "20"))
+MODO_TUTOR = os.getenv("MODO_TUTOR", "paso_a_paso").strip().lower()
 
 
 def obtener_claves(nombre_var: str, entorno: dict | None = None) -> list[str]:
@@ -121,15 +59,98 @@ def obtener_claves(nombre_var: str, entorno: dict | None = None) -> list[str]:
     return claves
 
 
+def obtener_claves_gemini(entorno: dict | None = None) -> list[str]:
+    """Reúne claves Gemini desde GEMINI_API_KEYS, GEMINI_API_KEY y GEMINI_API_KEY_<N>.
+
+    Preserva el orden de prioridad y elimina duplicados para rotación multiclave.
+    """
+    fuente = entorno if entorno is not None else os.environ
+    candidatos: list[str] = []
+    vistas: set[str] = set()
+
+    def _agregar(lista: list[str]) -> None:
+        for clave in lista:
+            if clave and clave not in vistas:
+                vistas.add(clave)
+                candidatos.append(clave)
+
+    _agregar(obtener_claves("GEMINI_API_KEYS", fuente))
+    _agregar(obtener_claves("GEMINI_API_KEY", fuente))
+
+    numeradas: list[tuple[int, str]] = []
+    for nombre in fuente:
+        coincidencia = re.fullmatch(r"GEMINI_API_KEY_(\d+)", str(nombre))
+        if coincidencia:
+            numeradas.append((int(coincidencia.group(1)), nombre))
+    for _, nombre in sorted(numeradas):
+        _agregar(obtener_claves(nombre, fuente))
+
+    return candidatos
+
+
+# --- Proveedores de LLM (protocolo compatible con OpenAI) --------------------
+GEMINI_API_KEYS = obtener_claves_gemini()
+GEMINI_MODEL = os.getenv("GEMINI_MODEL") or os.getenv("GEMINI_MODELO") or "gemini-2.5-flash"
+
+PROVEEDORES = [
+    {
+        "nombre": "gemini",
+        "base_url": "https://generativelanguage.googleapis.com/v1beta/openai/",
+        "clave": "GEMINI_API_KEY",
+        "modelo": GEMINI_MODEL,
+    },
+    {
+        "nombre": "groq",
+        "base_url": "https://api.groq.com/openai/v1",
+        "clave": "GROQ_API_KEY",
+        "modelo": os.getenv("GROQ_MODELO", "openai/gpt-oss-120b"),
+    },
+    {
+        "nombre": "openrouter",
+        "base_url": "https://openrouter.ai/api/v1",
+        "clave": "OPENROUTER_API_KEY",
+        "modelo": os.getenv("OPENROUTER_MODELO", "openrouter/free"),
+    },
+]
+
+# --- Autenticación y JWT -----------------------------------------------------
+JWT_SECRET = os.getenv("JWT_SECRET", "")
+JWT_ALGORITHM = os.getenv("JWT_ALGORITHM", "HS256")
+JWT_EXP_HORAS = int(os.getenv("JWT_EXP_HORAS", "24"))
+
+# --- Firebase / Firestore ----------------------------------------------------
+FIREBASE_PROJECT_ID = os.getenv("FIREBASE_PROJECT_ID", "")
+FIREBASE_WEB_API_KEY = os.getenv("FIREBASE_WEB_API_KEY", "")
+FIREBASE_AUTH_DOMAIN = os.getenv("FIREBASE_AUTH_DOMAIN", "")
+FIREBASE_DATABASE_URL = os.getenv("FIREBASE_DATABASE_URL", "")
+FIRESTORE_COLLECTION_PREFIX = os.getenv("FIRESTORE_COLLECTION_PREFIX", "apolo_educativo").strip()
+FIREBASE_SERVICE_ACCOUNT_JSON = os.getenv("FIREBASE_SERVICE_ACCOUNT_JSON", "")
+
+# --- Telegram Bot (Webhook serverless) ---------------------------------------
+TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
+TELEGRAM_WEBHOOK_SECRET = os.getenv("TELEGRAM_WEBHOOK_SECRET", "")
+
+# --- URL pública de la PWA ---------------------------------------------------
+PUBLIC_APP_URL = os.getenv("PUBLIC_APP_URL", "https://apolo-educativo.vercel.app").rstrip("/")
+
+# Nombres de variables secretas (nunca deben exponerse en logs ni respuestas)
+VARIABLES_SECRETAS = (
+    "GEMINI_API_KEYS",
+    "GEMINI_API_KEY",
+    "GROQ_API_KEY",
+    "OPENROUTER_API_KEY",
+    "JWT_SECRET",
+    "FIREBASE_WEB_API_KEY",
+    "FIREBASE_SERVICE_ACCOUNT_JSON",
+    "TELEGRAM_BOT_TOKEN",
+    "TELEGRAM_WEBHOOK_SECRET",
+)
+
+
 def entorno_limpio() -> dict:
-    """Entorno para los programas que lanza el asistente: sin las claves de API
-    y sin el entorno virtual de Python, para que una terminal o un programa
-    abierto por él arranque igual que si lo abrieras tú."""
-    env = {k: v for k, v in os.environ.items()
-           if k not in VARIABLES_SECRETAS and "API_KEY" not in k and "TOKEN" not in k}
-    venv = env.pop("VIRTUAL_ENV", None) or (sys.prefix if sys.prefix != sys.base_prefix else None)
-    env.pop("VIRTUAL_ENV_PROMPT", None)
-    if venv:
-        env["PATH"] = os.pathsep.join(d for d in env.get("PATH", "").split(os.pathsep)
-                                      if not d.startswith(venv))
-    return env
+    """Devuelve una copia del entorno actual sin claves ni tokens sensibles."""
+    return {
+        k: v
+        for k, v in os.environ.items()
+        if k not in VARIABLES_SECRETAS and "API_KEY" not in k and "TOKEN" not in k and "SECRET" not in k
+    }

@@ -1,20 +1,11 @@
-openai>=1.50
+# Dependencias ultraligeras para Vercel Python Serverless y pruebas locales
+fastapi>=0.115,<1.0
+uvicorn>=0.30,<1.0
+httpx>=0.27,<1.0
+PyJWT[crypto]>=2.9,<3.0
+cryptography>=43.0
+pydantic>=2.9,<3.0
+python-multipart>=0.0.12
 python-dotenv>=1.0
-
-# Voz (python -m asistente --voz)
-numpy>=1.26
-sounddevice>=0.4      # micrófono; necesita el paquete del sistema "portaudio"
-edge-tts>=7.2         # voz del asistente; necesita un reproductor, p. ej. "mpv"
-pillow>=10.0
-mss>=9.0
-websockets>=13.0
-certifi>=2024.0
-
-# Solo Windows (en Linux no se instalan)
-customtkinter>=5.2; sys_platform == "win32"
-miniaudio>=1.61; sys_platform == "win32"
-uiautomation>=2.0; sys_platform == "win32"
-
-# Opcionales, para funcionar sin internet (pesan más):
-# faster-whisper      # reconocimiento local  -> VOZ_STT=local
-# piper-tts           # voz local             -> VOZ_TTS=piper y VOZ_PIPER_MODELO=...
+# Cliente HTTP compatible con OpenAI usado por asistente/llm.py heredado
+openai>=1.50

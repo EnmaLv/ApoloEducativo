@@ -1,4 +1,19 @@
+# Entorno y secretos
 .env
-.venv/
+.env.*
+!.env.example
+
+# Vercel y cachés
+.vercel/
 __pycache__/
-*.pyc
+*.py[cod]
+.pytest_cache/
+.superpowers/
+
+# Entornos virtuales Python
+.venv/
+venv/
+
+# Bases de datos locales
+*.db
+*.sqlite*
