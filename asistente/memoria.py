@@ -23,7 +23,7 @@ from typing import Any
 
 import httpx
 
-from . import config
+from . import config, seguridad
 
 try:
     import jwt as _pyjwt
@@ -294,12 +294,23 @@ class ClienteFirestoreREST:
         id_token: str | None = None,
         *,
         escritura: bool = False,
+        listado: bool = False,
     ) -> None:
         """Evita viajes HTTP redundantes cuando faltan credenciales para la colección."""
         if self._tiene_auth_efectiva(id_token):
             return
         if coleccion.endswith("_sesiones") or coleccion.endswith("_ratelimit"):
             raise ErrorFirestore("Firestore requiere credencial autenticada para esta operación.")
+        if coleccion.endswith("_docentes"):
+            if escritura or listado:
+                raise ErrorFirestore(
+                    "Firestore requiere credencial autenticada para listar o escribir en esta colección."
+                )
+            if self._web_api_key:
+                return
+            raise ErrorFirestore(
+                "Falta FIREBASE_WEB_API_KEY o credencial autenticada para leer esta colección."
+            )
         if coleccion.endswith("_guias") or coleccion.endswith("_mochilas"):
             if escritura:
                 raise ErrorFirestore(
@@ -319,7 +330,11 @@ class ClienteFirestoreREST:
         id_token: str | None = None,
         coleccion: str = "",
     ) -> None:
-        if coleccion.endswith("_guias") or coleccion.endswith("_mochilas"):
+        if (
+            coleccion.endswith("_guias")
+            or coleccion.endswith("_mochilas")
+            or coleccion.endswith("_docentes")
+        ):
             return
         if status_code in (401, 403) and not self._tiene_auth_efectiva(id_token):
             self._sin_permiso_anonimo = True
@@ -554,7 +569,12 @@ class ClienteFirestoreREST:
         """Lee un documento de Firestore; retorna `None` si no existe (HTTP 404)."""
         if not self.esta_configurado:
             raise ErrorFirestore("FIREBASE_PROJECT_ID no está configurado.")
-        self._verificar_permiso_antes_de_red(coleccion, id_token=id_token, escritura=False)
+        self._verificar_permiso_antes_de_red(
+            coleccion,
+            id_token=id_token,
+            escritura=False,
+            listado=True,
+        )
         cabeceras, params = self._preparar_auth(id_token=id_token)
         try:
             resp = self._http.get(
@@ -624,7 +644,12 @@ class ClienteFirestoreREST:
         """Lista documentos de una colección hasta `limite` elementos."""
         if not self.esta_configurado:
             raise ErrorFirestore("FIREBASE_PROJECT_ID no está configurado.")
-        self._verificar_permiso_antes_de_red(coleccion, id_token=id_token, escritura=False)
+        self._verificar_permiso_antes_de_red(
+            coleccion,
+            id_token=id_token,
+            escritura=False,
+            listado=True,
+        )
         cabeceras, params = self._preparar_auth(id_token=id_token)
         params["pageSize"] = str(max(1, min(100, int(limite))))
         try:
@@ -692,6 +717,7 @@ class _AlmacenLocal:
         self._sqlite_disponible = False
         self._ram_sesiones: dict[str, dict[str, Any]] = {}
         self._ram_guias: dict[str, dict[str, Any]] = {}
+        self._ram_docentes: dict[str, dict[str, Any]] = {}
         self._ram_ratelimit: dict[str, list[float]] = {}
         self._inicializar_sqlite()
 
@@ -719,6 +745,13 @@ class _AlmacenLocal:
                 con.execute(
                     """CREATE TABLE IF NOT EXISTS guias (
                         id             TEXT PRIMARY KEY,
+                        datos_json     TEXT NOT NULL,
+                        actualizado_en TEXT NOT NULL
+                    )"""
+                )
+                con.execute(
+                    """CREATE TABLE IF NOT EXISTS docentes (
+                        uid            TEXT PRIMARY KEY,
                         datos_json     TEXT NOT NULL,
                         actualizado_en TEXT NOT NULL
                     )"""
@@ -841,6 +874,63 @@ class _AlmacenLocal:
             valores = list(reversed(list(self._ram_guias.values())))
             return [copy.deepcopy(g) for g in valores[:tope]]
 
+    def guardar_docente(self, uid: str, datos: dict[str, Any]) -> dict[str, Any]:
+        clave = _sanitizar_id_doc(uid)
+        copia = copy.deepcopy(datos)
+        copia["uid"] = clave
+        ahora = str(copia.get("actualizado_en") or _ahora_iso())
+        with self._lock:
+            self._ram_docentes[clave] = copy.deepcopy(copia)
+            if self._sqlite_disponible:
+                try:
+                    with closing(self._abrir()) as con, con:
+                        con.execute(
+                            """INSERT INTO docentes (uid, datos_json, actualizado_en)
+                               VALUES (?, ?, ?)
+                               ON CONFLICT(uid) DO UPDATE SET
+                                   datos_json = excluded.datos_json,
+                                   actualizado_en = excluded.actualizado_en""",
+                            (clave, json.dumps(copia, ensure_ascii=False), ahora),
+                        )
+                except (OSError, sqlite3.Error):
+                    self._sqlite_disponible = False
+        return copy.deepcopy(copia)
+
+    def leer_docente(self, uid: str) -> dict[str, Any] | None:
+        clave = _sanitizar_id_doc(uid)
+        with self._lock:
+            if self._sqlite_disponible:
+                try:
+                    with closing(self._abrir()) as con:
+                        fila = con.execute(
+                            "SELECT datos_json FROM docentes WHERE uid = ?",
+                            (clave,),
+                        ).fetchone()
+                    if fila is None:
+                        return None
+                    return json.loads(fila["datos_json"])
+                except (OSError, sqlite3.Error, json.JSONDecodeError):
+                    self._sqlite_disponible = False
+            guardado = self._ram_docentes.get(clave)
+            return copy.deepcopy(guardado) if guardado is not None else None
+
+    def listar_docentes(self, limite: int = 50) -> list[dict[str, Any]]:
+        tope = max(1, int(limite))
+        with self._lock:
+            if self._sqlite_disponible:
+                try:
+                    with closing(self._abrir()) as con:
+                        filas = con.execute(
+                            "SELECT datos_json FROM docentes ORDER BY actualizado_en DESC LIMIT ?",
+                            (tope,),
+                        ).fetchall()
+                    return [json.loads(f["datos_json"]) for f in filas]
+                except (OSError, sqlite3.Error, json.JSONDecodeError):
+                    self._sqlite_disponible = False
+            valores = list(self._ram_docentes.values())
+            valores.sort(key=lambda d: str(d.get("actualizado_en") or ""), reverse=True)
+            return [copy.deepcopy(d) for d in valores[:tope]]
+
     def leer_eventos_tasa(self, clave: str) -> list[float]:
         clave_seg = _sanitizar_id_doc(clave)
         with self._lock:
@@ -920,6 +1010,7 @@ class MemoriaEducativa:
         self._col_guias = self.firestore.nombre_coleccion("guias")
         self._col_ratelimit = self.firestore.nombre_coleccion("ratelimit")
         self._col_mochilas = self.firestore.nombre_coleccion("mochilas")
+        self._col_docentes = self.firestore.nombre_coleccion("docentes")
         self._cache_guias_remotas: list[dict[str, Any]] | None = None
         self._cache_guias_ts: float = 0.0
         self._cache_guias_limite: int = 0
@@ -1354,6 +1445,186 @@ class MemoriaEducativa:
             except ErrorFirestore:
                 pass
         return None
+
+    # --- API pública de solicitudes y aprobación docente ---------------------
+
+    @staticmethod
+    def _validar_registro_docente(
+        doc: dict[str, Any] | None,
+        uid_esperado: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Verifica la firma criptográfica `certificado_servidor` y consistencia del estado."""
+        if not isinstance(doc, dict):
+            return None
+        clave_esperada = _sanitizar_id_doc(
+            uid_esperado if uid_esperado is not None else str(doc.get("uid") or "")
+        )
+        cert = doc.get("certificado_servidor")
+        if not isinstance(cert, str) or not cert.strip():
+            return None
+        claims = seguridad.verificar_certificado_docente(cert, uid_esperado=clave_esperada)
+        if claims is None:
+            return None
+        estado_doc = str(doc.get("estado") or "").strip().lower()
+        estado_cert = str(claims.get("estado") or "").strip().lower()
+        if not estado_doc or estado_doc != estado_cert:
+            return None
+        copia = copy.deepcopy(doc)
+        copia["uid"] = clave_esperada
+        copia["estado"] = estado_cert
+        return copia
+
+    def obtener_solicitud_docente(self, uid: str) -> dict[str, Any] | None:
+        """Consulta el estado verificado de una solicitud docente (Firestore primero, luego local)."""
+        clave = _sanitizar_id_doc(uid)
+        with self._lock:
+            if self.usar_firestore or self.usar_firestore_publico:
+                try:
+                    remoto = self.firestore.obtener_documento(self._col_docentes, clave)
+                    if remoto is not None:
+                        valido = self._validar_registro_docente(remoto, uid_esperado=clave)
+                        if valido is not None:
+                            self._local.guardar_docente(clave, valido)
+                            return valido
+                        return None
+                except ErrorFirestore:
+                    pass
+            local = self._local.leer_docente(clave)
+            return self._validar_registro_docente(local, uid_esperado=clave)
+
+    def guardar_solicitud_docente(
+        self,
+        *,
+        uid: str,
+        email: str,
+        nombre: str,
+        estado: str,
+        nota: str = "",
+        decidido_por: str = "",
+        id_token: str | None = None,
+    ) -> dict[str, Any]:
+        """Persiste y firma criptográficamente una solicitud o decisión docente en local y Firestore."""
+        clave = _sanitizar_id_doc(uid)
+        estado_limpio = str(estado or "").strip().lower()
+        if estado_limpio not in ("pendiente", "aprobado", "rechazado"):
+            raise ValueError(f"Estado de solicitud docente inválido: {estado_limpio!r}")
+
+        email_limpio = str(email or "").strip().lower()[:160]
+        nombre_limpio = (str(nombre or "Docente").strip()[:80] or "Docente")
+        nota_limpia = str(nota or "").strip()[:300]
+        decidido_por_limpio = str(decidido_por or "").strip().lower()[:160]
+
+        with self._lock:
+            previo = self._local.leer_docente(clave)
+            if previo is None and (self.usar_firestore or self.usar_firestore_publico):
+                try:
+                    previo_remoto = self.firestore.obtener_documento(self._col_docentes, clave)
+                    if isinstance(previo_remoto, dict):
+                        previo = previo_remoto
+                except ErrorFirestore:
+                    pass
+
+            ahora = _ahora_iso()
+            solicitado_en = (
+                str(previo.get("solicitado_en") or "").strip()
+                if isinstance(previo, dict) and str(previo.get("solicitado_en") or "").strip()
+                else ahora
+            )
+            certificado = seguridad.emitir_certificado_docente(
+                uid=clave,
+                email=email_limpio,
+                nombre=nombre_limpio,
+                estado=estado_limpio,
+                decidido_por=decidido_por_limpio,
+            )
+
+            doc: dict[str, Any] = {
+                "uid": clave,
+                "email": email_limpio,
+                "nombre": nombre_limpio,
+                "estado": estado_limpio,
+                "certificado_servidor": certificado,
+                "nota": nota_limpia,
+                "solicitado_en": solicitado_en,
+                "actualizado_en": ahora,
+            }
+            if decidido_por_limpio:
+                doc["decidido_por"] = decidido_por_limpio
+
+            self._local.guardar_docente(clave, doc)
+
+            if self.usar_firestore or self.usar_firestore_publico:
+                try:
+                    token_escritura = (id_token or "").strip() or None
+                    if not token_escritura and not self.firestore.tiene_credencial_autenticada:
+                        token_escritura = self.firestore.obtener_id_token_anonimo()
+                    self.firestore.guardar_documento(
+                        self._col_docentes,
+                        clave,
+                        doc,
+                        id_token=token_escritura,
+                    )
+                except ErrorFirestore:
+                    pass
+
+            return copy.deepcopy(doc)
+
+    def docente_esta_aprobado(self, uid: str, email: str | None = None) -> bool:
+        """Devuelve True si el usuario es el creador administrador o tiene aprobación docente válida."""
+        if seguridad.es_correo_admin_docente(email):
+            return True
+        reg = self.obtener_solicitud_docente(uid)
+        return bool(reg and reg.get("estado") == "aprobado")
+
+    def listar_solicitudes_docentes(
+        self,
+        *,
+        limite: int = 50,
+        id_token_admin: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Lista solicitudes docentes verificadas priorizando las pendientes y más recientes."""
+        tope = max(1, min(100, int(limite)))
+        combinadas: dict[str, dict[str, Any]] = {}
+
+        with self._lock:
+            puede_listar_nube = (self.usar_firestore or self.usar_firestore_publico) and (
+                bool((id_token_admin or "").strip()) or self.firestore.tiene_credencial_autenticada
+            )
+            if puede_listar_nube:
+                try:
+                    remotas = self.firestore.listar_documentos(
+                        self._col_docentes,
+                        limite=tope,
+                        id_token=id_token_admin,
+                    )
+                    for item in remotas:
+                        if not isinstance(item, dict):
+                            continue
+                        uid_raw = str(item.get("uid") or item.get("id") or "").strip()
+                        if not uid_raw:
+                            continue
+                        valido = self._validar_registro_docente(item, uid_esperado=uid_raw)
+                        if valido is not None:
+                            combinadas[valido["uid"]] = valido
+                            self._local.guardar_docente(valido["uid"], valido)
+                except ErrorFirestore:
+                    pass
+
+            for item in self._local.listar_docentes(limite=tope):
+                uid_raw = str(item.get("uid") or "").strip()
+                if not uid_raw:
+                    continue
+                clave = _sanitizar_id_doc(uid_raw)
+                if clave in combinadas:
+                    continue
+                valido = self._validar_registro_docente(item, uid_esperado=clave)
+                if valido is not None:
+                    combinadas[valido["uid"]] = valido
+
+        lista = list(combinadas.values())
+        lista.sort(key=lambda r: str(r.get("actualizado_en") or ""), reverse=True)
+        lista.sort(key=lambda r: 0 if r.get("estado") == "pendiente" else 1)
+        return lista[:tope]
 
     # --- API pública de rate-limit persistente -------------------------------
 

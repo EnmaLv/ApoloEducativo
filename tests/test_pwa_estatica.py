@@ -25,9 +25,15 @@ def test_index_y_sw_sincronizan_version_del_shell():
     version_js = url_js.split("?v=", 1)[1]
     assert version_css == version_js, "CSS y JS deben compartir la misma versión en index.html"
 
-    assert 'CACHE_SHELL = "apolo-educativo-shell-v8"' in sw
+    match_cache = re.search(r'CACHE_SHELL\s*=\s*"apolo-educativo-shell-v(\d+)"', sw)
+    assert match_cache is not None, "sw.js debe declarar CACHE_SHELL = 'apolo-educativo-shell-vN'"
+    assert int(match_cache.group(1)) >= 9
+    assert 'CACHE_SHELL = "apolo-educativo-shell-v9"' in sw
+    assert version_css == "20261230v9"
     assert f'"{url_css}"' in sw, f"ARCHIVOS_SHELL en sw.js debe incluir {url_css}"
     assert f'"{url_js}"' in sw, f"ARCHIVOS_SHELL en sw.js debe incluir {url_js}"
+    assert 'id="profe-paso-pendiente"' in html
+    assert 'id="profe-panel-admin"' in html
 
 
 def test_sw_usa_network_first_sin_cache_first_viejo():

@@ -138,6 +138,23 @@ FIREBASE_SERVICE_ACCOUNT_JSON = os.getenv("FIREBASE_SERVICE_ACCOUNT_JSON", "")
 # --- Telegram Bot (Webhook serverless) ---------------------------------------
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_WEBHOOK_SECRET = os.getenv("TELEGRAM_WEBHOOK_SECRET", "")
+TELEGRAM_ADMIN_CHAT_ID = (os.getenv("TELEGRAM_ADMIN_CHAT_ID") or "").strip()
+
+# --- Aprobación docente y correo al creador ----------------------------------
+ADMIN_DOCENTE_EMAIL = (
+    (os.getenv("ADMIN_DOCENTE_EMAIL") or "medina.enma1234@gmail.com").strip().lower()
+    or "medina.enma1234@gmail.com"
+)
+RESEND_API_KEY = (os.getenv("RESEND_API_KEY") or "").strip()
+RESEND_FROM_EMAIL = (
+    os.getenv("RESEND_FROM_EMAIL") or "Apolo Educativo <onboarding@resend.dev>"
+).strip()
+SMTP_HOST = (os.getenv("SMTP_HOST") or "smtp.gmail.com").strip()
+SMTP_PORT = int(os.getenv("SMTP_PORT") or "465")
+SMTP_USER = (os.getenv("SMTP_USER") or "").strip()
+SMTP_PASS = (os.getenv("SMTP_PASS") or "").strip()
+APOLO_MAIL_WEBHOOK_URL = (os.getenv("APOLO_MAIL_WEBHOOK_URL") or "").strip()
+APOLO_MAIL_WEBHOOK_SECRET = (os.getenv("APOLO_MAIL_WEBHOOK_SECRET") or "").strip()
 
 # --- URL pública de la PWA ---------------------------------------------------
 PUBLIC_APP_URL = os.getenv("PUBLIC_APP_URL", "https://apolo-educativo.vercel.app").rstrip("/")
@@ -153,6 +170,9 @@ VARIABLES_SECRETAS = (
     "FIREBASE_SERVICE_ACCOUNT_JSON",
     "TELEGRAM_BOT_TOKEN",
     "TELEGRAM_WEBHOOK_SECRET",
+    "RESEND_API_KEY",
+    "SMTP_PASS",
+    "APOLO_MAIL_WEBHOOK_SECRET",
 )
 
 

@@ -746,8 +746,10 @@ def test_oauth_rol_solicitado_nino_vs_docente(
     entorno_api: dict[str, Any],
     monkeypatch: pytest.MonkeyPatch,
 ):
-    """`POST /api/auth/oauth` respeta `rol_solicitado='nino'` (sin permisos docentes) y `'docente'` solo con Google."""
+    """`POST /api/auth/oauth` protege el rol docente con aprobación del creador y bloquea escaladas."""
     client: TestClient = entorno_api["client"]
+    memoria: MemoriaEducativa = entorno_api["memoria"]
+    monkeypatch.setattr(api_index, "enviar_solicitud_aprobacion_docente", lambda **kwargs: {"enviado": False, "canal": "mock"})
 
     def _verificar_google_falso(id_token: str) -> seguridad.IdentidadUsuario:
         if id_token == "token-google-valido":
@@ -757,6 +759,14 @@ def test_oauth_rol_solicitado_nino_vs_docente(
                 metodo_auth="firebase_oauth2",
                 nombre="Lucía",
                 email="lucia@escuela.edu",
+            )
+        if id_token == "token-google-creador":
+            return seguridad.IdentidadUsuario(
+                uid="google_admin_1",
+                rol="docente",
+                metodo_auth="firebase_oauth2",
+                nombre="Enmanuel",
+                email="medina.enma1234@gmail.com",
             )
         return seguridad.IdentidadUsuario(
             uid="anon_fb_1",
@@ -779,7 +789,7 @@ def test_oauth_rol_solicitado_nino_vs_docente(
         ],
     }
 
-    # 1. Estudiante con Google (`rol_solicitado='nino'`) -> mantiene rol='nino' y recibe 403 al crear guía
+    # a) Estudiante con Google (`rol_solicitado='nino'`) -> rol='nino', estado_docente='no_solicitado', 403
     r_est = client.post(
         "/api/auth/oauth",
         json={"id_token": "token-google-valido", "rol_solicitado": "nino"},
@@ -787,6 +797,7 @@ def test_oauth_rol_solicitado_nino_vs_docente(
     assert r_est.status_code == 200
     d_est = r_est.json()
     assert d_est["usuario"]["rol"] == "nino"
+    assert d_est["usuario"]["estado_docente"] == "no_solicitado"
     assert d_est["usuario"]["uid"] == "google_est_1"
     r_forb = client.post(
         "/api/guias",
@@ -795,22 +806,56 @@ def test_oauth_rol_solicitado_nino_vs_docente(
     )
     assert r_forb.status_code == 403
 
-    # 2. Docente con Google (`rol_solicitado='docente'`) -> recibe rol='docente' y puede crear guías (201)
-    r_doc = client.post(
+    # b) Solicitante externa con Google (`lucia@escuela.edu`, `rol_solicitado='docente'`) -> pendiente (403)
+    r_pend = client.post(
         "/api/auth/oauth",
         json={"id_token": "token-google-valido", "rol_solicitado": "docente"},
     )
-    assert r_doc.status_code == 200
-    d_doc = r_doc.json()
-    assert d_doc["usuario"]["rol"] == "docente"
+    assert r_pend.status_code == 200
+    d_pend = r_pend.json()
+    assert d_pend["usuario"]["rol"] == "nino"
+    assert d_pend["usuario"]["estado_docente"] == "pendiente"
+    assert client.post(
+        "/api/guias",
+        headers={"Authorization": f"Bearer {d_pend['token']}"},
+        json=payload_guia,
+    ).status_code == 403
+
+    # c) Tras aprobación del creador + `POST /api/docentes/estado` -> rol='docente' y 201 en `POST /api/guias`
+    memoria.guardar_solicitud_docente(
+        uid="google_est_1",
+        email="lucia@escuela.edu",
+        nombre="Lucía",
+        estado="aprobado",
+        decidido_por="medina.enma1234@gmail.com",
+    )
+    r_estado = client.post(
+        "/api/docentes/estado",
+        headers={"Authorization": f"Bearer {d_pend['token']}"},
+    )
+    assert r_estado.status_code == 200
+    d_estado = r_estado.json()
+    assert d_estado["usuario"]["rol"] == "docente"
+    assert d_estado["usuario"]["estado_docente"] == "aprobado"
     r_ok = client.post(
         "/api/guias",
-        headers={"Authorization": f"Bearer {d_doc['token']}"},
+        headers={"Authorization": f"Bearer {d_estado['token']}"},
         json=payload_guia,
     )
     assert r_ok.status_code == 201
 
-    # 3. Anti-escalada: anónimo pidiendo `rol_solicitado='docente'` sigue siendo 'nino' (403)
+    # d) Creador (`medina.enma1234@gmail.com`) -> aprobado al instante con es_admin=True
+    r_admin = client.post(
+        "/api/auth/oauth",
+        json={"id_token": "token-google-creador", "rol_solicitado": "docente"},
+    )
+    assert r_admin.status_code == 200
+    d_admin = r_admin.json()
+    assert d_admin["usuario"]["rol"] == "docente"
+    assert d_admin["usuario"]["es_admin"] is True
+    assert d_admin["usuario"]["estado_docente"] == "aprobado"
+
+    # e) Anti-escalada: anónimo pidiendo `rol_solicitado='docente'` sigue siendo 'nino' (403)
     r_anon = client.post(
         "/api/auth/oauth",
         json={"id_token": "token-anonimo-firebase", "rol_solicitado": "docente"},

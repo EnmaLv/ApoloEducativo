@@ -15,15 +15,18 @@ from __future__ import annotations
 
 import base64
 from collections import OrderedDict
+import html
 import os
 import re
+import threading
+import time
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-from fastapi import Body, Depends, FastAPI, HTTPException, Query, Request, Response
+from fastapi import Body, Depends, FastAPI, Form, HTTPException, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -44,6 +47,7 @@ from asistente.guias import (
 )
 from asistente.llm import CadenaLLM, ErrorLLM
 from asistente.memoria import ErrorFirestore, MEDALLAS_POR_ESTRELLAS, MemoriaEducativa, obtener_memoria
+from asistente.notificaciones import enviar_solicitud_aprobacion_docente
 from asistente.registro import registrar
 from asistente.seguridad import (
     ErrorAutenticacion,
@@ -52,10 +56,13 @@ from asistente.seguridad import (
     autenticar_credencial,
     emitir_codigo_mochila,
     emitir_jwt_sesion,
+    es_correo_admin_docente,
     normalizar_codigo_mochila,
+    obtener_correo_admin_docente,
     verificar_pase_mochila,
     verificar_secreto_webhook_telegram,
     verificar_telegram_init_data,
+    verificar_token_decision_docente,
     verificar_token_firebase,
 )
 from asistente.tutor import (
@@ -138,6 +145,22 @@ class SolicitudCrearGuia(SolicitudEstructurarGuia):
     firebase_id_token: str | None = Field(default=None, max_length=4096)
 
 
+class SolicitudAccesoDocente(BaseModel):
+    """Solicitud opcional con nota para pedir o reenviar aprobación docente al creador."""
+
+    nota: str = Field(default="", max_length=300)
+
+
+class SolicitudDecisionAdminDocente(BaseModel):
+    """Decisión emitida por el creador desde el panel de administración docente."""
+
+    uid: str = Field(min_length=1, max_length=120)
+    email: str = Field(default="", max_length=160)
+    nombre: str = Field(default="Docente", max_length=80)
+    decision: str = Field(min_length=4, max_length=24)
+    nota: str = Field(default="", max_length=300)
+
+
 # --- Inicialización de aplicación y servicios compartidos --------------------
 
 
@@ -175,6 +198,8 @@ def _crear_app() -> FastAPI:
     aplicacion.state.tutor = None
     aplicacion.state.telegram_http_client = None
     aplicacion.state.telegram_transport = None
+    aplicacion.state.cooldown_solicitud_docente = {}
+    aplicacion.state.cooldown_solicitud_lock = threading.Lock()
     return aplicacion
 
 
@@ -194,6 +219,10 @@ _ETIQUETAS_CAMPOS_VALIDACION: dict[str, str] = {
     "consigna": "la consigna del paso",
     "codigo_o_pase": "el código o pase de mochila",
     "rol_solicitado": "el rol solicitado",
+    "nota": "la nota de solicitud",
+    "decision": "la decisión",
+    "uid": "el identificador de usuario",
+    "email": "el correo electrónico",
 }
 
 
@@ -350,11 +379,33 @@ def obtener_usuario_actual(request: Request) -> IdentidadUsuario:
 def obtener_docente_autenticado(
     usuario: IdentidadUsuario = Depends(obtener_usuario_actual),
 ) -> IdentidadUsuario:
-    """Restringe la creación y estructuración de guías a docentes autenticados con Google OAuth 2.0."""
+    """Restringe la creación y estructuración de guías a docentes aprobados con Google OAuth 2.0."""
     if usuario.rol != "docente":
+        if usuario.estado_docente == "pendiente":
+            raise HTTPException(
+                status_code=403,
+                detail="Tu solicitud de acceso docente está pendiente de aprobación por el administrador.",
+            )
+        if usuario.estado_docente == "rechazado":
+            raise HTTPException(
+                status_code=403,
+                detail="Tu solicitud de acceso docente no fue aprobada.",
+            )
         raise HTTPException(
             status_code=403,
             detail="Solo los docentes autenticados con Google (OAuth 2.0) pueden crear guías educativas.",
+        )
+    return usuario
+
+
+def obtener_admin_docente(
+    usuario: IdentidadUsuario = Depends(obtener_usuario_actual),
+) -> IdentidadUsuario:
+    """Restringe el panel de aprobación docente exclusivamente al creador autorizado."""
+    if not (usuario.es_admin or es_correo_admin_docente(usuario.email)):
+        raise HTTPException(
+            status_code=403,
+            detail="Solo el administrador autorizado puede gestionar solicitudes de acceso docente.",
         )
     return usuario
 
@@ -615,6 +666,7 @@ def salud() -> dict[str, Any]:
         },
         "telegram_habilitado": telegram_habilitado,
         "public_app_url": public_app_url,
+        "requiere_aprobacion_docente": True,
     }
 
 
@@ -670,26 +722,73 @@ def auth_oauth(
     except ErrorAutenticacion as exc:
         raise HTTPException(status_code=exc.codigo_http, detail=exc.mensaje) from exc
 
-    rol_final = identidad.rol
     rol_solicitado = (datos.rol_solicitado or "").strip().lower() or None
-    if rol_solicitado == "nino":
-        rol_final = "nino"
-    elif rol_solicitado == "docente":
-        # Solo concede rol docente si la credencial verificada ya corresponde a Google OAuth docente
-        rol_final = "docente" if identidad.rol == "docente" else identidad.rol
-
     nombre_final = identidad.nombre
     if datos.nombre and datos.nombre.strip() and identidad.nombre == "Explorador":
         nombre_final = datos.nombre.strip()[:80]
 
-    if rol_final != identidad.rol or nombre_final != identidad.nombre:
-        identidad = IdentidadUsuario(
-            uid=identidad.uid,
-            rol=rol_final,
-            metodo_auth=identidad.metodo_auth,
-            nombre=nombre_final,
-            email=identidad.email,
+    memoria = _obtener_memoria_activa()
+    notificacion_enviada = False
+
+    if rol_solicitado == "nino" or identidad.rol != "docente":
+        rol_final = (
+            "telegram"
+            if (identidad.rol == "telegram" and rol_solicitado != "nino")
+            else "nino"
         )
+        estado_docente = "no_solicitado"
+        es_admin = False
+    elif es_correo_admin_docente(identidad.email):
+        rol_final = "docente"
+        estado_docente = "aprobado"
+        es_admin = True
+        memoria.guardar_solicitud_docente(
+            uid=identidad.uid,
+            email=identidad.email or obtener_correo_admin_docente(),
+            nombre=nombre_final,
+            estado="aprobado",
+            decidido_por=identidad.email or obtener_correo_admin_docente(),
+            id_token=datos.id_token,
+        )
+    else:
+        registro = memoria.obtener_solicitud_docente(identidad.uid)
+        if registro and registro.get("estado") == "aprobado":
+            rol_final = "docente"
+            estado_docente = "aprobado"
+            es_admin = False
+        elif registro and registro.get("estado") == "rechazado":
+            rol_final = "nino"
+            estado_docente = "rechazado"
+            es_admin = False
+        else:
+            era_nueva = registro is None
+            if era_nueva:
+                memoria.guardar_solicitud_docente(
+                    uid=identidad.uid,
+                    email=identidad.email or "sin-correo@google",
+                    nombre=nombre_final,
+                    estado="pendiente",
+                    id_token=datos.id_token,
+                )
+                info_envio = enviar_solicitud_aprobacion_docente(
+                    uid=identidad.uid,
+                    email=identidad.email or "",
+                    nombre=nombre_final,
+                )
+                notificacion_enviada = bool(info_envio.get("enviado"))
+            rol_final = "nino"
+            estado_docente = "pendiente"
+            es_admin = False
+
+    identidad = IdentidadUsuario(
+        uid=identidad.uid,
+        rol=rol_final,
+        metodo_auth=identidad.metodo_auth,
+        nombre=nombre_final,
+        email=identidad.email,
+        estado_docente=estado_docente,
+        es_admin=es_admin,
+    )
 
     token = emitir_jwt_sesion(
         uid=identidad.uid,
@@ -697,9 +796,10 @@ def auth_oauth(
         nombre=identidad.nombre,
         metodo_origen=identidad.metodo_auth,
         email=identidad.email,
+        estado_docente=estado_docente,
+        es_admin=es_admin,
     )
 
-    memoria = _obtener_memoria_activa()
     progreso = memoria.guardar_estado_usuario(
         identidad.uid,
         {"nombre": identidad.nombre, "rol": identidad.rol},
@@ -710,7 +810,407 @@ def auth_oauth(
         "token": token,
         "usuario": identidad.a_dict(),
         "progreso": progreso,
+        "estado_docente": estado_docente,
+        "es_admin": es_admin,
+        "notificacion_enviada": notificacion_enviada,
     }
+
+
+# --- Endpoints de aprobación y gestión docente -------------------------------
+
+
+def _url_app_publica() -> str:
+    return (
+        config.PUBLIC_APP_URL
+        or os.getenv("PUBLIC_APP_URL", "")
+        or "https://apolo-educativo.vercel.app"
+    ).strip().rstrip("/")
+
+
+def _renderizar_html_docente(
+    *,
+    titulo: str,
+    badge: str,
+    color_badge: str,
+    cuerpo_interno: str,
+) -> str:
+    titulo_esc = html.escape(titulo)
+    badge_esc = html.escape(badge)
+    return f"""<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>{titulo_esc} · Apolo Educativo</title>
+</head>
+<body style="margin:0;padding:24px 16px;min-height:100vh;box-sizing:border-box;background:#F7F6F2;color:#1C1917;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;display:flex;align-items:center;justify-content:center;">
+  <main style="width:100%;max-width:520px;background:#FFFFFF;border:1px solid #E7E5DF;border-radius:18px;padding:30px 26px;box-shadow:0 10px 30px rgba(28,25,23,0.07);">
+    <div style="display:inline-block;font-size:12px;font-weight:700;letter-spacing:0.06em;text-transform:uppercase;color:{color_badge};background:#FAF9F5;border:1px solid #ECEAE3;padding:5px 10px;border-radius:999px;margin-bottom:14px;">
+      {badge_esc}
+    </div>
+    {cuerpo_interno}
+  </main>
+</body>
+</html>"""
+
+
+@app.post("/api/docentes/solicitar")
+def solicitar_acceso_docente(
+    request: Request,
+    response: Response,
+    datos: SolicitudAccesoDocente | None = Body(default=None),
+    usuario: IdentidadUsuario = Depends(obtener_usuario_actual),
+) -> dict[str, Any]:
+    """Permite a un usuario autenticado con Google solicitar o reenviar su aprobación docente."""
+    if usuario.metodo_auth != "firebase_oauth2" or not (usuario.email or "").strip():
+        raise HTTPException(
+            status_code=403,
+            detail="Debes iniciar sesión con tu cuenta de Google para solicitar acceso como docente.",
+        )
+
+    memoria = _obtener_memoria_activa()
+    fb_token = (request.headers.get("X-Firebase-Id-Token") or "").strip() or None
+    nota = (datos.nota if datos else "").strip()[:300]
+
+    if es_correo_admin_docente(usuario.email) or memoria.docente_esta_aprobado(usuario.uid, usuario.email):
+        es_admin = es_correo_admin_docente(usuario.email)
+        nuevo_token = emitir_jwt_sesion(
+            uid=usuario.uid,
+            rol="docente",
+            nombre=usuario.nombre,
+            metodo_origen=usuario.metodo_auth,
+            email=usuario.email,
+            estado_docente="aprobado",
+            es_admin=es_admin,
+        )
+        nueva_identidad = seguridad.verificar_jwt_propio(nuevo_token)
+        memoria.guardar_estado_usuario(usuario.uid, {"rol": "docente"})
+        _establecer_cookie_sesion(response, request, nuevo_token)
+        return {
+            "token": nuevo_token,
+            "usuario": nueva_identidad.a_dict(),
+            "estado_docente": "aprobado",
+            "es_admin": es_admin,
+            "notificacion": {
+                "enviado": False,
+                "canal": "ya_aprobado",
+                "destinatario": obtener_correo_admin_docente(),
+            },
+        }
+
+    # Cooldown anti-spam de 60 segundos por UID
+    lock_cd = getattr(app.state, "cooldown_solicitud_lock", None)
+    cooldowns = getattr(app.state, "cooldown_solicitud_docente", None)
+    if cooldowns is None:
+        cooldowns = {}
+        app.state.cooldown_solicitud_docente = cooldowns
+    if lock_cd is None:
+        lock_cd = threading.Lock()
+        app.state.cooldown_solicitud_lock = lock_cd
+
+    ahora_mono = time.monotonic()
+    with lock_cd:
+        ultimo = cooldowns.get(usuario.uid)
+        if ultimo is not None and (ahora_mono - ultimo) < 60.0:
+            espera = max(1, int(60.0 - (ahora_mono - ultimo)))
+            raise ErrorLimiteTasa(
+                f"Ya enviamos tu solicitud recientemente. Espera {espera} segundos antes de volver a intentarlo.",
+                retry_after_seg=espera,
+            )
+        cooldowns[usuario.uid] = ahora_mono
+
+    memoria.guardar_solicitud_docente(
+        uid=usuario.uid,
+        email=usuario.email or "",
+        nombre=usuario.nombre,
+        estado="pendiente",
+        nota=nota,
+        id_token=fb_token,
+    )
+    info_envio = enviar_solicitud_aprobacion_docente(
+        uid=usuario.uid,
+        email=usuario.email or "",
+        nombre=usuario.nombre,
+        nota=nota,
+    )
+
+    nuevo_token = emitir_jwt_sesion(
+        uid=usuario.uid,
+        rol="nino",
+        nombre=usuario.nombre,
+        metodo_origen=usuario.metodo_auth,
+        email=usuario.email,
+        estado_docente="pendiente",
+        es_admin=False,
+    )
+    nueva_identidad = seguridad.verificar_jwt_propio(nuevo_token)
+    _establecer_cookie_sesion(response, request, nuevo_token)
+    return {
+        "token": nuevo_token,
+        "usuario": nueva_identidad.a_dict(),
+        "estado_docente": "pendiente",
+        "es_admin": False,
+        "notificacion": {
+            "enviado": bool(info_envio.get("enviado")),
+            "canal": str(info_envio.get("canal") or "ninguno"),
+            "destinatario": str(info_envio.get("destinatario") or obtener_correo_admin_docente()),
+        },
+    }
+
+
+@app.post("/api/docentes/estado")
+def consultar_estado_docente(
+    request: Request,
+    response: Response,
+    usuario: IdentidadUsuario = Depends(obtener_usuario_actual),
+) -> dict[str, Any]:
+    """Re-consulta en vivo si el administrador ya aprobó al usuario y sincroniza su sesión JWT."""
+    memoria = _obtener_memoria_activa()
+
+    if es_correo_admin_docente(usuario.email):
+        estado_actual = "aprobado"
+        rol_actual = "docente"
+        es_admin = True
+    else:
+        registro = memoria.obtener_solicitud_docente(usuario.uid)
+        estado_actual = (
+            str(registro.get("estado") or "no_solicitado").strip().lower()
+            if registro
+            else "no_solicitado"
+        )
+        es_admin = False
+        if estado_actual == "aprobado":
+            rol_actual = "docente"
+        elif usuario.rol == "telegram":
+            rol_actual = "telegram"
+        else:
+            rol_actual = "nino"
+
+    nuevo_token = emitir_jwt_sesion(
+        uid=usuario.uid,
+        rol=rol_actual,
+        nombre=usuario.nombre,
+        metodo_origen=usuario.metodo_auth,
+        email=usuario.email,
+        estado_docente=estado_actual,
+        es_admin=es_admin,
+    )
+    nueva_identidad = seguridad.verificar_jwt_propio(nuevo_token)
+    if rol_actual != usuario.rol:
+        memoria.guardar_estado_usuario(usuario.uid, {"rol": rol_actual})
+    _establecer_cookie_sesion(response, request, nuevo_token)
+    return {
+        "token": nuevo_token,
+        "usuario": nueva_identidad.a_dict(),
+        "estado_docente": estado_actual,
+        "es_admin": es_admin,
+    }
+
+
+@app.get("/api/docentes/decidir", response_class=HTMLResponse)
+def confirmar_decision_docente_vista(
+    token: str = Query(..., min_length=10, max_length=4096),
+) -> HTMLResponse:
+    """Muestra pantalla segura de confirmación antes de aplicar la aprobación o rechazo docente."""
+    url_app = html.escape(_url_app_publica(), quote=True)
+    try:
+        claims = verificar_token_decision_docente(token)
+    except ErrorAutenticacion as exc:
+        pagina_err = _renderizar_html_docente(
+            titulo="Enlace inválido o expirado",
+            badge="Apolo Educativo · Enlace vencido",
+            color_badge="#DC2626",
+            cuerpo_interno=(
+                '<h1 style="margin:0 0 12px 0;font-size:22px;line-height:1.3;">Enlace inválido o expirado</h1>'
+                f'<p style="margin:0 0 22px 0;font-size:15px;line-height:1.6;color:#44403C;">{html.escape(exc.mensaje)}</p>'
+                f'<a href="{url_app}" style="display:inline-block;background:#1C1917;color:#FFFFFF;text-decoration:none;font-weight:700;padding:12px 20px;border-radius:10px;">Volver a Apolo Educativo</a>'
+            ),
+        )
+        return HTMLResponse(content=pagina_err, status_code=401, headers={"Cache-Control": "no-store"})
+
+    nombre_esc = html.escape(str(claims.get("nombre") or "Docente"))
+    email_esc = html.escape(str(claims.get("email") or "Sin correo registrado"))
+    nota_raw = str(claims.get("nota") or "").strip()
+    nota_esc = html.escape(nota_raw)
+    decision = str(claims.get("decision") or "aprobado")
+    token_esc = html.escape(token, quote=True)
+
+    bloque_nota = ""
+    if nota_esc:
+        bloque_nota = (
+            '<p style="margin:8px 0 0 0;padding-top:8px;border-top:1px solid #ECEAE3;font-size:14px;color:#57534E;">'
+            f'<strong style="color:#1C1917;">Nota:</strong> {nota_esc}</p>'
+        )
+
+    if decision == "aprobado":
+        titulo = "Confirmar aprobación docente"
+        color_primario = "#15803D"
+        texto_boton = "✅ Confirmar aprobación como Docente"
+        texto_secundario = "❌ Prefiero rechazar esta solicitud"
+        valor_secundario = "rechazado"
+    else:
+        titulo = "Confirmar rechazo de solicitud"
+        color_primario = "#DC2626"
+        texto_boton = "❌ Confirmar rechazo de solicitud"
+        texto_secundario = "✅ Prefiero aprobar como Docente"
+        valor_secundario = "aprobado"
+
+    cuerpo = f"""
+    <h1 style="margin:0 0 10px 0;font-size:22px;line-height:1.3;">{html.escape(titulo)}</h1>
+    <p style="margin:0 0 18px 0;font-size:15px;line-height:1.6;color:#44403C;">
+      Revisa los datos de la cuenta y confirma tu decisión para actualizar sus permisos en Apolo Educativo.
+    </p>
+    <section style="background:#FAF9F5;border:1px solid #ECEAE3;border-radius:12px;padding:16px;margin-bottom:22px;">
+      <p style="margin:0;font-size:14px;color:#57534E;"><strong style="color:#1C1917;">Nombre:</strong> {nombre_esc}</p>
+      <p style="margin:8px 0 0 0;padding-top:8px;border-top:1px solid #ECEAE3;font-size:14px;color:#57534E;"><strong style="color:#1C1917;">Correo:</strong> {email_esc}</p>
+      {bloque_nota}
+    </section>
+    <form method="post" action="/api/docentes/decidir" style="display:flex;flex-direction:column;gap:12px;">
+      <input type="hidden" name="token" value="{token_esc}">
+      <button type="submit" name="accion_override" value="{decision}" style="width:100%;cursor:pointer;border:none;background:{color_primario};color:#FFFFFF;font-weight:700;font-size:16px;padding:14px 20px;border-radius:12px;">
+        {texto_boton}
+      </button>
+      <button type="submit" name="accion_override" value="{valor_secundario}" style="width:100%;cursor:pointer;border:1px solid #D6D3CB;background:#FFFFFF;color:#44403C;font-weight:600;font-size:14px;padding:11px 16px;border-radius:10px;">
+        {texto_secundario}
+      </button>
+    </form>
+    """
+    pagina = _renderizar_html_docente(
+        titulo=titulo,
+        badge="Apolo Educativo · Verificación Docente",
+        color_badge=color_primario,
+        cuerpo_interno=cuerpo,
+    )
+    return HTMLResponse(content=pagina, status_code=200, headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/docentes/decidir", response_class=HTMLResponse)
+def aplicar_decision_docente_vista(
+    token: str = Form(...),
+    accion_override: str | None = Form(default=None),
+) -> HTMLResponse:
+    """Aplica la decisión firmada (aprobado o rechazado) y muestra página HTML de confirmación."""
+    url_app = html.escape(_url_app_publica(), quote=True)
+    try:
+        claims = verificar_token_decision_docente(token)
+    except ErrorAutenticacion as exc:
+        pagina_err = _renderizar_html_docente(
+            titulo="Enlace inválido o expirado",
+            badge="Apolo Educativo · Enlace vencido",
+            color_badge="#DC2626",
+            cuerpo_interno=(
+                '<h1 style="margin:0 0 12px 0;font-size:22px;line-height:1.3;">Enlace inválido o expirado</h1>'
+                f'<p style="margin:0 0 22px 0;font-size:15px;line-height:1.6;color:#44403C;">{html.escape(exc.mensaje)}</p>'
+                f'<a href="{url_app}" style="display:inline-block;background:#1C1917;color:#FFFFFF;text-decoration:none;font-weight:700;padding:12px 20px;border-radius:10px;">Volver a Apolo Educativo</a>'
+            ),
+        )
+        return HTMLResponse(content=pagina_err, status_code=401, headers={"Cache-Control": "no-store"})
+
+    override_limpio = (accion_override or "").strip().lower()
+    nuevo_estado = (
+        override_limpio
+        if override_limpio in ("aprobado", "rechazado")
+        else str(claims["decision"])
+    )
+
+    memoria = _obtener_memoria_activa()
+    admin_email = obtener_correo_admin_docente()
+    memoria.guardar_solicitud_docente(
+        uid=str(claims["sub"]),
+        email=str(claims.get("email") or ""),
+        nombre=str(claims.get("nombre") or "Docente"),
+        estado=nuevo_estado,
+        nota=str(claims.get("nota") or ""),
+        decidido_por=admin_email,
+    )
+    registrar("docente_decision_aplicada", uid=str(claims["sub"]), estado=nuevo_estado, via="correo")
+
+    nombre_esc = html.escape(str(claims.get("nombre") or "Docente"))
+    email_esc = html.escape(str(claims.get("email") or ""))
+
+    if nuevo_estado == "aprobado":
+        titulo = "✅ Docente aprobado"
+        color = "#15803D"
+        detalle = (
+            f"La cuenta de <strong>{nombre_esc}</strong> ({email_esc}) fue aprobada como docente. "
+            "Ya puede crear y publicar guías educativas en Apolo Educativo."
+        )
+    else:
+        titulo = "❌ Solicitud rechazada"
+        color = "#DC2626"
+        detalle = (
+            f"La solicitud de <strong>{nombre_esc}</strong> ({email_esc}) fue rechazada. "
+            "La cuenta permanecerá únicamente con acceso de estudiante."
+        )
+
+    cuerpo = f"""
+    <h1 style="margin:0 0 12px 0;font-size:24px;line-height:1.3;color:{color};">{titulo}</h1>
+    <p style="margin:0 0 22px 0;font-size:15px;line-height:1.6;color:#44403C;">{detalle}</p>
+    <a href="{url_app}" style="display:inline-block;background:#1C1917;color:#FFFFFF;text-decoration:none;font-weight:700;font-size:15px;padding:12px 22px;border-radius:10px;">
+      Volver a Apolo Educativo
+    </a>
+    """
+    pagina = _renderizar_html_docente(
+        titulo=titulo,
+        badge="Apolo Educativo · Decisión guardada",
+        color_badge=color,
+        cuerpo_interno=cuerpo,
+    )
+    return HTMLResponse(content=pagina, status_code=200, headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/docentes/solicitudes")
+def listar_solicitudes_docentes_admin(
+    request: Request,
+    limite: int = Query(default=50, ge=1, le=100),
+    usuario: IdentidadUsuario = Depends(obtener_admin_docente),
+) -> dict[str, Any]:
+    """Lista todas las solicitudes docentes verificadas (exclusivo para el creador)."""
+    _ = usuario
+    fb_token = (request.headers.get("X-Firebase-Id-Token") or "").strip() or None
+    memoria = _obtener_memoria_activa()
+    solicitudes = memoria.listar_solicitudes_docentes(limite=limite, id_token_admin=fb_token)
+    return {"solicitudes": solicitudes}
+
+
+@app.post("/api/docentes/admin/decidir")
+def decidir_solicitud_docente_admin(
+    request: Request,
+    datos: SolicitudDecisionAdminDocente,
+    usuario: IdentidadUsuario = Depends(obtener_admin_docente),
+) -> dict[str, Any]:
+    """Aprueba o rechaza una solicitud docente directamente desde el panel del creador."""
+    decision_limpia = (datos.decision or "").strip().lower()
+    if decision_limpia not in ("aprobado", "rechazado"):
+        raise HTTPException(
+            status_code=422,
+            detail="La decisión debe ser 'aprobado' o 'rechazado'.",
+        )
+
+    fb_token = (request.headers.get("X-Firebase-Id-Token") or "").strip() or None
+    memoria = _obtener_memoria_activa()
+    previo = memoria.obtener_solicitud_docente(datos.uid) or {}
+
+    email_final = (datos.email or str(previo.get("email") or "")).strip().lower()
+    nombre_final = (datos.nombre or str(previo.get("nombre") or "Docente")).strip()[:80] or "Docente"
+    nota_final = (datos.nota or str(previo.get("nota") or "")).strip()[:300]
+
+    solicitud = memoria.guardar_solicitud_docente(
+        uid=datos.uid,
+        email=email_final,
+        nombre=nombre_final,
+        estado=decision_limpia,
+        nota=nota_final,
+        decidido_por=usuario.email or obtener_correo_admin_docente(),
+        id_token=fb_token,
+    )
+    registrar(
+        "docente_decision_aplicada",
+        uid=solicitud["uid"],
+        estado=decision_limpia,
+        via="panel_admin",
+    )
+    return {"ok": True, "solicitud": solicitud}
 
 
 # --- Endpoints de guías educativas compartibles ------------------------------
@@ -780,6 +1280,11 @@ def crear_nueva_guia(
                 status_code=403,
                 detail="Solo los docentes autenticados con Google (OAuth 2.0) pueden publicar guías educativas.",
             )
+        if not memoria.docente_esta_aprobado(identidad_fb.uid, identidad_fb.email):
+            raise HTTPException(
+                status_code=403,
+                detail="Tu cuenta docente aún no ha sido aprobada por el administrador para publicar guías educativas.",
+            )
         creador_uid_final = identidad_fb.uid
     else:
         cliente_fs = getattr(memoria, "firestore", None)
@@ -818,7 +1323,16 @@ def crear_nueva_guia(
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except ErrorFirestore as exc:
-        registrar("guia_error_firestore", uid=creador_uid_final, detalle=str(exc)[:140])
+        detalle_fs = str(exc)
+        registrar("guia_error_firestore", uid=creador_uid_final, detalle=detalle_fs[:240])
+        if "HTTP 401" in detalle_fs or "HTTP 403" in detalle_fs:
+            raise HTTPException(
+                status_code=403,
+                detail=(
+                    "Firestore rechazó los permisos para publicar esta guía. "
+                    "Verifica que tu cuenta docente esté aprobada y vuelve a confirmar con Google."
+                ),
+            ) from exc
         raise HTTPException(
             status_code=502,
             detail="No pudimos guardar la guía en la nube en este momento. Reintenta en unos segundos.",

@@ -75,9 +75,18 @@ class IdentidadUsuario(BaseModel):
     metodo_auth: str = "jwt_propio"  # "jwt_propio" | "firebase_oauth2" | "telegram_init_data"
     nombre: str = "Explorador"
     email: str | None = None
+    estado_docente: str | None = None
+    es_admin: bool = False
 
     def a_dict(self) -> dict[str, Any]:
-        return self.model_dump()
+        datos = self.model_dump()
+        datos["estado_docente"] = (
+            self.estado_docente
+            if self.estado_docente
+            else ("aprobado" if self.rol == "docente" else "no_solicitado")
+        )
+        datos["es_admin"] = bool(self.es_admin)
+        return datos
 
 
 # --- 1. Autenticación OAuth 2.0 / JWT / Telegram initData --------------------
@@ -113,6 +122,35 @@ def _obtener_secreto_jwt() -> str:
     return _SECRETO_LOCAL_EFIMERO
 
 
+ESTADOS_DOCENTE_VALIDOS = ("no_solicitado", "pendiente", "aprobado", "rechazado")
+ESTADOS_CERT_DOCENTE = ("pendiente", "aprobado", "rechazado")
+DECISIONES_DOCENTE = ("aprobado", "rechazado")
+
+
+def _obtener_algoritmo_hs() -> str:
+    algoritmo = (config.JWT_ALGORITHM or "HS256").strip().upper()
+    return algoritmo if algoritmo.startswith("HS") else "HS256"
+
+
+def obtener_correo_admin_docente() -> str:
+    """Devuelve el correo del administrador creador autorizado para aprobar docentes."""
+    if "ADMIN_DOCENTE_EMAIL" in os.environ:
+        env_val = (os.environ.get("ADMIN_DOCENTE_EMAIL") or "").strip().lower()
+        if env_val:
+            return env_val
+    cfg_val = (getattr(config, "ADMIN_DOCENTE_EMAIL", "") or "").strip().lower()
+    return cfg_val or "medina.enma1234@gmail.com"
+
+
+def es_correo_admin_docente(email: str | None) -> bool:
+    """Comprueba en tiempo constante si `email` corresponde al creador administrador."""
+    objetivo = obtener_correo_admin_docente()
+    candidato = (email or "").strip().lower()
+    if not candidato:
+        return False
+    return hmac.compare_digest(candidato, objetivo)
+
+
 def emitir_jwt_sesion(
     uid: str | None = None,
     rol: str = "nino",
@@ -120,6 +158,8 @@ def emitir_jwt_sesion(
     metodo_origen: str = "invitado_1toque",
     email: str | None = None,
     horas: int | float | None = None,
+    estado_docente: str | None = None,
+    es_admin: bool = False,
 ) -> str:
     """Emite un JWT estándar HS256 firmado por Apolo Educativo."""
     uid_limpio = (uid or "").strip() or f"nino_{uuid.uuid4().hex[:12]}"
@@ -131,19 +171,25 @@ def emitir_jwt_sesion(
     ahora = int(time.time())
     expira = int(ahora + duracion_horas * 3600)
 
+    estado_limpio: str | None = None
+    if isinstance(estado_docente, str) and estado_docente.strip().lower() in ESTADOS_DOCENTE_VALIDOS:
+        estado_limpio = estado_docente.strip().lower()
+    else:
+        estado_limpio = "aprobado" if rol_limpio == "docente" else "no_solicitado"
+
     payload: dict[str, Any] = {
         "sub": uid_limpio,
         "rol": rol_limpio,
         "nombre": nombre_limpio,
         "auth": (metodo_origen or "invitado_1toque").strip(),
         "email": email,
+        "estado_docente": estado_limpio,
+        "es_admin": bool(es_admin),
         "iat": ahora,
         "exp": expira,
         "iss": EMISOR_JWT,
     }
-    algoritmo = (config.JWT_ALGORITHM or "HS256").strip().upper()
-    if not algoritmo.startswith("HS"):
-        algoritmo = "HS256"
+    algoritmo = _obtener_algoritmo_hs()
     token = jwt.encode(payload, _obtener_secreto_jwt(), algorithm=algoritmo)
     return token if isinstance(token, str) else token.decode("utf-8")
 
@@ -154,9 +200,7 @@ def verificar_jwt_propio(token: str) -> IdentidadUsuario:
     if not token_limpio:
         raise ErrorAutenticacion("Token JWT vacío.", 401)
 
-    algoritmo = (config.JWT_ALGORITHM or "HS256").strip().upper()
-    if not algoritmo.startswith("HS"):
-        algoritmo = "HS256"
+    algoritmo = _obtener_algoritmo_hs()
 
     try:
         datos = jwt.decode(
@@ -187,13 +231,148 @@ def verificar_jwt_propio(token: str) -> IdentidadUsuario:
     else:
         metodo_auth = "jwt_propio"
 
+    estado_raw = datos.get("estado_docente")
+    estado_docente = (
+        estado_raw.strip().lower()
+        if isinstance(estado_raw, str) and estado_raw.strip().lower() in ESTADOS_DOCENTE_VALIDOS
+        else None
+    )
+    es_admin = bool(datos.get("es_admin", False))
+
     return IdentidadUsuario(
         uid=sub,
         rol=rol,
         metodo_auth=metodo_auth,
         nombre=nombre,
         email=email_str,
+        estado_docente=estado_docente,
+        es_admin=es_admin,
     )
+
+
+def emitir_certificado_docente(
+    *,
+    uid: str,
+    email: str,
+    nombre: str,
+    estado: str,
+    decidido_por: str = "",
+) -> str:
+    """Firma un certificado JWT HS256 (365 días) para blindar aprobaciones docentes en Firestore."""
+    uid_limpio = str(uid or "").strip()
+    if not uid_limpio:
+        raise ValueError("El identificador uid es obligatorio para emitir el certificado docente.")
+    estado_limpio = str(estado or "").strip().lower()
+    if estado_limpio not in ESTADOS_CERT_DOCENTE:
+        raise ValueError(f"Estado de certificado docente inválido: {estado_limpio!r}")
+
+    ahora = int(time.time())
+    payload: dict[str, Any] = {
+        "tipo": "cert_docente",
+        "sub": uid_limpio,
+        "email": str(email or "").strip().lower()[:160],
+        "nombre": (str(nombre or "Docente").strip()[:80] or "Docente"),
+        "estado": estado_limpio,
+        "decidido_por": str(decidido_por or "").strip().lower()[:160],
+        "iat": ahora,
+        "exp": ahora + 365 * 86400,
+        "iss": EMISOR_JWT,
+    }
+    token = jwt.encode(payload, _obtener_secreto_jwt(), algorithm=_obtener_algoritmo_hs())
+    return token if isinstance(token, str) else token.decode("utf-8")
+
+
+def verificar_certificado_docente(
+    token: str,
+    *,
+    uid_esperado: str | None = None,
+) -> dict[str, Any] | None:
+    """Verifica firma HS256 y vigencia de un certificado docente; devuelve claims o None si es inválido."""
+    if not isinstance(token, str) or not token.strip():
+        return None
+    try:
+        claims = jwt.decode(
+            token.strip(),
+            _obtener_secreto_jwt(),
+            algorithms=[_obtener_algoritmo_hs()],
+            issuer=EMISOR_JWT,
+            options={"require": ["sub", "exp", "iat", "iss"]},
+        )
+    except jwt.InvalidTokenError:
+        return None
+
+    if claims.get("tipo") != "cert_docente":
+        return None
+    estado = str(claims.get("estado") or "").strip().lower()
+    if estado not in ESTADOS_CERT_DOCENTE:
+        return None
+    sub = str(claims.get("sub") or "").strip()
+    if not sub:
+        return None
+    if uid_esperado is not None and sub != str(uid_esperado).strip():
+        return None
+    return claims
+
+
+def emitir_token_decision_docente(
+    *,
+    uid: str,
+    email: str,
+    nombre: str,
+    decision: str,
+    nota: str = "",
+    expira_seg: int = 7 * 86400,
+) -> str:
+    """Firma un token JWT HS256 (7 días por defecto) para enlaces de correo Aceptar / Rechazar."""
+    uid_limpio = str(uid or "").strip()
+    if not uid_limpio:
+        raise ValueError("El identificador uid es obligatorio para emitir el token de decisión docente.")
+    decision_limpia = str(decision or "").strip().lower()
+    if decision_limpia not in DECISIONES_DOCENTE:
+        raise ValueError(f"Decisión docente inválida: {decision_limpia!r}")
+
+    ahora = int(time.time())
+    payload: dict[str, Any] = {
+        "tipo": "decision_docente",
+        "sub": uid_limpio,
+        "email": str(email or "").strip().lower()[:160],
+        "nombre": (str(nombre or "Docente").strip()[:80] or "Docente"),
+        "decision": decision_limpia,
+        "nota": str(nota or "").strip()[:300],
+        "iat": ahora,
+        "exp": ahora + max(60, int(expira_seg)),
+        "iss": EMISOR_JWT,
+    }
+    token = jwt.encode(payload, _obtener_secreto_jwt(), algorithm=_obtener_algoritmo_hs())
+    return token if isinstance(token, str) else token.decode("utf-8")
+
+
+def verificar_token_decision_docente(token: str) -> dict[str, Any]:
+    """Verifica firma HS256, expiración y tipo de un enlace de decisión docente."""
+    token_limpio = str(token or "").strip()
+    if not token_limpio:
+        raise ErrorAutenticacion("El enlace de aprobación docente es inválido o ha expirado.", 401)
+    try:
+        claims = jwt.decode(
+            token_limpio,
+            _obtener_secreto_jwt(),
+            algorithms=[_obtener_algoritmo_hs()],
+            issuer=EMISOR_JWT,
+            options={"require": ["sub", "exp", "iat", "iss"]},
+        )
+    except jwt.InvalidTokenError as exc:
+        raise ErrorAutenticacion(
+            "El enlace de aprobación docente es inválido o ha expirado.",
+            401,
+        ) from exc
+
+    if (
+        claims.get("tipo") != "decision_docente"
+        or claims.get("decision") not in DECISIONES_DOCENTE
+        or not str(claims.get("sub") or "").strip()
+    ):
+        raise ErrorAutenticacion("El enlace de aprobación docente es inválido o ha expirado.", 401)
+    return claims
 
 
 def generar_codigo_corto_mochila() -> str:

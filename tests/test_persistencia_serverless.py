@@ -101,6 +101,11 @@ def _crear_nube_mock() -> tuple[httpx.MockTransport, dict[str, dict[str, Any]], 
                     return httpx.Response(403, json={"error": {"message": "Missing docente Bearer"}})
                 if coleccion == "apolo_educativo_mochilas" and auth != f"Bearer {TOKEN_ANONIMO_FB}":
                     return httpx.Response(403, json={"error": {"message": "Missing anon Bearer"}})
+                if coleccion == "apolo_educativo_docentes" and auth not in (
+                    f"Bearer {TOKEN_ANONIMO_FB}",
+                    f"Bearer {TOKEN_DOCENTE_FB}",
+                ):
+                    return httpx.Response(403, json={"error": {"message": "Missing docente/anon Bearer"}})
                 fields = (cuerpo_json or {}).get("fields", {})
                 doc_fs = {
                     "name": f"projects/{PROJECT_ID}/databases/(default)/documents/{coleccion}/{doc_id}",
@@ -228,7 +233,7 @@ def test_guias_docentes_persisten_en_firestore_entre_instancias_serverless(
     assert r_chat.status_code == 200
     assert llamadas == []
 
-    # 2. Docente publica guía con `X-Firebase-Id-Token` en Instancia A
+    # 2. Antes de aprobar a Marta (`UID_DOCENTE_FB`), `POST /api/guias` con X-Firebase-Id-Token devuelve 403
     jwt_docente = emitir_jwt_sesion(
         uid=UID_DOCENTE_FB,
         rol="docente",
@@ -246,6 +251,31 @@ def test_guias_docentes_persisten_en_firestore_entre_instancias_serverless(
             "Elige una palabra de tres sílabas y cuéntalas.",
         ],
     }
+    r_forb = client_a.post(
+        "/api/guias",
+        headers={
+            "Authorization": f"Bearer {jwt_docente}",
+            "X-Firebase-Id-Token": TOKEN_DOCENTE_FB,
+        },
+        json=payload_guia,
+    )
+    assert r_forb.status_code == 403
+
+    # Aprobar a Marta en Instancia A (escribe certificado_servidor firmado en apolo_educativo_docentes)
+    mem_a.guardar_solicitud_docente(
+        uid=UID_DOCENTE_FB,
+        email="marta@escuela.edu",
+        nombre="Profe Marta",
+        estado="aprobado",
+        decidido_por="medina.enma1234@gmail.com",
+    )
+    clave_docente = f"apolo_educativo_docentes/{UID_DOCENTE_FB}"
+    assert clave_docente in nube
+    doc_docente = ClienteFirestoreREST.documento_a_dict(nube[clave_docente])
+    assert doc_docente["estado"] == "aprobado"
+    assert doc_docente.get("certificado_servidor")
+
+    # Ahora sí, Marta publica guía con `X-Firebase-Id-Token` en Instancia A
     r_crear = client_a.post(
         "/api/guias",
         headers={

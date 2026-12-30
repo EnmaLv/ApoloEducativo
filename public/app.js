@@ -158,12 +158,18 @@
       "btn-copiar-enlace", "enlace-whatsapp", "enlace-telegram", "btn-compartir-nativo",
       "modal-profe", "profe-paso-auth", "profe-aviso-estudiante", "profe-texto-auth-base",
       "profe-estado-auth", "btn-google-oauth", "btn-cerrar-sesion-estudiante",
+      "profe-paso-pendiente", "profe-insignia-estado", "profe-pendiente-correo",
+      "profe-pendiente-titulo", "profe-pendiente-descripcion", "profe-nota-solicitud",
+      "profe-estado-pendiente", "btn-comprobar-aprobacion-docente",
+      "btn-reenviar-solicitud-docente", "btn-cerrar-sesion-pendiente",
       "form-crear-guia", "profe-sesion-tarjeta", "profe-sesion-info", "profe-nombre-sesion",
       "btn-cerrar-sesion",
       "guia-ambito", "guia-titulo", "guia-idea-docente",
       "profe-estado-crear", "btn-previsualizar-guia", "btn-guardar-guia",
       "vista-previa-guia", "btn-limpiar-previa", "previa-icono", "previa-titulo",
-      "previa-descripcion", "previa-lista-pasos"
+      "previa-descripcion", "previa-lista-pasos",
+      "profe-panel-admin", "btn-recargar-solicitudes-admin",
+      "admin-estado-solicitudes", "lista-solicitudes-docentes"
     ].forEach((id) => {
       el[id] = $(id);
     });
@@ -784,14 +790,78 @@
     return Boolean(usuario && (usuario.metodo_auth === "firebase_oauth2" || usuario.rol === "docente"));
   }
 
+  function estadoDocenteActual(usuario = estado.usuario) {
+    return String((usuario && usuario.estado_docente) || "").trim().toLowerCase();
+  }
+
+  function esDocenteAdmin(usuario = estado.usuario) {
+    return Boolean(esDocenteGoogle(usuario) && usuario && usuario.es_admin);
+  }
+
   function actualizarPanelSesionProfe() {
     if (!el["profe-paso-auth"] || !el["form-crear-guia"]) return;
 
     const tieneSesion = Boolean(estado.token && estado.usuario);
     const esDocente = esDocenteGoogle(estado.usuario);
+    const esGoogleNoDocente = Boolean(tieneSesion && estado.usuario.metodo_auth === "firebase_oauth2" && !esDocente);
+    const esAdmin = esDocenteAdmin(estado.usuario);
 
-    el["profe-paso-auth"].hidden = esDocente;
+    el["profe-paso-auth"].hidden = esDocente || esGoogleNoDocente;
+    if (el["profe-paso-pendiente"]) {
+      el["profe-paso-pendiente"].hidden = !esGoogleNoDocente;
+    }
     el["form-crear-guia"].hidden = !esDocente;
+    if (el["profe-panel-admin"]) {
+      el["profe-panel-admin"].hidden = !esAdmin;
+    }
+
+    if (esGoogleNoDocente) {
+      const usuario = estado.usuario;
+      const correo = String(usuario.email || usuario.correo || "").trim();
+      const estadoDoc = estadoDocenteActual(usuario);
+
+      if (el["profe-pendiente-correo"]) {
+        el["profe-pendiente-correo"].textContent = correo ? `Cuenta Google: ${correo}` : "Cuenta Google verificada";
+      }
+
+      if (el["profe-insignia-estado"]) {
+        el["profe-insignia-estado"].classList.remove("es-pendiente", "es-rechazado", "es-aprobado");
+        if (estadoDoc === "rechazado") {
+          el["profe-insignia-estado"].classList.add("es-rechazado");
+          el["profe-insignia-estado"].textContent = "❌ Solicitud no aprobada";
+        } else if (estadoDoc === "pendiente") {
+          el["profe-insignia-estado"].classList.add("es-pendiente");
+          el["profe-insignia-estado"].textContent = "⏳ Solicitud enviada · Pendiente de aprobación";
+        } else {
+          el["profe-insignia-estado"].classList.add("es-pendiente");
+          el["profe-insignia-estado"].textContent = "🎓 Acceso docente por solicitud";
+        }
+      }
+
+      if (el["profe-pendiente-titulo"]) {
+        if (estadoDoc === "rechazado") {
+          el["profe-pendiente-titulo"].textContent = "Tu solicitud docente no fue aprobada";
+        } else if (estadoDoc === "pendiente") {
+          el["profe-pendiente-titulo"].textContent = "Tu acceso docente está en revisión";
+        } else {
+          el["profe-pendiente-titulo"].textContent = "¿Eres docente? Solicita tu acceso";
+        }
+      }
+
+      if (el["profe-pendiente-descripcion"]) {
+        if (estadoDoc === "rechazado") {
+          el["profe-pendiente-descripcion"].textContent =
+            "Por ahora tu cuenta no tiene permisos para crear guías. Puedes seguir usando Apolo normalmente como estudiante o enviar una nota nueva si eres docente.";
+        } else if (estadoDoc === "pendiente") {
+          el["profe-pendiente-descripcion"].textContent =
+            "Enviamos tu solicitud al creador de Apolo Educativo para confirmar que eres docente. Mientras tanto, puedes usar Apolo normalmente como estudiante.";
+        } else {
+          el["profe-pendiente-descripcion"].textContent =
+            "Tu cuenta de Google está vinculada en modo estudiante. Si eres docente, agrega una nota opcional y envía tu solicitud al creador de Apolo Educativo.";
+        }
+      }
+      return;
+    }
 
     if (!esDocente) {
       if (el["profe-aviso-estudiante"]) {
@@ -803,7 +873,7 @@
           strong.textContent = nombreEstudiante;
           el["profe-aviso-estudiante"].appendChild(strong);
           el["profe-aviso-estudiante"].appendChild(
-            document.createTextNode("). Para crear y publicar guías educativas es obligatorio verificar tu cuenta docente con Google (OAuth 2.0).")
+            document.createTextNode("). Los estudiantes aprenden libremente sin registro. Para crear guías como docente, verifica tu cuenta con Google (OAuth 2.0) y solicita aprobación al creador de Apolo.")
           );
           el["profe-aviso-estudiante"].hidden = false;
         } else {
@@ -830,15 +900,24 @@
       el["profe-sesion-tarjeta"].classList.remove("es-invitado");
     }
     if (el["profe-nombre-sesion"]) {
-      el["profe-nombre-sesion"].textContent = `🔐 Docente verificado (Google OAuth 2.0): ${identidad}`;
+      el["profe-nombre-sesion"].textContent = esAdmin
+        ? `🛡️ Creador / Admin verificado (Google OAuth 2.0): ${identidad}`
+        : `🔐 Docente verificado (Google OAuth 2.0): ${identidad}`;
     }
   }
 
   function actualizarCabeceraUsuario() {
     if (estado.usuario) {
       const nombre = estado.usuario.nombre || "Explorador";
+      const esPendiente = estado.usuario.metodo_auth === "firebase_oauth2"
+        && estado.usuario.rol !== "docente"
+        && estadoDocenteActual(estado.usuario) === "pendiente";
       const esOAuth = esSesionGoogleOAuth(estado.usuario);
-      el["etiqueta-usuario"].textContent = esOAuth ? `🔐 ${nombre}` : `Hola, ${nombre}`;
+      if (esPendiente) {
+        el["etiqueta-usuario"].textContent = `⏳ ${nombre}`;
+      } else {
+        el["etiqueta-usuario"].textContent = esOAuth ? `🔐 ${nombre}` : `Hola, ${nombre}`;
+      }
       el["resumen-logros"].hidden = false;
     } else {
       el["etiqueta-usuario"].textContent = "Paso a paso";
@@ -2444,7 +2523,7 @@
     return window.firebase.auth();
   }
 
-  async function obtenerFirebaseIdTokenDocente() {
+  async function obtenerFirebaseIdTokenDocente({ silencioso = false } = {}) {
     if (!estado.salud) {
       await cargarSalud();
     }
@@ -2494,7 +2573,7 @@
       return tokenGuardado;
     }
 
-    if (habilitado) {
+    if (habilitado && !silencioso) {
       const auth = await asegurarFirebaseInicializado();
       if (auth) {
         const proveedor = new window.firebase.auth.GoogleAuthProvider();
@@ -2547,8 +2626,12 @@
 
       if (rolSolicitado === "nino") {
         anunciar("Tu progreso quedó vinculado con Google en modo estudiante.");
-      } else {
+      } else if (esDocenteGoogle()) {
         anunciar("Sesión docente verificada con Google OAuth 2.0.");
+      } else if (estadoDocenteActual() === "pendiente") {
+        anunciar("Solicitud de acceso docente enviada para aprobación.");
+      } else if (estadoDocenteActual() === "rechazado") {
+        anunciar("Tu solicitud de acceso docente no fue aprobada.");
       }
 
       if (typeof onExito === "function") {
@@ -2561,9 +2644,13 @@
         abrirModalProfe();
         if (esDocenteGoogle() && el["guia-idea-docente"]) {
           el["guia-idea-docente"].focus({ preventScroll: true });
+        } else if (estadoDocenteActual() === "pendiente" && el["btn-comprobar-aprobacion-docente"]) {
+          el["btn-comprobar-aprobacion-docente"].focus({ preventScroll: true });
         }
       } else if (irAChatAlEntrar) {
         await abrirDestinoInicialTrasLogin();
+      } else if (el["modal-profe"] && el["modal-profe"].open && esDocenteAdmin()) {
+        cargarSolicitudesDocentesAdmin();
       }
     } catch (error) {
       mostrarEstadoSuave(
@@ -2754,6 +2841,322 @@
     }
   }
 
+  /* ==================== APROBACIÓN DOCENTE Y PANEL ADMIN ==================== */
+  function fijarOcupadoPendienteDocente(ocupado) {
+    if (el["btn-comprobar-aprobacion-docente"]) el["btn-comprobar-aprobacion-docente"].disabled = ocupado;
+    if (el["btn-reenviar-solicitud-docente"]) el["btn-reenviar-solicitud-docente"].disabled = ocupado;
+  }
+
+  function formatearFechaSolicitud(valor) {
+    if (!valor) return "";
+    const fecha = new Date(valor);
+    if (Number.isNaN(fecha.getTime())) return "";
+    try {
+      return fecha.toLocaleString("es", {
+        dateStyle: "medium",
+        timeStyle: "short"
+      });
+    } catch (_) {
+      return "";
+    }
+  }
+
+  function aplicarRespuestaEstadoDocente(datos) {
+    if (!datos || typeof datos !== "object") return false;
+    if (datos.token) {
+      estado.token = datos.token;
+      guardarStorage(CLAVE_TOKEN, estado.token);
+    }
+    if (datos.usuario) {
+      estado.usuario = datos.usuario;
+    } else if (datos.estado_docente && estado.usuario) {
+      estado.usuario = { ...estado.usuario, estado_docente: datos.estado_docente };
+    }
+    actualizarCabeceraUsuario();
+    return esDocenteGoogle(estado.usuario);
+  }
+
+  async function comprobarAprobacionDocente({ silencioso = false } = {}) {
+    if (!estado.token) return false;
+    if (!silencioso) {
+      fijarOcupadoPendienteDocente(true);
+      mostrarEstadoSuave(el["profe-estado-pendiente"], "Comprobando el estado de tu solicitud…");
+    }
+
+    try {
+      const datos = await apiFetch("/api/docentes/estado", {
+        method: "POST"
+      });
+      const aprobado = aplicarRespuestaEstadoDocente(datos);
+
+      if (aprobado) {
+        mostrarEstadoSuave(el["profe-estado-pendiente"], "");
+        mostrarAvisoAlegre("¡Tu acceso docente fue aprobado! Ya puedes crear guías.", 4500);
+        anunciar("Tu acceso docente fue aprobado.");
+        if (el["modal-profe"] && el["modal-profe"].open && el["guia-idea-docente"]) {
+          el["guia-idea-docente"].focus({ preventScroll: true });
+        }
+        if (esDocenteAdmin()) {
+          cargarSolicitudesDocentesAdmin();
+        }
+        return true;
+      }
+
+      if (!silencioso) {
+        const estadoDoc = estadoDocenteActual(estado.usuario) || String((datos && datos.estado_docente) || "").toLowerCase();
+        if (estadoDoc === "rechazado") {
+          mostrarEstadoSuave(
+            el["profe-estado-pendiente"],
+            "Tu solicitud aún figura como no aprobada. Puedes agregar una nota y reenviarla si eres docente.",
+            true
+          );
+        } else if (estadoDoc === "pendiente") {
+          mostrarEstadoSuave(
+            el["profe-estado-pendiente"],
+            "Tu solicitud sigue en revisión por el creador de Apolo Educativo. Vuelve a comprobar en unos minutos."
+          );
+        } else {
+          mostrarEstadoSuave(
+            el["profe-estado-pendiente"],
+            "Aún no hay una solicitud docente registrada. Agrega tu nota opcional y toca «Enviar nota / Reenviar solicitud»."
+          );
+        }
+      }
+      return false;
+    } catch (error) {
+      if (!silencioso) {
+        mostrarEstadoSuave(
+          el["profe-estado-pendiente"],
+          (error && error.message) || "No pude comprobar el estado ahora. Intenta otra vez.",
+          true
+        );
+      }
+      return false;
+    } finally {
+      if (!silencioso) {
+        fijarOcupadoPendienteDocente(false);
+      }
+    }
+  }
+
+  async function enviarOReenviarSolicitudDocente() {
+    if (!estado.token) return;
+    const nota = el["profe-nota-solicitud"]
+      ? el["profe-nota-solicitud"].value.trim().slice(0, 240)
+      : "";
+
+    fijarOcupadoPendienteDocente(true);
+    mostrarEstadoSuave(el["profe-estado-pendiente"], "Enviando tu solicitud al creador de Apolo Educativo…");
+
+    try {
+      const datos = await apiFetch("/api/docentes/solicitar", {
+        method: "POST",
+        body: JSON.stringify({ nota })
+      });
+      const aprobado = aplicarRespuestaEstadoDocente(datos);
+
+      if (aprobado) {
+        mostrarEstadoSuave(el["profe-estado-pendiente"], "");
+        mostrarAvisoAlegre("¡Tu acceso docente fue aprobado! Ya puedes crear guías.", 4500);
+        anunciar("Tu acceso docente fue aprobado.");
+        if (esDocenteAdmin()) {
+          cargarSolicitudesDocentesAdmin();
+        }
+        return;
+      }
+
+      const mensaje = nota
+        ? "Tu nota y solicitud fueron enviadas al creador de Apolo Educativo. Te avisaremos en cuanto sea revisada."
+        : "Solicitud enviada al creador de Apolo Educativo para su revisión.";
+      mostrarEstadoSuave(el["profe-estado-pendiente"], mensaje);
+      anunciar(mensaje);
+    } catch (error) {
+      mostrarEstadoSuave(
+        el["profe-estado-pendiente"],
+        (error && error.message) || "No pude enviar tu solicitud en este momento. Intenta otra vez.",
+        true
+      );
+      anunciar((error && error.message) || "No pude enviar tu solicitud.", true);
+    } finally {
+      fijarOcupadoPendienteDocente(false);
+    }
+  }
+
+  function renderizarSolicitudesAdmin(solicitudes) {
+    const lista = el["lista-solicitudes-docentes"];
+    if (!lista) return;
+    limpiarHijos(lista);
+
+    if (!Array.isArray(solicitudes) || solicitudes.length === 0) {
+      const vacio = document.createElement("li");
+      vacio.className = "solicitud-docente-vacio";
+      vacio.textContent = "No hay solicitudes de acceso docente por ahora.";
+      lista.appendChild(vacio);
+      return;
+    }
+
+    solicitudes.forEach((sol) => {
+      const estadoSol = String(sol.estado || "pendiente").trim().toLowerCase();
+      const item = document.createElement("li");
+      item.className = "item-solicitud-docente";
+
+      const cab = document.createElement("div");
+      cab.className = "solicitud-docente-cabecera";
+
+      const info = document.createElement("div");
+      info.className = "solicitud-docente-info";
+
+      const nombre = document.createElement("p");
+      nombre.className = "solicitud-docente-nombre";
+      nombre.textContent = String(sol.nombre || sol.email || "Docente solicitante").trim();
+
+      const email = document.createElement("p");
+      email.className = "solicitud-docente-email";
+      email.textContent = String(sol.email || "").trim();
+
+      info.appendChild(nombre);
+      if (email.textContent) {
+        info.appendChild(email);
+      }
+
+      const insignia = document.createElement("span");
+      insignia.className = "insignia-estado-docente";
+      if (estadoSol === "aprobado") {
+        insignia.classList.add("es-aprobado");
+        insignia.textContent = "✅ Aprobado";
+      } else if (estadoSol === "rechazado") {
+        insignia.classList.add("es-rechazado");
+        insignia.textContent = "❌ Rechazado";
+      } else {
+        insignia.classList.add("es-pendiente");
+        insignia.textContent = "⏳ Pendiente";
+      }
+
+      cab.appendChild(info);
+      cab.appendChild(insignia);
+      item.appendChild(cab);
+
+      const notaTexto = String(sol.nota || "").trim();
+      if (notaTexto) {
+        const nota = document.createElement("p");
+        nota.className = "solicitud-docente-nota";
+        nota.textContent = `Nota: ${notaTexto}`;
+        item.appendChild(nota);
+      }
+
+      const fechaTexto = formatearFechaSolicitud(sol.actualizado_en || sol.solicitado_en);
+      if (fechaTexto) {
+        const fecha = document.createElement("p");
+        fecha.className = "solicitud-docente-fecha";
+        fecha.textContent = fechaTexto;
+        item.appendChild(fecha);
+      }
+
+      const acciones = document.createElement("div");
+      acciones.className = "acciones-solicitud-docente";
+
+      const btnAceptar = document.createElement("button");
+      btnAceptar.type = "button";
+      btnAceptar.className = "btn-admin-decision btn-admin-aprobar";
+      btnAceptar.textContent = "✅ Aceptar";
+      btnAceptar.disabled = estadoSol === "aprobado";
+
+      const btnRechazar = document.createElement("button");
+      btnRechazar.type = "button";
+      btnRechazar.className = "btn-admin-decision btn-admin-rechazar";
+      btnRechazar.textContent = "❌ Rechazar";
+      btnRechazar.disabled = estadoSol === "rechazado";
+
+      btnAceptar.addEventListener("click", () => {
+        decidirSolicitudDocenteAdmin(sol, "aprobado", [btnAceptar, btnRechazar]);
+      });
+      btnRechazar.addEventListener("click", () => {
+        decidirSolicitudDocenteAdmin(sol, "rechazado", [btnAceptar, btnRechazar]);
+      });
+
+      acciones.appendChild(btnAceptar);
+      acciones.appendChild(btnRechazar);
+      item.appendChild(acciones);
+
+      lista.appendChild(item);
+    });
+  }
+
+  async function cargarSolicitudesDocentesAdmin({ silencioso = false } = {}) {
+    if (!esDocenteAdmin()) return;
+    if (el["btn-recargar-solicitudes-admin"]) {
+      el["btn-recargar-solicitudes-admin"].disabled = true;
+    }
+    if (!silencioso) {
+      mostrarEstadoSuave(el["admin-estado-solicitudes"], "Cargando solicitudes de docentes…");
+    }
+
+    try {
+      const firebaseIdToken = await obtenerFirebaseIdTokenDocente({ silencioso: true });
+      const headers = firebaseIdToken ? { "X-Firebase-Id-Token": firebaseIdToken } : {};
+      const datos = await apiFetch("/api/docentes/solicitudes", { headers });
+      const solicitudes = (datos && Array.isArray(datos.solicitudes)) ? datos.solicitudes : [];
+      renderizarSolicitudesAdmin(solicitudes);
+      if (!silencioso) {
+        mostrarEstadoSuave(el["admin-estado-solicitudes"], "");
+      }
+    } catch (error) {
+      if (!silencioso) {
+        mostrarEstadoSuave(
+          el["admin-estado-solicitudes"],
+          (error && error.message) || "No pude cargar las solicitudes en este momento.",
+          true
+        );
+      }
+    } finally {
+      if (el["btn-recargar-solicitudes-admin"]) {
+        el["btn-recargar-solicitudes-admin"].disabled = false;
+      }
+    }
+  }
+
+  async function decidirSolicitudDocenteAdmin(solicitud, decision, botonesItem = []) {
+    if (!esDocenteAdmin() || !solicitud) return;
+    const accionLabel = decision === "aprobado" ? "Aprobando" : "Rechazando";
+    botonesItem.forEach((btn) => { if (btn) btn.disabled = true; });
+    mostrarEstadoSuave(
+      el["admin-estado-solicitudes"],
+      `${accionLabel} solicitud de ${solicitud.nombre || solicitud.email || "docente"}…`
+    );
+
+    try {
+      const firebaseIdToken = await obtenerFirebaseIdTokenDocente({ silencioso: true });
+      const headers = firebaseIdToken ? { "X-Firebase-Id-Token": firebaseIdToken } : {};
+      await apiFetch("/api/docentes/admin/decidir", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          uid: solicitud.uid || "",
+          email: solicitud.email || "",
+          nombre: solicitud.nombre || "",
+          decision
+        })
+      });
+
+      const okMsg = decision === "aprobado"
+        ? `Solicitud aprobada: ${solicitud.email || solicitud.nombre || "docente"}.`
+        : `Solicitud rechazada: ${solicitud.email || solicitud.nombre || "docente"}.`;
+      mostrarEstadoSuave(el["admin-estado-solicitudes"], okMsg);
+      anunciar(okMsg);
+      await cargarSolicitudesDocentesAdmin({ silencioso: true });
+    } catch (error) {
+      mostrarEstadoSuave(
+        el["admin-estado-solicitudes"],
+        (error && error.message) || "No se pudo actualizar la solicitud.",
+        true
+      );
+      anunciar((error && error.message) || "No se pudo actualizar la solicitud.", true);
+      const estadoSol = String(solicitud.estado || "pendiente").toLowerCase();
+      if (botonesItem[0]) botonesItem[0].disabled = estadoSol === "aprobado";
+      if (botonesItem[1]) botonesItem[1].disabled = estadoSol === "rechazado";
+    }
+  }
+
   async function cerrarSesion() {
     detenerAudioApolo();
     detenerModoConversacionVoz("");
@@ -2783,7 +3186,11 @@
 
     mostrarEstadoSuave(el["estado-bienvenida"], "");
     mostrarEstadoSuave(el["profe-estado-auth"], "");
+    mostrarEstadoSuave(el["profe-estado-pendiente"], "");
     mostrarEstadoSuave(el["profe-estado-crear"], "");
+    mostrarEstadoSuave(el["admin-estado-solicitudes"], "");
+    if (el["profe-nota-solicitud"]) el["profe-nota-solicitud"].value = "";
+    if (el["lista-solicitudes-docentes"]) limpiarHijos(el["lista-solicitudes-docentes"]);
 
     el["vista-estudio"].hidden = true;
     el["vista-bienvenida"].hidden = false;
@@ -2796,10 +3203,24 @@
   function abrirModalProfe() {
     detenerModoConversacionVoz("");
     mostrarEstadoSuave(el["profe-estado-auth"], "");
+    mostrarEstadoSuave(el["profe-estado-pendiente"], "");
     mostrarEstadoSuave(el["profe-estado-crear"], "");
+    mostrarEstadoSuave(el["admin-estado-solicitudes"], "");
     actualizarPanelSesionProfe();
     if (!el["modal-profe"].open) {
       el["modal-profe"].showModal();
+    }
+
+    if (
+      estado.token
+      && estado.usuario
+      && estado.usuario.metodo_auth === "firebase_oauth2"
+      && !esDocenteGoogle(estado.usuario)
+      && estadoDocenteActual(estado.usuario) === "pendiente"
+    ) {
+      comprobarAprobacionDocente({ silencioso: true });
+    } else if (esDocenteAdmin()) {
+      cargarSolicitudesDocentesAdmin();
     }
   }
 
@@ -3149,6 +3570,14 @@
     });
     escuchar(el["btn-cerrar-sesion"], "click", cerrarSesion);
     escuchar(el["btn-cerrar-sesion-estudiante"], "click", cerrarSesion);
+    escuchar(el["btn-cerrar-sesion-pendiente"], "click", cerrarSesion);
+    escuchar(el["btn-comprobar-aprobacion-docente"], "click", () => {
+      comprobarAprobacionDocente({ silencioso: false });
+    });
+    escuchar(el["btn-reenviar-solicitud-docente"], "click", enviarOReenviarSolicitudDocente);
+    escuchar(el["btn-recargar-solicitudes-admin"], "click", () => {
+      cargarSolicitudesDocentesAdmin({ silencioso: false });
+    });
 
     escuchar(el["btn-previsualizar-guia"], "click", manejarPrevisualizarGuia);
     escuchar(el["btn-limpiar-previa"], "click", () => {

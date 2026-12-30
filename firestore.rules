@@ -27,11 +27,13 @@ rules_version = '2';
 //    Access:
 //      - get, list: Public read-only (true) for shareable ?guia=<id> links and
 //        public educational catalog (contains zero PII)
-//      - create: Strictly Google OAuth 2.0 teachers ('google.com') with
-//        creada_por == request.auth.uid
-//      - update, delete: Strictly the original Google OAuth 2.0 creator
-//        (isGoogleAuth() && resource.data.creada_por == request.auth.uid;
-//        id, creada_por, and creada_en are immutable on update)
+//      - create: Strictly approved Google OAuth 2.0 teachers (isApprovedDocente())
+//        with creada_por == request.auth.uid
+//      - update: Strictly approved Google OAuth 2.0 teachers owning the guide
+//        (isApprovedDocente() && resource.data.creada_por == request.auth.uid;
+//        id and creada_por are immutable on update)
+//      - delete: Original approved teacher owner or platform admin creator
+//        ((isApprovedDocente() && resource.data.creada_por == request.auth.uid) || isAdminCreator())
 //    Allowed Fields (strict hasOnly):
 //      - id: string (required, immutable, must equal {guiaId}, 1..120 chars)
 //      - titulo: string (required, 2..120 chars)
@@ -41,13 +43,33 @@ rules_version = '2';
 //      - nivel_neuro: string | list | null (optional, <= 120 chars or <= 10 tags)
 //      - descripcion_corta: string (optional, 0..300 chars)
 //      - pasos: list (required, 3..5 items; each item string 1..600 chars or
-//               map <= 10 keys from ['numero', 'consigna', 'pista', 'reto_visual',
-//               'opciones_rapidas'] with consigna 1..600 chars)
+//               map with keys from ['numero', 'consigna', 'pista', 'reto_visual',
+//               'opciones_rapidas'] and required consigna 1..600 chars)
 //      - creada_por: string (required, immutable, must equal request.auth.uid on create)
-//      - creada_en: timestamp | string | number (optional, immutable once set, string <= 64 chars)
-//      - enlace_compartir: string | map | null (optional, safe http/https/?guia= URL or social share map)
+//      - creada_en: timestamp | string | number (optional, string <= 64 chars)
+//      - enlace_compartir: map | null (optional, keys from ['url_directa',
+//               'whatsapp', 'telegram', 'texto_invitacion'])
 //
-// 3. Collection: apolo_educativo_mochilas
+// 3. Collection: apolo_educativo_docentes
+//    Document ID: {docUid} (teacher Firebase Auth UID, 2..128 chars)
+//    Access:
+//      - get: Lookup by exact {docUid} (2..128 chars) for status/certificate verification
+//      - list: Strictly platform admin creator (isAdminCreator(), medina.enma1234@gmail.com)
+//        to block enumeration of teacher emails
+//      - create, update: Authenticated users when payload passes isValidDocenteSolicitud
+//      - delete: Strictly platform admin creator (isAdminCreator())
+//    Allowed Fields (strict hasOnly):
+//      - uid: string (required, must equal {docUid}, 2..128 chars)
+//      - email: string (required, 3..160 chars)
+//      - nombre: string (required, 1..100 chars)
+//      - estado: string (required, enum: ['pendiente', 'aprobado', 'rechazado'])
+//      - certificado_servidor: string (required, 40..4096 chars) - server-signed certificate
+//      - nota: string (optional, 0..400 chars)
+//      - decidido_por: string (optional, 0..160 chars)
+//      - solicitado_en: timestamp | string | number (optional, string <= 64 chars)
+//      - actualizado_en: timestamp | string | number (optional, string <= 64 chars)
+//
+// 4. Collection: apolo_educativo_mochilas
 //    Document ID: {codigo} (short code matching ^AP-[A-Z2-9]{4,8}$)
 //    Access:
 //      - get: Allowed only when {codigo} matches ^AP-[A-Z2-9]{4,8}$ (for cross-device restore)
@@ -60,7 +82,7 @@ rules_version = '2';
 //      - pase: string (required, 20..4096 chars) - server-signed HS256 JWT token
 //      - creado_en: timestamp | string | number (optional, string <= 64 chars)
 //
-// 4. Collection: apolo_educativo_ratelimit
+// 5. Collection: apolo_educativo_ratelimit
 //    Document ID: {bucketId}
 //    Access: Completely denied to client SDKs (Admin SDK / Service Account only).
 //
@@ -88,6 +110,21 @@ service cloud.firestore {
              request.auth.token.firebase.sign_in_provider == 'google.com';
     }
 
+    function isAdminCreator() {
+      return isGoogleAuth() &&
+             'email' in request.auth.token &&
+             'email_verified' in request.auth.token &&
+             request.auth.token.email_verified == true &&
+             request.auth.token.email == 'medina.enma1234@gmail.com';
+    }
+
+    function isApprovedDocente() {
+      return isAdminCreator() ||
+             (isGoogleAuth() &&
+              exists(/databases/$(database)/documents/apolo_educativo_docentes/$(request.auth.uid)) &&
+              get(/databases/$(database)/documents/apolo_educativo_docentes/$(request.auth.uid)).data.estado == 'aprobado');
+    }
+
     function hasRequiredFields(data, fields) {
       return data.keys().hasAll(fields);
     }
@@ -107,27 +144,14 @@ service cloud.firestore {
              codigo.matches("^AP-[A-Z2-9]{4,8}$");
     }
 
-    function isValidShareLink(urlStr) {
-      return urlStr is string &&
-             urlStr.size() <= 1024 &&
-             (urlStr == '' ||
-              urlStr.matches("^https://.*") ||
-              urlStr.matches("^http://.*") ||
-              urlStr.matches("^/\\?.*") ||
-              urlStr.matches("^\\?.*"));
-    }
-
     function isValidEnlaceCompartir(enlace) {
       return enlace == null ||
-             isValidShareLink(enlace) ||
              (enlace is map &&
               enlace.keys().hasOnly(['url_directa', 'whatsapp', 'telegram', 'texto_invitacion']) &&
-              (!('url_directa' in enlace) || isValidShareLink(enlace.url_directa)) &&
-              (!('whatsapp' in enlace) || isValidShareLink(enlace.whatsapp)) &&
-              (!('telegram' in enlace) || isValidShareLink(enlace.telegram)) &&
-              (!('texto_invitacion' in enlace) || (
-                enlace.texto_invitacion is string && enlace.texto_invitacion.size() <= 600
-              )));
+              (!('url_directa' in enlace) || (enlace.url_directa is string && enlace.url_directa.size() <= 1024)) &&
+              (!('whatsapp' in enlace) || (enlace.whatsapp is string && enlace.whatsapp.size() <= 1600)) &&
+              (!('telegram' in enlace) || (enlace.telegram is string && enlace.telegram.size() <= 1600)) &&
+              (!('texto_invitacion' in enlace) || (enlace.texto_invitacion is string && enlace.texto_invitacion.size() <= 800)));
     }
 
     function isValidEstadoTutor(estado) {
@@ -150,26 +174,11 @@ service cloud.firestore {
     function isValidPaso(paso) {
       return (paso is string && paso.size() >= 1 && paso.size() <= 600) ||
              (paso is map &&
-              paso.keys().size() >= 1 &&
-              paso.keys().size() <= 10 &&
               paso.keys().hasOnly(['numero', 'consigna', 'pista', 'reto_visual', 'opciones_rapidas']) &&
               'consigna' in paso &&
               paso.consigna is string &&
               paso.consigna.size() >= 1 &&
-              paso.consigna.size() <= 600 &&
-              (!('numero' in paso) || (paso.numero is int && paso.numero >= 1 && paso.numero <= 10)) &&
-              (!('pista' in paso) || (paso.pista is string && paso.pista.size() <= 600)) &&
-              (!('reto_visual' in paso) || (paso.reto_visual is string && paso.reto_visual.size() <= 600)) &&
-              (!('opciones_rapidas' in paso) || (
-                paso.opciones_rapidas is list &&
-                paso.opciones_rapidas.size() <= 10 &&
-                (paso.opciones_rapidas.size() == 0 || (
-                  paso.opciones_rapidas[0] is string &&
-                  paso.opciones_rapidas[0].size() <= 120 &&
-                  paso.opciones_rapidas[paso.opciones_rapidas.size() - 1] is string &&
-                  paso.opciones_rapidas[paso.opciones_rapidas.size() - 1].size() <= 120
-                ))
-              )));
+              paso.consigna.size() <= 600);
     }
 
     // ===============================================================
@@ -271,7 +280,7 @@ service cloud.firestore {
              data.titulo.size() <= 120 &&
              data.ambito is string &&
              data.ambito in allowedAmbitos &&
-             // Steps list (3..5 steps) with full per-element validation
+             // Steps list (3..5 steps) with compact per-element validation
              data.pasos is list &&
              data.pasos.size() >= 3 &&
              data.pasos.size() <= 5 &&
@@ -298,6 +307,49 @@ service cloud.firestore {
              )) &&
              (!('creada_en' in data) || isValidTimestampOrIso(data.creada_en)) &&
              (!('enlace_compartir' in data) || isValidEnlaceCompartir(data.enlace_compartir));
+    }
+
+    function isValidDocenteSolicitud(data, docUid) {
+      let allowedFields = [
+        'uid',
+        'email',
+        'nombre',
+        'estado',
+        'certificado_servidor',
+        'nota',
+        'solicitado_en',
+        'actualizado_en',
+        'decidido_por'
+      ];
+      let requiredFields = [
+        'uid',
+        'email',
+        'nombre',
+        'estado',
+        'certificado_servidor'
+      ];
+
+      return hasOnlyAllowedFields(data, allowedFields) &&
+             hasRequiredFields(data, requiredFields) &&
+             data.uid is string &&
+             data.uid == docUid &&
+             data.uid.size() >= 2 &&
+             data.uid.size() <= 128 &&
+             data.email is string &&
+             data.email.size() >= 3 &&
+             data.email.size() <= 160 &&
+             data.nombre is string &&
+             data.nombre.size() >= 1 &&
+             data.nombre.size() <= 100 &&
+             data.estado is string &&
+             data.estado in ['pendiente', 'aprobado', 'rechazado'] &&
+             data.certificado_servidor is string &&
+             data.certificado_servidor.size() >= 40 &&
+             data.certificado_servidor.size() <= 4096 &&
+             (!('nota' in data) || (data.nota is string && data.nota.size() <= 400)) &&
+             (!('decidido_por' in data) || (data.decidido_por is string && data.decidido_por.size() <= 160)) &&
+             (!('solicitado_en' in data) || isValidTimestampOrIso(data.solicitado_en)) &&
+             (!('actualizado_en' in data) || isValidTimestampOrIso(data.actualizado_en));
     }
 
     function isValidMochila(data, codigo) {
@@ -334,23 +386,28 @@ service cloud.firestore {
     // 2. Publicly Shareable Educational Guides (?guia=<id> & GET /api/guias)
     match /apolo_educativo_guias/{guiaId} {
       allow get, list: if true;
-      allow create: if isGoogleAuth() &&
+      allow create: if isApprovedDocente() &&
                        request.resource.data.creada_por == request.auth.uid &&
                        isValidGuia(request.resource.data, guiaId);
-      allow update: if isGoogleAuth() &&
+      allow update: if isApprovedDocente() &&
                        resource.data.creada_por == request.auth.uid &&
                        request.resource.data.creada_por == resource.data.creada_por &&
                        request.resource.data.id == resource.data.id &&
-                       (!('creada_en' in resource.data) || (
-                         'creada_en' in request.resource.data &&
-                         request.resource.data.creada_en == resource.data.creada_en
-                       )) &&
                        isValidGuia(request.resource.data, guiaId);
-      allow delete: if isGoogleAuth() &&
-                       resource.data.creada_por == request.auth.uid;
+      allow delete: if (isApprovedDocente() && resource.data.creada_por == request.auth.uid) ||
+                       isAdminCreator();
     }
 
-    // 3. Cross-Device Student Backpack Short Codes (AP-XXXX -> HS256 JWT pase)
+    // 3. Teacher Approval Registry (server-certified requests & admin decisions)
+    match /apolo_educativo_docentes/{docUid} {
+      allow get: if docUid.size() >= 2 && docUid.size() <= 128;
+      allow list: if isAdminCreator();
+      allow create, update: if isAuthenticated() &&
+                               isValidDocenteSolicitud(request.resource.data, docUid);
+      allow delete: if isAdminCreator();
+    }
+
+    // 4. Cross-Device Student Backpack Short Codes (AP-XXXX -> HS256 JWT pase)
     match /apolo_educativo_mochilas/{codigo} {
       allow get: if codigo.matches("^AP-[A-Z2-9]{4,8}$");
       allow list: if false;
@@ -360,12 +417,12 @@ service cloud.firestore {
       allow delete: if false;
     }
 
-    // 4. Server-Managed Rate-Limit Buckets (Admin / Service Account only)
+    // 5. Server-Managed Rate-Limit Buckets (Admin / Service Account only)
     match /apolo_educativo_ratelimit/{bucketId} {
       allow read, write: if false;
     }
 
-    // 5. Default Deny-All Catch-All
+    // 6. Default Deny-All Catch-All
     match /{document=**} {
       allow read, write: if false;
     }

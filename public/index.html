@@ -24,6 +24,7 @@
     } catch (_) {}
   </script>
   <meta name="description" content="Apolo Educativo: tutor visual y por voz, diseñado para mentes neurodivergentes.">
+  <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="default">
   <meta name="apple-mobile-web-app-title" content="Apolo">
@@ -34,7 +35,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Lexend:wght@400;500;600;700&family=Nunito:wght@600;700;800&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/estilos.css?v=20261230v8">
+  <link rel="stylesheet" href="/estilos.css?v=20261230v9">
   <!-- Compatibilidad opcional para Telegram Mini App (carga sin bloquear) -->
   <script src="https://telegram.org/js/telegram-web-app.js" defer></script>
 </head>
@@ -640,7 +641,7 @@
         <div id="profe-aviso-estudiante" class="aviso-estudiante-profe" role="note" hidden></div>
 
         <p id="profe-texto-auth-base" class="texto-ayuda">
-          Para crear y publicar guías educativas con IA es obligatorio verificar tu cuenta docente con Google (OAuth 2.0).
+          Los estudiantes pueden aprender libremente sin registrarse. Para crear tareas y guías educativas como profesor, verificamos tu cuenta con Google (OAuth 2.0) y el creador de Apolo Educativo aprueba el acceso docente.
         </p>
 
         <div id="profe-estado-auth" class="estado-suave" role="status" aria-live="polite"></div>
@@ -657,6 +658,45 @@
 
         <button type="button" id="btn-cerrar-sesion-estudiante" class="btn-texto-accion btn-cerrar-sesion-sec" hidden>
           Cerrar sesión actual
+        </button>
+      </div>
+
+      <!-- Paso 1B: Solicitud docente enviada / pendiente o no aprobada (Google OAuth verificado sin rol docente aún) -->
+      <div id="profe-paso-pendiente" class="profe-bloque tarjeta-pendiente-docente" hidden>
+        <div class="pendiente-docente-cabecera">
+          <span id="profe-insignia-estado" class="insignia-estado-docente es-pendiente">⏳ Solicitud enviada · Pendiente de aprobación</span>
+          <p id="profe-pendiente-correo" class="pendiente-docente-correo"></p>
+        </div>
+
+        <h2 id="profe-pendiente-titulo" class="pendiente-docente-titulo">Tu acceso docente está en revisión</h2>
+        <p id="profe-pendiente-descripcion" class="pendiente-docente-texto">
+          Enviamos tu solicitud al creador de Apolo Educativo para confirmar que eres docente. Mientras esperas la aprobación, puedes seguir usando Apolo normalmente como estudiante.
+        </p>
+
+        <div class="campo-grupo">
+          <label for="profe-nota-solicitud" class="etiqueta-campo">Nota opcional para el creador</label>
+          <textarea
+            id="profe-nota-solicitud"
+            class="campo-texto campo-textarea campo-nota-docente"
+            rows="2"
+            maxlength="240"
+            placeholder="Opcional: indica tu escuela, grado o materia (ej. Profe de 4.º grado)"
+          ></textarea>
+        </div>
+
+        <div id="profe-estado-pendiente" class="estado-suave" role="status" aria-live="polite"></div>
+
+        <div class="pendiente-docente-acciones">
+          <button type="button" id="btn-comprobar-aprobacion-docente" class="btn-primario btn-tactil">
+            🔄 Comprobar si ya fui aprobado
+          </button>
+          <button type="button" id="btn-reenviar-solicitud-docente" class="btn-secundario btn-tactil">
+            📨 Enviar nota / Reenviar solicitud
+          </button>
+        </div>
+
+        <button type="button" id="btn-cerrar-sesion-pendiente" class="btn-texto-accion btn-cerrar-sesion-sec">
+          Cerrar sesión
         </button>
       </div>
 
@@ -747,9 +787,21 @@
           <ol id="previa-lista-pasos" class="previa-lista-pasos"></ol>
         </section>
       </form>
+
+      <!-- Paso 3 (exclusivo del creador/admin): Aprobación en 1 clic de solicitudes docentes -->
+      <section id="profe-panel-admin" class="panel-admin-docentes" aria-labelledby="titulo-admin-solicitudes" hidden>
+        <div class="admin-docentes-cabecera">
+          <h2 id="titulo-admin-solicitudes" class="admin-docentes-titulo">🛡️ Solicitudes de acceso docente</h2>
+          <button type="button" id="btn-recargar-solicitudes-admin" class="btn-secundario btn-admin-actualizar">
+            Actualizar lista
+          </button>
+        </div>
+        <div id="admin-estado-solicitudes" class="estado-suave" role="status" aria-live="polite"></div>
+        <ul id="lista-solicitudes-docentes" class="lista-solicitudes-admin"></ul>
+      </section>
     </div>
   </dialog>
 
-  <script src="/app.js?v=20261230v8" defer></script>
+  <script src="/app.js?v=20261230v9" defer></script>
 </body>
 </html>

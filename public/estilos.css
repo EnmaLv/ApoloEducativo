@@ -2526,7 +2526,264 @@ dialog::backdrop {
 
 .btn-cerrar-sesion-sec {
   align-self: center;
+  min-block-size: 2.75rem;
   color: var(--texto-suave);
+}
+
+/* Tarjeta de estado docente pendiente / rechazado */
+.tarjeta-pendiente-docente {
+  padding: 1.15rem 1.1rem;
+  border-radius: 1rem;
+  background-color: var(--fondo);
+  border: 1.5px solid var(--borde);
+  gap: 0.75rem;
+}
+
+.pendiente-docente-cabecera {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.45rem 0.75rem;
+}
+
+.insignia-estado-docente {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  padding: 0.25rem 0.75rem;
+  border-radius: var(--radio-pildora);
+  font-size: 0.82rem;
+  font-weight: 800;
+  line-height: 1.35;
+  border: 1.5px solid var(--borde-control);
+  background-color: var(--superficie-suave);
+  color: var(--texto);
+}
+
+.insignia-estado-docente.es-pendiente {
+  background-color: var(--estrella-fondo);
+  border-color: var(--estrella-borde);
+  color: var(--estrella-texto);
+}
+
+.insignia-estado-docente.es-rechazado {
+  background-color: var(--peligro-fondo);
+  border-color: var(--peligro-borde);
+  color: var(--peligro-texto);
+}
+
+.insignia-estado-docente.es-aprobado {
+  background-color: var(--exito-suave);
+  border-color: var(--exito-suave-borde);
+  color: var(--exito-suave-texto);
+}
+
+.pendiente-docente-correo {
+  margin: 0;
+  font-size: 0.86rem;
+  font-weight: 600;
+  color: var(--texto-suave);
+  overflow-wrap: anywhere;
+}
+
+.pendiente-docente-titulo {
+  margin: 0;
+  font-size: 1.15rem;
+  font-weight: 800;
+  color: var(--texto);
+  line-height: 1.3;
+}
+
+.pendiente-docente-texto {
+  margin: 0;
+  font-size: 0.94rem;
+  color: var(--texto-suave);
+  line-height: 1.55;
+}
+
+.campo-nota-docente {
+  min-block-size: 4.5rem;
+  resize: vertical;
+  line-height: 1.45;
+}
+
+.pendiente-docente-acciones {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.65rem;
+  align-items: stretch;
+}
+
+.pendiente-docente-acciones .btn-primario,
+.pendiente-docente-acciones .btn-secundario {
+  min-block-size: 3rem;
+  font-size: 0.94rem;
+  padding: 0.6rem 0.95rem;
+  text-align: center;
+}
+
+/* Panel de administración (creador) para aprobar/rechazar docentes */
+.panel-admin-docentes {
+  margin-block-start: 0.35rem;
+  padding: 1rem;
+  border-radius: 1rem;
+  background-color: var(--fondo);
+  border: 1.5px solid var(--primario-suave-borde);
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+
+.admin-docentes-cabecera {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem 0.75rem;
+}
+
+.admin-docentes-titulo {
+  margin: 0;
+  font-size: 1.08rem;
+  font-weight: 800;
+  color: var(--primario-suave-texto);
+}
+
+.btn-admin-actualizar {
+  min-block-size: 2.75rem;
+  padding: 0.45rem 0.9rem;
+  font-size: 0.88rem;
+}
+
+.lista-solicitudes-admin {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+}
+
+.item-solicitud-docente {
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+  padding: 0.85rem 0.95rem;
+  border-radius: 0.9rem;
+  background-color: var(--superficie);
+  border: 1px solid var(--borde);
+}
+
+.solicitud-docente-cabecera {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 0.4rem 0.75rem;
+}
+
+.solicitud-docente-info {
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+  min-inline-size: 0;
+  flex: 1 1 12rem;
+}
+
+.solicitud-docente-nombre {
+  margin: 0;
+  font-size: 0.98rem;
+  font-weight: 800;
+  color: var(--texto);
+  overflow-wrap: anywhere;
+}
+
+.solicitud-docente-email {
+  margin: 0;
+  font-size: 0.86rem;
+  font-weight: 600;
+  color: var(--texto-suave);
+  overflow-wrap: anywhere;
+}
+
+.solicitud-docente-nota {
+  margin: 0;
+  padding: 0.5rem 0.75rem;
+  border-radius: 0.65rem;
+  background-color: var(--superficie-suave);
+  border-inline-start: 3px solid var(--primario-suave-borde);
+  font-size: 0.88rem;
+  color: var(--texto);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.solicitud-docente-fecha {
+  margin: 0;
+  font-size: 0.8rem;
+  color: var(--texto-suave);
+}
+
+.acciones-solicitud-docente {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.55rem;
+}
+
+.btn-admin-decision {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.35rem;
+  flex: 1 1 8.5rem;
+  min-block-size: 2.75rem;
+  padding: 0.45rem 0.9rem;
+  border-radius: 0.8rem;
+  border: 1.5px solid var(--borde-control);
+  font-family: var(--fuente-titulo);
+  font-size: 0.92rem;
+  font-weight: 800;
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.btn-admin-aprobar {
+  background-color: var(--exito-suave);
+  border-color: var(--exito-suave-borde);
+  color: var(--exito-suave-texto);
+}
+
+.btn-admin-aprobar:hover:not(:disabled) {
+  background-color: var(--exito);
+  border-color: var(--exito);
+  color: var(--exito-texto);
+}
+
+.btn-admin-rechazar {
+  background-color: var(--peligro-fondo);
+  border-color: var(--peligro-borde);
+  color: var(--peligro-texto);
+}
+
+.btn-admin-rechazar:hover:not(:disabled) {
+  background-color: var(--peligro-borde);
+  border-color: var(--peligro-borde);
+  color: #FFFFFF;
+}
+
+:root[data-tema="oscuro"] .btn-admin-rechazar:hover:not(:disabled) {
+  color: #1F0A0C;
+}
+
+.solicitud-docente-vacio {
+  padding: 0.85rem 1rem;
+  border-radius: 0.85rem;
+  background-color: var(--superficie);
+  border: 1px dashed var(--borde-control);
+  color: var(--texto-suave);
+  font-size: 0.9rem;
+  text-align: center;
 }
 
 .fila-ambito-titulo {
@@ -2756,6 +3013,11 @@ dialog::backdrop {
   .btn-control,
   .progreso-segmento,
   .aviso-estudiante-profe,
+  .tarjeta-pendiente-docente,
+  .insignia-estado-docente,
+  .panel-admin-docentes,
+  .item-solicitud-docente,
+  .btn-admin-decision,
   .vista-previa-guia,
   .previa-paso-card,
   .previa-reto-visual,
@@ -2829,6 +3091,7 @@ dialog::backdrop {
   .fila-dos-columnas,
   .fila-ambito-titulo,
   .acciones-creador-ia,
+  .pendiente-docente-acciones,
   .previa-meta-grid {
     grid-template-columns: 1fr;
   }
