@@ -57,11 +57,15 @@
       </div>
 
       <div class="cabecera-controles">
-        <!-- Píldora única de estrellas y medallas (visible tras iniciar sesión) -->
+        <!-- Píldora única de estrellas y medallas + Llevar al celular (visible tras iniciar sesión) -->
         <div id="resumen-logros" class="resumen-logros" hidden>
           <button type="button" id="btn-ver-medallas" class="pildora-estrellas" aria-haspopup="dialog" aria-label="0 estrellas conseguidas. Abrir tus estrellas y medallas">
             <span class="estrella-icono" aria-hidden="true">⭐</span>
             <span id="contador-estrellas" class="numero-tabular">0</span>
+          </button>
+          <button type="button" id="btn-abrir-mochila" class="pildora-mochila" aria-haspopup="dialog" aria-label="Llevar mi progreso al celular o a otra PC" title="Llevar mi progreso al celular">
+            <span aria-hidden="true">📱</span>
+            <span class="texto-mochila">Llevar al celular</span>
           </button>
         </div>
 
@@ -137,6 +141,35 @@
       <button type="button" id="btn-entrar-nino" class="btn-primario btn-gigante">
         Empezar a aprender
       </button>
+
+      <details id="bloque-traer-progreso" class="acordeon-traer-progreso">
+        <summary class="resumen-traer-progreso">
+          <span aria-hidden="true">📱</span>
+          <span>¿Vienes de tu PC? Ingresa tu código de progreso</span>
+        </summary>
+        <form id="form-restaurar-mochila" class="form-traer-progreso" novalidate>
+          <label for="input-codigo-mochila" class="etiqueta-campo">Código de mochila</label>
+          <p class="texto-ayuda texto-ayuda-compacto">
+            Escribe el código corto que viste en tu PC (no necesitas ser profesor ni registrarte).
+          </p>
+          <div class="fila-traer-progreso">
+            <input
+              id="input-codigo-mochila"
+              type="text"
+              class="campo-texto campo-codigo-mochila"
+              maxlength="40"
+              placeholder="Ejemplo: AP-7K4M"
+              autocomplete="off"
+              autocapitalize="characters"
+              spellcheck="false"
+            >
+            <button type="submit" id="btn-restaurar-mochila" class="btn-secundario btn-tactil">
+              Recuperar mi progreso
+            </button>
+          </div>
+          <div id="estado-restaurar-mochila" class="estado-suave" role="status" aria-live="polite"></div>
+        </form>
+      </details>
 
       <div class="divisor-oauth" aria-hidden="true">
         <span>Docentes</span>
@@ -263,9 +296,19 @@
 
         <!-- Barra inferior fija/integrada estilo ChatGPT / Gemini -->
         <div class="chat-compositor">
-          <div id="chat-estado-microfono" class="chat-estado-mic" hidden role="status" aria-live="polite">
-            <span class="mic-pulso" aria-hidden="true"></span>
-            <span id="texto-chat-estado-mic">Te escucho… habla con naturalidad</span>
+          <div id="chat-barra-voz" class="chat-barra-voz" hidden>
+            <div id="chat-estado-microfono" class="chat-estado-mic" role="status" aria-live="polite">
+              <span class="mic-pulso" aria-hidden="true"></span>
+              <span id="texto-chat-estado-mic">Te escucho… habla con naturalidad</span>
+            </div>
+            <div class="acciones-voz-en-vivo">
+              <button type="button" id="btn-chat-enviar-voz" class="btn-voz-mini btn-voz-enviar" hidden>
+                Enviar ahora
+              </button>
+              <button type="button" id="btn-chat-cancelar-mic" class="btn-voz-mini btn-voz-cancelar" hidden>
+                ✕ Cancelar micrófono
+              </button>
+            </div>
           </div>
 
           <form id="form-chat" class="chat-form">
@@ -377,17 +420,25 @@
             <div id="contenedor-opciones-rapidas" class="rejilla-opciones-rapidas"></div>
           </div>
 
-          <!-- Botón protagonista de voz con auto-corte al dejar de hablar -->
+          <!-- Botón protagonista de voz con conversación continua manos libres -->
           <div class="zona-microfono">
-            <button type="button" id="btn-hablar" class="btn-microfono" aria-pressed="false" aria-describedby="estado-microfono">
-              <span id="icono-microfono" class="microfono-icono" aria-hidden="true">🎤</span>
-              <span id="texto-microfono" class="microfono-texto">Hablar con Apolo</span>
-              <span class="ondas-voz" aria-hidden="true">
-                <span></span><span></span><span></span>
-              </span>
-            </button>
+            <div class="fila-controles-mic-guia">
+              <button type="button" id="btn-hablar" class="btn-microfono" aria-pressed="false" aria-describedby="estado-microfono">
+                <span id="icono-microfono" class="microfono-icono" aria-hidden="true">🎤</span>
+                <span id="texto-microfono" class="microfono-texto">Hablar con Apolo</span>
+                <span class="ondas-voz" aria-hidden="true">
+                  <span></span><span></span><span></span>
+                </span>
+              </button>
+              <button type="button" id="btn-guia-enviar-voz" class="btn-voz-mini btn-voz-enviar btn-voz-guia" hidden>
+                Enviar ahora
+              </button>
+              <button type="button" id="btn-guia-cancelar-mic" class="btn-voz-mini btn-voz-cancelar btn-voz-guia" hidden>
+                ✕ Cancelar micrófono
+              </button>
+            </div>
             <p id="estado-microfono" class="estado-microfono" role="status" aria-live="polite">
-              Toca el botón verde. Se enviará solo cuando hagas una pausa.
+              Toca el botón verde para conversar manos libres. Al pausar se envía solo.
             </p>
             <p id="texto-transcripcion" class="burbuja-transcripcion" hidden></p>
           </div>
@@ -450,9 +501,89 @@
         </div>
       </div>
       <ul id="lista-medallas" class="lista-medallas"></ul>
-      <form method="dialog" class="modal-acciones">
-        <button type="submit" class="btn-primario btn-tactil" autofocus>Seguir aprendiendo</button>
-      </form>
+      <div class="modal-acciones modal-acciones-separadas">
+        <button type="button" id="btn-medallas-a-mochila" class="btn-secundario btn-tactil">
+          📱 Llevar mi progreso al celular
+        </button>
+        <form method="dialog">
+          <button type="submit" class="btn-primario btn-tactil" autofocus>Seguir aprendiendo</button>
+        </form>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Modal nativo: Mochila de progreso (llevar tu avance al celular sin registrarte) -->
+  <dialog id="modal-mochila" class="modal-mochila" closedby="any" aria-labelledby="titulo-modal-mochila">
+    <div class="modal-interior">
+      <div class="modal-cabecera">
+        <h1 id="titulo-modal-mochila">Lleva tu progreso a tu celular o a otra PC</h1>
+        <form method="dialog">
+          <button type="submit" class="btn-icono-pequeno" aria-label="Cerrar ventana de llevar progreso">✕</button>
+        </form>
+      </div>
+
+      <p id="mochila-resumen" class="mochila-resumen" hidden></p>
+      <div id="mochila-estado" class="estado-suave" role="status" aria-live="polite"></div>
+
+      <div id="mochila-contenido" class="mochila-contenido" hidden>
+        <section class="mochila-paso" aria-labelledby="titulo-codigo-mochila">
+          <h2 id="titulo-codigo-mochila" class="mochila-subtitulo">1. Tu Código de Mochila</h2>
+          <p class="texto-ayuda texto-ayuda-compacto">
+            En tu celular abre Apolo, toca «¿Vienes de tu PC? Ingresa tu código de progreso» y escribe este código.
+          </p>
+          <div class="mochila-codigo-caja">
+            <output id="mochila-codigo" class="codigo-mochila-valor numero-tabular">------</output>
+            <span class="copy">
+              <button type="button" id="btn-copiar-codigo-mochila" class="btn-secundario btn-tactil" command="--copy" commandfor="mochila-codigo">
+                Copiar código
+              </button>
+              <span class="tip-copia" role="status"></span>
+            </span>
+          </div>
+        </section>
+
+        <section class="mochila-paso" aria-labelledby="titulo-enlace-mochila">
+          <h2 id="titulo-enlace-mochila" class="mochila-subtitulo">2. O envíatelo en 1 toque (sin memorizar nada)</h2>
+          <div class="fila-copiar">
+            <label for="input-enlace-mochila" class="visually-hidden">Enlace directo de tu progreso</label>
+            <input id="input-enlace-mochila" type="text" class="campo-texto" readonly>
+            <span class="copy">
+              <button type="button" id="btn-copiar-enlace-mochila" class="btn-secundario btn-tactil" command="--copy" commandfor="input-enlace-mochila">
+                Copiar enlace directo
+              </button>
+              <span class="tip-copia" role="status"></span>
+            </span>
+          </div>
+          <div class="rejilla-compartir">
+            <a id="enlace-mochila-whatsapp" href="#" target="_blank" rel="noopener noreferrer" class="btn-red btn-whatsapp">
+              Enviarme enlace por WhatsApp
+            </a>
+            <a id="enlace-mochila-telegram" href="#" target="_blank" rel="noopener noreferrer" class="btn-red btn-telegram">
+              Enviarme enlace por Telegram
+            </a>
+            <button type="button" id="btn-mochila-compartir-nativo" class="btn-red btn-nativo" hidden>
+              Más opciones
+            </button>
+          </div>
+        </section>
+
+        <section id="mochila-bloque-google" class="mochila-paso mochila-paso-google" aria-labelledby="titulo-google-nino">
+          <h2 id="titulo-google-nino" class="mochila-subtitulo">Opcional: guarda tu progreso en la nube</h2>
+          <p class="texto-ayuda texto-ayuda-compacto">
+            Si vinculas tu cuenta de Google en modo estudiante, entrarás en cualquier dispositivo manteniendo tu rol de estudiante (sin permisos de profesor).
+          </p>
+          <button type="button" id="btn-vincular-google-nino" class="btn-google btn-google-compacto">
+            <svg class="icono-google" width="18" height="18" viewBox="0 0 24 24" aria-hidden="true">
+              <path fill="#4285F4" d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17z"/>
+              <path fill="#34A853" d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.88-3.05c-1.08.72-2.45 1.16-4.05 1.16-3.12 0-5.77-2.11-6.72-4.96H1.29v3.14C3.26 21.3 7.31 24 12 24z"/>
+              <path fill="#FBBC05" d="M5.28 14.24c-.24-.72-.38-1.49-.38-2.24s.14-1.52.38-2.24V6.62H1.29C.47 8.24 0 10.06 0 12s.47 3.76 1.29 5.38l3.99-3.14z"/>
+              <path fill="#EA4335" d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.26 2.7 1.29 6.62l3.99 3.14c.95-2.85 3.6-4.96 6.72-4.96z"/>
+            </svg>
+            <span>Vincular mi progreso con Google (modo estudiante)</span>
+          </button>
+          <div id="mochila-estado-google" class="estado-suave" role="status" aria-live="polite"></div>
+        </section>
+      </div>
     </div>
   </dialog>
 

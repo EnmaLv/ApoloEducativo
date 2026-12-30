@@ -698,17 +698,14 @@ class TutorPedagogico:
             paso_actual = paso_previo
             esperando_confirmacion = True
             categoria_evento = "revisar_intento"
-        elif accion == "confirmar_paso" or (
-            esperando_previo and _es_confirmacion_o_intento(mensaje_limpio)
+        elif not modo_libre and (
+            accion == "confirmar_paso"
+            or (esperando_previo and _es_confirmacion_o_intento(mensaje_limpio))
         ):
             gana_estrella = True
             estrellas_totales = estrellas_actuales + 1
             categoria_evento = "refuerzo_positivo"
-            if modo_libre:
-                paso_actual = paso_previo
-                esperando_confirmacion = True
-                mensaje_logro = "¡Genial, una estrella por tu esfuerzo!"
-            elif paso_previo < total_pasos:
+            if paso_previo < total_pasos:
                 paso_actual = paso_previo + 1
                 esperando_confirmacion = True
                 mensaje_logro = "¡Genial, una estrella por tu esfuerzo!"
@@ -848,6 +845,12 @@ class TutorPedagogico:
         else:
             botones_respaldo = BOTONES_PASO_ESTANDAR
         botones_finales = _normalizar_botones(botones_brutos, botones_respaldo)
+
+        # Garantía absoluta: el chat libre nunca entrega estrellas ni mensajes de logro
+        if modo_libre:
+            gana_estrella = False
+            estrellas_totales = estrellas_actuales
+            logro_sanitizado = ""
 
         # Texto para síntesis de voz limpia y natural (sin párrafos repetitivos)
         texto_hablado_base = mensaje_final

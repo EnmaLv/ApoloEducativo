@@ -18,6 +18,7 @@ from collections import OrderedDict
 import os
 import re
 from typing import Any
+from urllib.parse import parse_qs, urlparse
 
 from fastapi import Body, Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
@@ -42,14 +43,17 @@ from asistente.guias import (
     obtener_guia,
 )
 from asistente.llm import CadenaLLM, ErrorLLM
-from asistente.memoria import MemoriaEducativa, obtener_memoria
+from asistente.memoria import MEDALLAS_POR_ESTRELLAS, MemoriaEducativa, obtener_memoria
 from asistente.registro import registrar
 from asistente.seguridad import (
     ErrorAutenticacion,
     ErrorLimiteTasa,
     IdentidadUsuario,
     autenticar_credencial,
+    emitir_codigo_mochila,
     emitir_jwt_sesion,
+    normalizar_codigo_mochila,
+    verificar_pase_mochila,
     verificar_secreto_webhook_telegram,
     verificar_telegram_init_data,
     verificar_token_firebase,
@@ -82,12 +86,19 @@ class SolicitudOAuth(BaseModel):
     id_token: str | None = None
     telegram_init_data: str | None = None
     nombre: str | None = Field(default=None, max_length=80)
+    rol_solicitado: str | None = Field(default=None, max_length=24)
 
 
 class SolicitudReiniciarProgreso(BaseModel):
     """Petición opcional para reiniciar progreso conservando estrellas."""
 
     guia_id: str | None = None
+
+
+class SolicitudRestaurarMochila(BaseModel):
+    """Código corto (`AP-XXXX`), pase JWT firmado o URL `?pase=...` para restaurar progreso."""
+
+    codigo_o_pase: str = Field(min_length=4, max_length=2048)
 
 
 class SolicitudChat(BaseModel):
@@ -180,6 +191,8 @@ _ETIQUETAS_CAMPOS_VALIDACION: dict[str, str] = {
     "nombre": "el nombre",
     "guia_id": "el identificador de la guía",
     "consigna": "la consigna del paso",
+    "codigo_o_pase": "el código o pase de mochila",
+    "rol_solicitado": "el rol solicitado",
 }
 
 
@@ -506,25 +519,35 @@ def _procesar_turno_chat(
         modo_libre=es_modo_libre,
     )
 
+    if es_modo_libre:
+        respuesta.gana_estrella = False
+        respuesta.mensaje_logro = ""
+        respuesta.estrellas_totales = max(0, int(estado.get("estrellas") or 0))
+
     nueva_medalla: str | None = None
     # Persistir estado, estrellas e historial en una sola operación (jamás guardar payloads bloqueados)
     if not respuesta.bloqueado_seguridad:
+        gana_estrella_efectiva = bool(respuesta.gana_estrella and not es_modo_libre)
         progreso_actualizado, medalla = memoria.registrar_turno_completo(
             usuario.uid,
             cambios_estado={
                 "nombre": usuario.nombre or estado.get("nombre") or "Explorador",
                 "rol": usuario.rol,
                 "guia_activa": estado.get("guia_activa") if es_modo_libre else respuesta.guia_id,
-                "paso_actual": respuesta.paso_actual,
-                "total_pasos": respuesta.total_pasos,
-                "esperando_confirmacion": respuesta.esperando_confirmacion,
+                "paso_actual": estado.get("paso_actual", 0) if es_modo_libre else respuesta.paso_actual,
+                "total_pasos": estado.get("total_pasos", 0) if es_modo_libre else respuesta.total_pasos,
+                "esperando_confirmacion": (
+                    bool(estado.get("esperando_confirmacion", False))
+                    if es_modo_libre
+                    else respuesta.esperando_confirmacion
+                ),
                 "tema_actual": (
                     estado.get("tema_actual") or "Chat libre educativo"
                     if es_modo_libre
                     else ((guia or {}).get("titulo") or estado.get("tema_actual") or "")
                 ),
             },
-            sumar_estrellas=1 if respuesta.gana_estrella else 0,
+            sumar_estrellas=1 if gana_estrella_efectiva else 0,
             mensajes_nuevos=[
                 {
                     "rol": "usuario",
@@ -540,7 +563,7 @@ def _procesar_turno_chat(
                 },
             ],
         )
-        if respuesta.gana_estrella:
+        if gana_estrella_efectiva:
             respuesta.estrellas_totales = int(
                 progreso_actualizado.get("estrellas", respuesta.estrellas_totales)
             )
@@ -646,12 +669,24 @@ def auth_oauth(
     except ErrorAutenticacion as exc:
         raise HTTPException(status_code=exc.codigo_http, detail=exc.mensaje) from exc
 
+    rol_final = identidad.rol
+    rol_solicitado = (datos.rol_solicitado or "").strip().lower() or None
+    if rol_solicitado == "nino":
+        rol_final = "nino"
+    elif rol_solicitado == "docente":
+        # Solo concede rol docente si la credencial verificada ya corresponde a Google OAuth docente
+        rol_final = "docente" if identidad.rol == "docente" else identidad.rol
+
+    nombre_final = identidad.nombre
     if datos.nombre and datos.nombre.strip() and identidad.nombre == "Explorador":
+        nombre_final = datos.nombre.strip()[:80]
+
+    if rol_final != identidad.rol or nombre_final != identidad.nombre:
         identidad = IdentidadUsuario(
             uid=identidad.uid,
-            rol=identidad.rol,
+            rol=rol_final,
             metodo_auth=identidad.metodo_auth,
-            nombre=datos.nombre.strip()[:80],
+            nombre=nombre_final,
             email=identidad.email,
         )
 
@@ -789,6 +824,184 @@ def reiniciar_progreso(
         )
 
     return {"usuario": usuario.a_dict(), "progreso": progreso}
+
+
+def _extraer_codigo_o_pase(entrada: str) -> tuple[str | None, str | None]:
+    """Interpreta una URL `?pase=...`, un código corto `AP-XXXX` o un pase JWT directo."""
+    bruto = (entrada or "").strip()
+    if not bruto:
+        return None, None
+
+    if "pase=" in bruto:
+        if "://" in bruto or bruto.startswith("/"):
+            parsed = urlparse(bruto)
+            qs = parse_qs(parsed.query)
+            valores_pase = qs.get("pase")
+            if valores_pase and valores_pase[0].strip():
+                return None, valores_pase[0].strip()
+        coincidencia = re.search(r"(?:^|[?&])pase=([^&#\s]+)", bruto)
+        if coincidencia and coincidencia.group(1).strip():
+            return None, coincidencia.group(1).strip()
+
+    codigo_norm = normalizar_codigo_mochila(bruto)
+    if codigo_norm:
+        return codigo_norm, None
+
+    return None, bruto
+
+
+@app.post("/api/progreso/mochila")
+def emitir_mochila_progreso(
+    usuario: IdentidadUsuario = Depends(obtener_usuario_actual),
+) -> dict[str, Any]:
+    """Genera un código corto `AP-XXXX` y un pase firmado portátil para llevar el progreso a otro dispositivo."""
+    memoria = _obtener_memoria_activa()
+    estado = memoria.obtener_estado_usuario(usuario.uid)
+    nombre_actual = (usuario.nombre or estado.get("nombre") or "Explorador").strip()[:80] or "Explorador"
+
+    mochila = emitir_codigo_mochila(estado, uid=usuario.uid, nombre=nombre_actual)
+    codigo = mochila["codigo"]
+    pase = mochila["pase_token"]
+
+    memoria.guardar_estado_usuario(
+        f"mochila_{codigo}",
+        {
+            "nombre": nombre_actual,
+            "rol": "mochila",
+            "tema_actual": pase,
+        },
+    )
+
+    public_app_url = (
+        config.PUBLIC_APP_URL
+        or os.getenv("PUBLIC_APP_URL", "")
+        or "https://apolo-educativo.vercel.app"
+    ).strip().rstrip("/")
+    url_mochila = f"{public_app_url}/?pase={pase}"
+
+    return {
+        "codigo": codigo,
+        "pase": pase,
+        "url_mochila": url_mochila,
+        "resumen": {
+            "nombre": nombre_actual,
+            "estrellas": max(0, int(estado.get("estrellas") or 0)),
+            "medallas": list(estado.get("medallas") or []),
+            "guia_activa": estado.get("guia_activa"),
+            "paso_actual": max(0, int(estado.get("paso_actual") or 0)),
+        },
+    }
+
+
+@app.post("/api/progreso/restaurar")
+def restaurar_mochila_progreso(
+    request: Request,
+    response: Response,
+    datos: SolicitudRestaurarMochila,
+) -> dict[str, Any]:
+    """Restaura el progreso de un estudiante en otro dispositivo usando código corto, pase JWT o URL `?pase=...`."""
+    memoria = _obtener_memoria_activa()
+    codigo_norm, pase_token = _extraer_codigo_o_pase(datos.codigo_o_pase)
+
+    if codigo_norm:
+        registro_codigo = memoria.obtener_estado_usuario(f"mochila_{codigo_norm}")
+        pase_guardado = str(registro_codigo.get("tema_actual") or "").strip()
+        if not pase_guardado:
+            raise HTTPException(
+                status_code=404,
+                detail="No encontramos ese código de mochila. Verifica las letras o genera un pase nuevo en tu otro dispositivo.",
+            )
+        pase_token = pase_guardado
+
+    if not pase_token:
+        raise HTTPException(
+            status_code=400,
+            detail="Ingresa un código corto (ej. AP-7K4M), tu pase o el enlace de tu mochila.",
+        )
+
+    try:
+        datos_pase = verificar_pase_mochila(pase_token)
+    except ErrorAutenticacion as exc:
+        raise HTTPException(status_code=exc.codigo_http, detail=exc.mensaje) from exc
+
+    uid_restaurado = datos_pase["uid"]
+    estado_guardado = memoria.obtener_estado_usuario(uid_restaurado)
+
+    estrellas_finales = max(
+        max(0, int(estado_guardado.get("estrellas") or 0)),
+        max(0, int(datos_pase.get("estrellas") or 0)),
+    )
+
+    medallas_combinadas: list[str] = []
+    vistas_med: set[str] = set()
+    for med in list(estado_guardado.get("medallas") or []) + list(datos_pase.get("medallas") or []):
+        med_str = str(med).strip()
+        if med_str and med_str not in vistas_med:
+            vistas_med.add(med_str)
+            medallas_combinadas.append(med_str)
+    for umbral, nombre_med in MEDALLAS_POR_ESTRELLAS:
+        if estrellas_finales >= umbral and nombre_med not in vistas_med:
+            vistas_med.add(nombre_med)
+            medallas_combinadas.append(nombre_med)
+
+    nombre_final = (
+        datos_pase.get("nombre")
+        or estado_guardado.get("nombre")
+        or "Explorador"
+    ).strip()[:80] or "Explorador"
+
+    guia_final = datos_pase.get("guia_activa") or estado_guardado.get("guia_activa")
+    if datos_pase.get("guia_activa"):
+        paso_final = max(0, int(datos_pase.get("paso_actual") or 0))
+        total_final = max(0, int(datos_pase.get("total_pasos") or 0))
+    else:
+        paso_final = max(
+            int(estado_guardado.get("paso_actual") or 0),
+            int(datos_pase.get("paso_actual") or 0),
+        )
+        total_final = max(
+            int(estado_guardado.get("total_pasos") or 0),
+            int(datos_pase.get("total_pasos") or 0),
+        )
+
+    tema_final = str(estado_guardado.get("tema_actual") or "")
+    if guia_final:
+        guia_obj = obtener_guia(str(guia_final), memoria=memoria)
+        if guia_obj is not None:
+            tema_final = str(guia_obj.get("titulo") or tema_final)
+            if total_final <= 0:
+                total_final = max(3, min(5, len(guia_obj.get("pasos") or []) or 3))
+
+    esperando_final = bool(guia_final and paso_final >= 1)
+
+    progreso = memoria.guardar_estado_usuario(
+        uid_restaurado,
+        {
+            "nombre": nombre_final,
+            "rol": "nino",
+            "estrellas": estrellas_finales,
+            "medallas": medallas_combinadas,
+            "guia_activa": guia_final,
+            "paso_actual": paso_final,
+            "total_pasos": total_final,
+            "esperando_confirmacion": esperando_final,
+            "tema_actual": tema_final,
+        },
+    )
+
+    token = emitir_jwt_sesion(
+        uid=uid_restaurado,
+        rol="nino",
+        nombre=nombre_final,
+        metodo_origen="mochila_codigo",
+    )
+    identidad = seguridad.verificar_jwt_propio(token)
+    _establecer_cookie_sesion(response, request, token)
+    return {
+        "token": token,
+        "usuario": identidad.a_dict(),
+        "progreso": progreso,
+    }
 
 
 # --- Endpoints del tutor paso a paso (Texto, Botones y Voz) ------------------

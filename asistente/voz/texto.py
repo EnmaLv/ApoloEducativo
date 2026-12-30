@@ -59,19 +59,45 @@ def _normalizar(texto: str) -> str:
 # (vienen de los subtítulos con los que fue entrenado). Se descartan.
 ALUCINACIONES = (
     "amara org", "subtitulos realizados por", "subtitulos por la comunidad", "subtitulado por",
-    "gracias por ver", "suscribete", "no olvides suscribirte", "thanks for watching", "thank you for watching",
+    "subtitulos", "gracias por ver", "suscribete", "no olvides suscribirte",
+    "thanks for watching", "thank you for watching",
+    "apolo educativo matematicas",
 )
 RUIDOS = {"", "musica", "aplausos", "risas", "silencio", "you", "eh", "mmm", "hmm"}
 
 
+def _terminos_vocabulario() -> set[str]:
+    return {
+        re.sub(r"\s+", " ", _normalizar(parte))
+        for parte in (VOZ_VOCABULARIO or "").split(",")
+        if _normalizar(parte)
+    }
+
+
 def es_alucinacion(texto: str) -> bool:
     """True si la transcripción no es algo que la persona dijo de verdad."""
-    n = re.sub(r"\s+", " ", _normalizar(texto))
+    bruto = (texto or "").strip()
+    if not bruto:
+        return True
+    if re.fullmatch(r"[\s.,;:!?…\-–—_\"'()\[\]{}]+", bruto):
+        return True
+    n = re.sub(r"\s+", " ", _normalizar(bruto))
     if n in RUIDOS or len(n) < 2:
         return True
     if any(a in n for a in ALUCINACIONES):
         return True
-    return n == re.sub(r"\s+", " ", _normalizar(VOZ_VOCABULARIO))  # devolvió la pista de vocabulario
+    if n == re.sub(r"\s+", " ", _normalizar(VOZ_VOCABULARIO)):  # devolvió la pista de vocabulario
+        return True
+    if "," in bruto:
+        terminos_vocab = _terminos_vocabulario()
+        segmentos = [
+            re.sub(r"\s+", " ", _normalizar(seg))
+            for seg in bruto.split(",")
+            if _normalizar(seg)
+        ]
+        if sum(1 for seg in segmentos if seg in terminos_vocab) >= 3:
+            return True
+    return False
 
 
 SI = {"confirmo", "confirmado", "confirmar", "autorizo", "autorizado", "afirmativo", "adelante",

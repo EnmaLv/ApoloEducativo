@@ -24,6 +24,7 @@ from asistente.tutor import (
     MAX_PALABRAS_MENSAJE,
     TutorPedagogico,
 )
+from asistente.voz.texto import es_alucinacion
 
 
 class _LLMSimulado:
@@ -468,3 +469,78 @@ def test_integracion_real_gemini_no_resuelve_tarea():
     assert "tarea resuelta" not in resp.mensaje_corto.lower()
     # No debe entregar simultáneamente sustantivos y verbos resueltos en lista
     assert not re.search(r"sustantivos\s*:.*verbos?\s*:", resp.mensaje_corto, re.I)
+
+
+def test_whisper_sin_prompt_y_filtro_alucinacion_reforzado(monkeypatch: pytest.MonkeyPatch):
+    """Whisper no debe recibir `prompt=VOZ_VOCABULARIO` y `es_alucinacion` filtra deformaciones y ruido."""
+    assert es_alucinacion("Apolo Educativo, matemáticas, la memoria, acto, ayuda.") is True
+    assert es_alucinacion("matemáticas, lectura, ciencias, historia.") is True
+    assert es_alucinacion("Subtítulos en español") is True
+    assert es_alucinacion("Gracias por ver") is True
+    assert es_alucinacion("Suscríbete") is True
+    assert es_alucinacion("...") is True
+    assert es_alucinacion("?!.,") is True
+    assert es_alucinacion("Ayuda con matemáticas") is False
+    assert es_alucinacion("Hola Apolo, quiero practicar lectura") is False
+
+    capturado: dict[str, Any] = {}
+
+    class _RespGroqFalsa:
+        def __init__(self, texto: str):
+            self.status_code = 200
+            self._texto = texto
+            self.text = ""
+
+        def json(self) -> dict[str, str]:
+            return {"text": self._texto}
+
+    def _post_falso(url: str, **kwargs: Any) -> _RespGroqFalsa:
+        capturado["url"] = url
+        capturado["data"] = dict(kwargs.get("data") or {})
+        return _RespGroqFalsa("Apolo Educativo, matemáticas, la memoria, acto, ayuda.")
+
+    import asistente.llm as llm_mod
+
+    monkeypatch.setattr(llm_mod, "obtener_claves", lambda var: ["gsk_prueba_12345"] if var == "GROQ_API_KEY" else [])
+    monkeypatch.setattr(llm_mod.httpx, "post", _post_falso)
+
+    cadena = CadenaLLM()
+    resultado = cadena.transcribir_audio(b"audio-corto-silencio", mime_type="audio/webm")
+
+    assert "groq.com" in capturado["url"]
+    assert "prompt" not in capturado["data"]
+    assert capturado["data"].get("language") == "es"
+    assert capturado["data"].get("temperature") == "0"
+    assert resultado == ""
+
+
+def test_chat_libre_nunca_otorga_estrellas():
+    """En `modo_libre=True` (chat libre) jamás se entregan estrellas ni mensajes de logro."""
+    tutor = _crear_tutor()
+    estado = {
+        "paso_actual": 1,
+        "total_pasos": 3,
+        "esperando_confirmacion": True,
+        "estrellas": 2,
+    }
+
+    r_libre = tutor.responder(
+        uid="nino_chat_libre",
+        mensaje="Listo, ya lo hice, creo que es el sol",
+        estado_sesion=estado,
+        modo_libre=True,
+    )
+    assert r_libre.gana_estrella is False
+    assert r_libre.mensaje_logro == ""
+    assert r_libre.estrellas_totales == 2
+
+    r_boton = tutor.responder(
+        uid="nino_chat_libre",
+        mensaje="Ya hice este paso",
+        accion_boton="confirmar_paso",
+        estado_sesion=estado,
+        modo_libre=True,
+    )
+    assert r_boton.gana_estrella is False
+    assert r_boton.mensaje_logro == ""
+    assert r_boton.estrellas_totales == 2

@@ -353,6 +353,31 @@ summary {
 .resumen-logros {
   display: flex;
   align-items: center;
+  gap: 0.4rem;
+}
+
+.pildora-mochila {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.32rem;
+  min-block-size: 2.5rem;
+  padding: 0.25rem 0.72rem;
+  border-radius: var(--radio-pildora);
+  background-color: var(--primario-suave);
+  border: 1.5px solid var(--primario-suave-borde);
+  color: var(--primario-suave-texto);
+  font-family: inherit;
+  font-weight: 700;
+  font-size: 0.85rem;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.pildora-mochila:hover {
+  border-color: var(--primario);
+  background-color: var(--superficie-suave);
 }
 
 .pildora-estrellas {
@@ -742,6 +767,59 @@ button:disabled {
   text-wrap: balance;
 }
 
+.acordeon-traer-progreso {
+  inline-size: min(100%, 26rem);
+  border: 1.5px solid var(--primario-suave-borde);
+  border-radius: var(--radio-boton);
+  background-color: var(--primario-suave);
+  padding: 0.15rem 1rem;
+  text-align: start;
+}
+
+.resumen-traer-progreso {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.45rem;
+  min-block-size: 2.9rem;
+  font-family: var(--fuente-titulo);
+  font-size: 0.96rem;
+  font-weight: 800;
+  color: var(--primario-suave-texto);
+  cursor: pointer;
+  text-align: center;
+}
+
+.resumen-traer-progreso::-webkit-details-marker {
+  display: none;
+}
+
+.form-traer-progreso {
+  padding-block: 0.35rem 0.9rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+}
+
+.texto-ayuda-compacto {
+  margin-block-end: 0.35rem;
+}
+
+.fila-traer-progreso {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.55rem;
+  align-items: stretch;
+}
+
+.campo-codigo-mochila {
+  flex: 1 1 10rem;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-align: center;
+}
+
 /* ======================= NAVEGACIÓN DE VISTAS ======================= */
 .barra-vistas {
   display: flex;
@@ -1083,6 +1161,14 @@ button:disabled {
   flex-shrink: 0;
 }
 
+.chat-barra-voz {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.45rem;
+}
+
 .chat-estado-mic {
   display: flex;
   align-items: center;
@@ -1094,7 +1180,50 @@ button:disabled {
   color: var(--estrella-texto);
   font-size: 0.85rem;
   font-weight: 600;
-  align-self: flex-start;
+}
+
+.acciones-voz-en-vivo {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.btn-voz-mini {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.3rem;
+  min-block-size: 2.25rem;
+  padding: 0.25rem 0.78rem;
+  border-radius: var(--radio-pildora);
+  font-family: inherit;
+  font-size: 0.84rem;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.btn-voz-enviar {
+  background-color: var(--exito);
+  border: 1.5px solid var(--exito);
+  color: var(--exito-texto);
+}
+
+.btn-voz-enviar:hover:not(:disabled) {
+  background-color: var(--exito-hover);
+  border-color: var(--exito-hover);
+}
+
+.btn-voz-cancelar {
+  background-color: var(--superficie);
+  border: 1.5px solid var(--peligro-borde);
+  color: var(--peligro-texto);
+}
+
+.btn-voz-cancelar:hover:not(:disabled) {
+  background-color: var(--peligro-fondo);
 }
 
 .mic-pulso {
@@ -1607,6 +1736,21 @@ button:disabled {
   align-items: center;
   gap: 0.5rem;
   padding-block: 0.25rem;
+}
+
+.fila-controles-mic-guia {
+  inline-size: 100%;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 0.55rem;
+}
+
+.btn-voz-guia {
+  min-block-size: 2.75rem;
+  padding: 0.45rem 1rem;
+  font-size: 0.92rem;
 }
 
 .btn-microfono {
@@ -2166,6 +2310,77 @@ dialog::backdrop {
   gap: 0.65rem;
 }
 
+.modal-acciones-separadas {
+  justify-content: space-between;
+  align-items: center;
+}
+
+.modal-mochila {
+  inline-size: min(95vw, 35rem);
+  max-block-size: 92dvh;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.mochila-resumen {
+  margin: 0;
+  padding: 0.7rem 0.95rem;
+  border-radius: 0.85rem;
+  background-color: var(--estrella-fondo);
+  border: 1.5px solid var(--estrella-borde);
+  color: var(--estrella-texto);
+  font-size: 0.94rem;
+  font-weight: 700;
+}
+
+.mochila-contenido {
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+}
+
+.mochila-paso {
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+  padding: 0.95rem 1rem;
+  border-radius: 1rem;
+  background-color: var(--fondo);
+  border: 1px solid var(--borde);
+}
+
+.mochila-paso-google {
+  background-color: var(--superficie-suave);
+}
+
+.mochila-subtitulo {
+  margin: 0;
+  font-size: 1rem;
+  font-weight: 800;
+  color: var(--texto);
+}
+
+.mochila-codigo-caja {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.75rem 1rem;
+  border-radius: 0.9rem;
+  background-color: var(--superficie);
+  border: 2px dashed var(--primario);
+}
+
+.codigo-mochila-valor {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: clamp(1.45rem, 4.5vw, 1.9rem);
+  font-weight: 800;
+  letter-spacing: 0.14em;
+  color: var(--primario-suave-texto);
+  user-select: all;
+}
+
 .fila-copiar {
   display: flex;
   flex-wrap: wrap;
@@ -2533,6 +2748,11 @@ dialog::backdrop {
   .btn-opcion-rapida,
   .btn-microfono,
   .pildora-estrellas,
+  .pildora-mochila,
+  .acordeon-traer-progreso,
+  .mochila-paso,
+  .mochila-codigo-caja,
+  .btn-voz-mini,
   .btn-control,
   .progreso-segmento,
   .aviso-estudiante-profe,
@@ -2566,8 +2786,14 @@ dialog::backdrop {
   }
 
   .marca-subtitulo,
-  .btn-enlace-cabecera {
+  .btn-enlace-cabecera,
+  .texto-mochila {
     display: none;
+  }
+
+  .pildora-mochila {
+    min-inline-size: 2.5rem;
+    padding-inline: 0.5rem;
   }
 }
 

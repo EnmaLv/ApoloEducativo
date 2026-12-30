@@ -589,3 +589,236 @@ def test_auditoria_env_ignorado_en_git_y_archivos_cloud_validos():
     assert "apolo_educativo_guias" in contenido_rules
     assert "apolo_educativo_ratelimit" in contenido_rules
     assert "allow read, write: if false;" in contenido_rules
+
+
+# --- 8. Chat libre sin estrellas, Mochila portátil y OAuth rol_solicitado ----
+
+
+def test_chat_libre_api_nunca_da_estrellas_pero_guia_si(entorno_api: dict[str, Any]):
+    """`POST /api/chat` con `modo='chat'` jamás entrega estrellas; `modo='guia'` sí otorga al completar pasos."""
+    client: TestClient = entorno_api["client"]
+    token = client.post("/api/auth/invitado", json={"nombre": "Mateo"}).json()["token"]
+    headers = {"Authorization": f"Bearer {token}"}
+
+    # Varios turnos en chat libre (incluso intentando enviar confirmar_paso) -> 0 estrellas siempre
+    for payload in (
+        {"mensaje": "Hola Apolo, ¿qué es la fotosíntesis?", "modo": "chat", "via": "chat_libre"},
+        {"mensaje": "Creo que las plantas usan luz del sol", "modo": "chat", "via": "chat_libre"},
+        {"mensaje": "Ya hice este paso", "accion_boton": "confirmar_paso", "modo": "chat"},
+    ):
+        r = client.post("/api/chat", headers=headers, json=payload)
+        assert r.status_code == 200
+        d = r.json()
+        assert d["respuesta"]["gana_estrella"] is False
+        assert d["respuesta"]["mensaje_logro"] == ""
+        assert d["progreso"]["estrellas"] == 0
+
+    # En modo guía sí suma estrellas al completar pasos
+    r_ini = client.post(
+        "/api/chat",
+        headers=headers,
+        json={"guia_id": "lenguaje-visual-1", "mensaje": "Quiero empezar", "modo": "guia"},
+    )
+    assert r_ini.status_code == 200
+    assert r_ini.json()["progreso"]["estrellas"] == 0
+
+    r_ok = client.post(
+        "/api/chat",
+        headers=headers,
+        json={"accion_boton": "confirmar_paso", "mensaje": "Ya hice este paso", "modo": "guia"},
+    )
+    assert r_ok.status_code == 200
+    assert r_ok.json()["respuesta"]["gana_estrella"] is True
+    assert r_ok.json()["progreso"]["estrellas"] == 1
+
+    # Volver al chat libre no suma ni altera el progreso de la guía
+    r_chat2 = client.post(
+        "/api/chat",
+        headers=headers,
+        json={"mensaje": "Gracias por explicarme", "modo": "chat"},
+    )
+    assert r_chat2.status_code == 200
+    assert r_chat2.json()["respuesta"]["gana_estrella"] is False
+    assert r_chat2.json()["progreso"]["estrellas"] == 1
+    assert r_chat2.json()["progreso"]["guia_activa"] == "lenguaje-visual-1"
+    assert r_chat2.json()["progreso"]["paso_actual"] == 2
+
+
+def test_progreso_mochila_y_restaurar_entre_dispositivos(
+    entorno_api: dict[str, Any],
+    tmp_path: Path,
+):
+    """Un estudiante sin cuenta se lleva estrellas, medallas y guía activa de PC a celular (código corto y pase JWT)."""
+    client_pc: TestClient = entorno_api["client"]
+
+    # 1. En PC: entrar como invitado y ganar 3 estrellas en lenguaje-visual-1
+    r_inv = client_pc.post("/api/auth/invitado", json={"nombre": "Enmanuel"})
+    assert r_inv.status_code == 200
+    uid_pc = r_inv.json()["usuario"]["uid"]
+    headers_pc = {"Authorization": f"Bearer {r_inv.json()['token']}"}
+
+    assert client_pc.post(
+        "/api/chat",
+        headers=headers_pc,
+        json={"guia_id": "lenguaje-visual-1", "mensaje": "Quiero empezar", "modo": "guia"},
+    ).status_code == 200
+
+    for _ in range(3):
+        r_paso = client_pc.post(
+            "/api/chat",
+            headers=headers_pc,
+            json={"accion_boton": "confirmar_paso", "mensaje": "Ya hice este paso", "modo": "guia"},
+        )
+        assert r_paso.status_code == 200
+
+    # 2. Emitir mochila en PC
+    r_moch = client_pc.post("/api/progreso/mochila", headers=headers_pc)
+    assert r_moch.status_code == 200
+    mochila = r_moch.json()
+    assert re.fullmatch(r"AP-[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{4}", mochila["codigo"])
+    assert mochila["pase"]
+    assert f"/?pase={mochila['pase']}" in mochila["url_mochila"]
+    assert mochila["resumen"]["nombre"] == "Enmanuel"
+    assert mochila["resumen"]["estrellas"] == 3
+    assert "🌟 Primera Chispa" in mochila["resumen"]["medallas"]
+    assert "🚀 Explorador Constante" in mochila["resumen"]["medallas"]
+    assert mochila["resumen"]["guia_activa"] == "lenguaje-visual-1"
+    paso_pc = mochila["resumen"]["paso_actual"]
+    assert paso_pc >= 2
+
+    # 3. En celular nuevo (TestClient limpio) usando el código corto sin guion ni mayúsculas
+    client_cel_1 = TestClient(api_index.app)
+    codigo_sucio = mochila["codigo"].lower().replace("-", " ")
+    r_rest_cod = client_cel_1.post("/api/progreso/restaurar", json={"codigo_o_pase": codigo_sucio})
+    assert r_rest_cod.status_code == 200
+    d_cod = r_rest_cod.json()
+    assert d_cod["token"]
+    assert "apolo_sesion=" in r_rest_cod.headers.get("set-cookie", "").lower()
+    assert d_cod["usuario"]["uid"] == uid_pc
+    assert d_cod["usuario"]["nombre"] == "Enmanuel"
+    assert d_cod["usuario"]["rol"] == "nino"
+    assert d_cod["progreso"]["estrellas"] == 3
+    assert "🚀 Explorador Constante" in d_cod["progreso"]["medallas"]
+    assert d_cod["progreso"]["guia_activa"] == "lenguaje-visual-1"
+    assert d_cod["progreso"]["paso_actual"] == paso_pc
+
+    # 4. Simular instancia serverless reciclada (memoria local vacía) -> restaurar con URL `?pase=...` y con pase JWT
+    api_index.app.state.memoria = MemoriaEducativa(
+        ruta_sqlite=tmp_path / "instancia_vercel_nueva.db",
+        usar_firestore=False,
+    )
+    client_cel_2 = TestClient(api_index.app)
+    r_rest_url = client_cel_2.post(
+        "/api/progreso/restaurar",
+        json={"codigo_o_pase": mochila["url_mochila"]},
+    )
+    assert r_rest_url.status_code == 200
+    d_url = r_rest_url.json()
+    assert d_url["usuario"]["uid"] == uid_pc
+    assert d_url["usuario"]["nombre"] == "Enmanuel"
+    assert d_url["progreso"]["estrellas"] == 3
+    assert "🌟 Primera Chispa" in d_url["progreso"]["medallas"]
+    assert "🚀 Explorador Constante" in d_url["progreso"]["medallas"]
+    assert d_url["progreso"]["guia_activa"] == "lenguaje-visual-1"
+    assert d_url["progreso"]["paso_actual"] == paso_pc
+
+    # Si el usuario gana más estrellas en la nueva instancia, restaurar un pase viejo NO pierde progreso (max)
+    api_index.app.state.memoria.sumar_estrella(uid_pc, cantidad=2)
+    r_rest_max = client_cel_2.post(
+        "/api/progreso/restaurar",
+        json={"codigo_o_pase": mochila["pase"]},
+    )
+    assert r_rest_max.status_code == 200
+    assert r_rest_max.json()["progreso"]["estrellas"] == 5
+
+    # Pase adulterado -> 401; código corto inexistente -> 404
+    assert client_cel_2.post(
+        "/api/progreso/restaurar",
+        json={"codigo_o_pase": mochila["pase"] + "tampered"},
+    ).status_code == 401
+    assert client_cel_2.post(
+        "/api/progreso/restaurar",
+        json={"codigo_o_pase": "AP-2222"},
+    ).status_code == 404
+
+
+def test_oauth_rol_solicitado_nino_vs_docente(
+    entorno_api: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """`POST /api/auth/oauth` respeta `rol_solicitado='nino'` (sin permisos docentes) y `'docente'` solo con Google."""
+    client: TestClient = entorno_api["client"]
+
+    def _verificar_google_falso(id_token: str) -> seguridad.IdentidadUsuario:
+        if id_token == "token-google-valido":
+            return seguridad.IdentidadUsuario(
+                uid="google_est_1",
+                rol="docente",
+                metodo_auth="firebase_oauth2",
+                nombre="Lucía",
+                email="lucia@escuela.edu",
+            )
+        return seguridad.IdentidadUsuario(
+            uid="anon_fb_1",
+            rol="nino",
+            metodo_auth="firebase_oauth2",
+            nombre="Visitante",
+            email=None,
+        )
+
+    monkeypatch.setattr(api_index, "verificar_token_firebase", _verificar_google_falso)
+
+    payload_guia = {
+        "titulo": "Práctica de sílabas",
+        "ambito": "lenguaje",
+        "descripcion_corta": "Separa sílabas cortas con calma en tres pasos.",
+        "pasos": [
+            "Lee la primera palabra en voz alta.",
+            "Aplaude cada sílaba despacio.",
+            "Cuenta cuántas sílabas escuchaste.",
+        ],
+    }
+
+    # 1. Estudiante con Google (`rol_solicitado='nino'`) -> mantiene rol='nino' y recibe 403 al crear guía
+    r_est = client.post(
+        "/api/auth/oauth",
+        json={"id_token": "token-google-valido", "rol_solicitado": "nino"},
+    )
+    assert r_est.status_code == 200
+    d_est = r_est.json()
+    assert d_est["usuario"]["rol"] == "nino"
+    assert d_est["usuario"]["uid"] == "google_est_1"
+    r_forb = client.post(
+        "/api/guias",
+        headers={"Authorization": f"Bearer {d_est['token']}"},
+        json=payload_guia,
+    )
+    assert r_forb.status_code == 403
+
+    # 2. Docente con Google (`rol_solicitado='docente'`) -> recibe rol='docente' y puede crear guías (201)
+    r_doc = client.post(
+        "/api/auth/oauth",
+        json={"id_token": "token-google-valido", "rol_solicitado": "docente"},
+    )
+    assert r_doc.status_code == 200
+    d_doc = r_doc.json()
+    assert d_doc["usuario"]["rol"] == "docente"
+    r_ok = client.post(
+        "/api/guias",
+        headers={"Authorization": f"Bearer {d_doc['token']}"},
+        json=payload_guia,
+    )
+    assert r_ok.status_code == 201
+
+    # 3. Anti-escalada: anónimo pidiendo `rol_solicitado='docente'` sigue siendo 'nino' (403)
+    r_anon = client.post(
+        "/api/auth/oauth",
+        json={"id_token": "token-anonimo-firebase", "rol_solicitado": "docente"},
+    )
+    assert r_anon.status_code == 200
+    assert r_anon.json()["usuario"]["rol"] == "nino"
+    assert client.post(
+        "/api/guias",
+        headers={"Authorization": f"Bearer {r_anon.json()['token']}"},
+        json=payload_guia,
+    ).status_code == 403

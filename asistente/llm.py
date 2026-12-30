@@ -671,7 +671,6 @@ class CadenaLLM:
                             "model": config.VOZ_STT_MODELO,
                             "language": "es",
                             "temperature": "0",
-                            "prompt": config.VOZ_VOCABULARIO,
                         },
                         timeout=TIMEOUT_STT_GROQ,
                     )

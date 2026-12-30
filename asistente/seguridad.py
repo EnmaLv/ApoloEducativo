@@ -83,6 +83,9 @@ class IdentidadUsuario(BaseModel):
 # --- 1. Autenticación OAuth 2.0 / JWT / Telegram initData --------------------
 
 EMISOR_JWT = "apolo-educativo"
+EMISOR_MOCHILA = "apolo-mochila"
+ALFABETO_MOCHILA = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
+DIAS_EXP_MOCHILA = 30
 URL_CERTIFICADOS_FIREBASE = (
     "https://www.googleapis.com/robot/v1/metadata/x509/"
     "securetoken@system.gserviceaccount.com"
@@ -191,6 +194,141 @@ def verificar_jwt_propio(token: str) -> IdentidadUsuario:
         nombre=nombre,
         email=email_str,
     )
+
+
+def generar_codigo_corto_mochila() -> str:
+    """Genera un código corto legible de 6 caracteres alfanuméricos tipo `AP-7K4M`."""
+    sufijo = "".join(secrets.choice(ALFABETO_MOCHILA) for _ in range(4))
+    return f"AP-{sufijo}"
+
+
+def normalizar_codigo_mochila(valor: str | None) -> str | None:
+    """Normaliza entradas como `ap7k4m`, `AP 7K4M` o `ap-7k4m` a `AP-7K4M`; si no aplica devuelve None."""
+    limpio = re.sub(r"[\s\-_]+", "", (valor or "").strip().upper())
+    coincidencia = re.fullmatch(rf"AP([{ALFABETO_MOCHILA}]{{4}})", limpio)
+    if not coincidencia:
+        return None
+    return f"AP-{coincidencia.group(1)}"
+
+
+def emitir_codigo_mochila(
+    estado_progreso: dict[str, Any],
+    uid: str,
+    nombre: str,
+) -> dict[str, str]:
+    """Emite un código corto `AP-XXXX` y un `pase_token` JWT HS256 (30 días) inalterable."""
+    estado = estado_progreso if isinstance(estado_progreso, dict) else {}
+    uid_limpio = (uid or "").strip() or f"nino_{uuid.uuid4().hex[:12]}"
+    nombre_limpio = (nombre or str(estado.get("nombre") or "") or "Explorador").strip()[:80] or "Explorador"
+    try:
+        estrellas = max(0, int(estado.get("estrellas") or 0))
+    except (TypeError, ValueError):
+        estrellas = 0
+    medallas_brutas = estado.get("medallas")
+    medallas = (
+        [str(m).strip()[:60] for m in medallas_brutas if str(m).strip()][:12]
+        if isinstance(medallas_brutas, list)
+        else []
+    )
+    guia_bruta = estado.get("guia_activa")
+    guia_activa = str(guia_bruta).strip()[:80] if guia_bruta else None
+    try:
+        paso_actual = max(0, int(estado.get("paso_actual") or 0))
+    except (TypeError, ValueError):
+        paso_actual = 0
+    try:
+        total_pasos = max(0, int(estado.get("total_pasos") or 0))
+    except (TypeError, ValueError):
+        total_pasos = 0
+
+    ahora = int(time.time())
+    expira = ahora + DIAS_EXP_MOCHILA * 86400
+    payload: dict[str, Any] = {
+        "sub": uid_limpio,
+        "nom": nombre_limpio,
+        "est": estrellas,
+        "med": medallas,
+        "guia": guia_activa,
+        "paso": paso_actual,
+        "tot": total_pasos,
+        "iat": ahora,
+        "exp": expira,
+        "iss": EMISOR_MOCHILA,
+    }
+    algoritmo = (config.JWT_ALGORITHM or "HS256").strip().upper()
+    if not algoritmo.startswith("HS"):
+        algoritmo = "HS256"
+    token = jwt.encode(payload, _obtener_secreto_jwt(), algorithm=algoritmo)
+    pase_token = token if isinstance(token, str) else token.decode("utf-8")
+    codigo = generar_codigo_corto_mochila()
+    return {
+        "codigo": codigo,
+        "pase_token": pase_token,
+        "pase": pase_token,
+    }
+
+
+def verificar_pase_mochila(pase_token: str) -> dict[str, Any]:
+    """Valida firma HS256, expiración y emisor (`apolo-mochila`) de un pase portátil."""
+    token_limpio = _limpiar_bearer(pase_token)
+    if not token_limpio:
+        raise ErrorAutenticacion("El pase de mochila está vacío.", 401)
+
+    algoritmo = (config.JWT_ALGORITHM or "HS256").strip().upper()
+    if not algoritmo.startswith("HS"):
+        algoritmo = "HS256"
+
+    try:
+        datos = jwt.decode(
+            token_limpio,
+            _obtener_secreto_jwt(),
+            algorithms=[algoritmo],
+            issuer=EMISOR_MOCHILA,
+            options={"require": ["sub", "exp", "iat", "iss"]},
+        )
+    except jwt.ExpiredSignatureError as exc:
+        raise ErrorAutenticacion(
+            "El pase de mochila ha expirado. Genera uno nuevo en tu otro dispositivo.",
+            401,
+        ) from exc
+    except jwt.InvalidTokenError as exc:
+        raise ErrorAutenticacion("El pase de mochila es inválido o fue alterado.", 401) from exc
+
+    sub = str(datos.get("sub") or "").strip()
+    if not sub:
+        raise ErrorAutenticacion("El pase de mochila no contiene un estudiante válido.", 401)
+
+    nombre = str(datos.get("nom") or "Explorador").strip()[:80] or "Explorador"
+    try:
+        estrellas = max(0, int(datos.get("est") or 0))
+    except (TypeError, ValueError):
+        estrellas = 0
+    medallas_brutas = datos.get("med")
+    medallas = (
+        [str(m).strip()[:60] for m in medallas_brutas if str(m).strip()][:12]
+        if isinstance(medallas_brutas, list)
+        else []
+    )
+    guia_bruta = datos.get("guia")
+    guia_activa = str(guia_bruta).strip()[:80] if guia_bruta else None
+    try:
+        paso_actual = max(0, int(datos.get("paso") or 0))
+    except (TypeError, ValueError):
+        paso_actual = 0
+    try:
+        total_pasos = max(0, int(datos.get("tot") or 0))
+    except (TypeError, ValueError):
+        total_pasos = 0
+
+    return {
+        "uid": sub,
+        "nombre": nombre,
+        "estrellas": estrellas,
+        "medallas": medallas,
+        "guia_activa": guia_activa,
+        "paso_actual": paso_actual,
+        "total_pasos": total_pasos,
+    }
 
 
 def _parsear_max_age(cabecera_cache: str | None) -> int:
