@@ -34,7 +34,13 @@ from asistente.canales.telegram import (
     TEXTO_AMIGABLE_POR_ACCION,
     procesar_update_telegram,
 )
-from asistente.guias import crear_guia_compartible, listar_guias, obtener_guia
+from asistente.guias import (
+    crear_guia_compartible,
+    estructurar_guia_con_ia,
+    guia_ya_estructurada,
+    listar_guias,
+    obtener_guia,
+)
 from asistente.llm import CadenaLLM, ErrorLLM
 from asistente.memoria import MemoriaEducativa, obtener_memoria
 from asistente.registro import registrar
@@ -102,15 +108,22 @@ class SolicitudTTS(BaseModel):
     voz: str | None = Field(default=None, max_length=64)
 
 
-class SolicitudCrearGuia(BaseModel):
-    """Datos para crear una guía educativa compartible en redes."""
+class SolicitudEstructurarGuia(BaseModel):
+    """Entrada flexible del docente (idea libre o borrador de pasos) para pulir con IA."""
 
-    titulo: str = Field(min_length=2, max_length=120)
-    ambito: str = Field(min_length=2, max_length=40)
-    descripcion_corta: str = Field(min_length=2, max_length=220)
+    idea_docente: str | None = Field(default=None, max_length=1500)
+    titulo: str | None = Field(default=None, max_length=120)
+    ambito: str | None = Field(default=None, max_length=40)
+    descripcion_corta: str | None = Field(default=None, max_length=220)
     icono: str | None = Field(default=None, max_length=16)
     nivel_neuro: str | None = Field(default=None, max_length=120)
-    pasos: list[Any] = Field(min_length=1, max_length=10)
+    pasos: list[Any] | None = Field(default=None, max_length=10)
+
+
+class SolicitudCrearGuia(SolicitudEstructurarGuia):
+    """Datos para crear y publicar una guía educativa compartible en redes."""
+
+    usar_ia: bool | None = Field(default=None)
 
 
 # --- Inicialización de aplicación y servicios compartidos --------------------
@@ -157,6 +170,7 @@ app = _crear_app()
 
 
 _ETIQUETAS_CAMPOS_VALIDACION: dict[str, str] = {
+    "idea_docente": "la idea de la actividad",
     "titulo": "el título",
     "descripcion_corta": "la descripción corta",
     "ambito": "el ámbito",
@@ -317,6 +331,18 @@ def obtener_usuario_actual(request: Request) -> IdentidadUsuario:
         )
     except ErrorAutenticacion as exc:
         raise HTTPException(status_code=exc.codigo_http, detail=exc.mensaje) from exc
+
+
+def obtener_docente_autenticado(
+    usuario: IdentidadUsuario = Depends(obtener_usuario_actual),
+) -> IdentidadUsuario:
+    """Restringe la creación y estructuración de guías a docentes autenticados con Google OAuth 2.0."""
+    if usuario.rol != "docente":
+        raise HTTPException(
+            status_code=403,
+            detail="Solo los docentes autenticados con Google (OAuth 2.0) pueden crear guías educativas.",
+        )
+    return usuario
 
 
 # --- Flujo pedagógico compartido (/api/chat y /api/voz) ----------------------
@@ -673,17 +699,44 @@ def obtener_detalle_guia(guia_id: str) -> dict[str, Any]:
     return {"guia": guia}
 
 
+@app.post("/api/guias/estructurar")
+def estructurar_borrador_guia(
+    datos: SolicitudEstructurarGuia,
+    usuario: IdentidadUsuario = Depends(obtener_docente_autenticado),
+) -> dict[str, Any]:
+    """Genera una vista previa estructurada y pulida por IA sin guardarla todavía."""
+    _ = usuario
+    llm = _obtener_llm_activo()
+    carga = datos.model_dump(exclude_none=True)
+    try:
+        borrador = estructurar_guia_con_ia(carga, llm=llm)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return {"borrador": borrador}
+
+
 @app.post("/api/guias", status_code=201)
 def crear_nueva_guia(
     datos: SolicitudCrearGuia,
-    usuario: IdentidadUsuario = Depends(obtener_usuario_actual),
+    usuario: IdentidadUsuario = Depends(obtener_docente_autenticado),
 ) -> dict[str, Any]:
-    """Crea y valida una nueva guía educativa compartible en redes sociales."""
+    """Crea y valida una nueva guía educativa compartible (con pulido automático IA si aplica)."""
     memoria = _obtener_memoria_activa()
     carga = datos.model_dump(exclude_none=True)
+    usar_ia_opt = carga.pop("usar_ia", None)
+    debe_usar_ia = (
+        usar_ia_opt
+        if isinstance(usar_ia_opt, bool)
+        else not guia_ya_estructurada(carga)
+    )
     try:
+        datos_finales = (
+            estructurar_guia_con_ia(carga, llm=_obtener_llm_activo())
+            if debe_usar_ia
+            else carga
+        )
         guia_creada = crear_guia_compartible(
-            carga,
+            datos_finales,
             creador_uid=usuario.uid,
             memoria=memoria,
         )

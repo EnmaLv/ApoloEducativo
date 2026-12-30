@@ -726,8 +726,20 @@ button:disabled {
   flex-shrink: 0;
 }
 
-.nota-profe-bienvenida {
-  margin-block-start: 0.25rem;
+.seccion-docente-bienvenida {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.65rem;
+  inline-size: min(100%, 24rem);
+}
+
+.texto-docente-bienvenida {
+  margin: 0;
+  font-size: 0.92rem;
+  color: var(--texto-suave);
+  line-height: 1.45;
+  text-wrap: balance;
 }
 
 /* ======================= NAVEGACIÓN DE VISTAS ======================= */
@@ -2274,6 +2286,200 @@ dialog::backdrop {
   flex-shrink: 0;
 }
 
+.modal-profe {
+  inline-size: min(95vw, 42rem);
+  max-block-size: 92dvh;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.aviso-estudiante-profe {
+  padding: 0.85rem 1rem;
+  border-radius: 0.85rem;
+  background-color: var(--estrella-fondo);
+  border: 1.5px solid var(--estrella-borde);
+  color: var(--estrella-texto);
+  font-size: 0.94rem;
+  line-height: 1.5;
+}
+
+.btn-google-modal {
+  inline-size: 100%;
+  min-block-size: 3.4rem;
+  font-size: 1rem;
+}
+
+.btn-cerrar-sesion-sec {
+  align-self: center;
+  color: var(--texto-suave);
+}
+
+.fila-ambito-titulo {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.35fr);
+  gap: 0.75rem;
+  align-items: end;
+}
+
+.campo-idea-ia {
+  min-block-size: 7.2rem;
+  line-height: 1.55;
+}
+
+.acciones-creador-ia {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr);
+  gap: 0.65rem;
+  align-items: stretch;
+}
+
+.vista-previa-guia {
+  margin-block-start: 0.35rem;
+  padding: 1rem;
+  border-radius: 1rem;
+  background-color: var(--fondo);
+  border: 1.5px solid var(--primario-suave-borde);
+  display: flex;
+  flex-direction: column;
+  gap: 0.8rem;
+}
+
+.previa-cabecera {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.4rem 0.75rem;
+}
+
+.previa-titulo-seccion {
+  margin: 0;
+  font-size: 1.08rem;
+  font-weight: 800;
+  color: var(--primario-suave-texto);
+}
+
+.previa-nota-edicion {
+  margin: 0;
+  font-size: 0.86rem;
+  color: var(--texto-suave);
+  line-height: 1.45;
+}
+
+.previa-meta-grid {
+  display: grid;
+  grid-template-columns: 5.5rem minmax(0, 1fr);
+  gap: 0.75rem;
+  align-items: start;
+}
+
+.previa-lista-pasos {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+
+.previa-paso-card {
+  padding: 0.85rem 0.95rem;
+  border-radius: 0.9rem;
+  background-color: var(--superficie);
+  border: 1px solid var(--borde);
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+}
+
+.previa-paso-cabecera {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.previa-paso-num {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.16rem 0.65rem;
+  border-radius: var(--radio-pildora);
+  background-color: var(--primario-suave);
+  border: 1px solid var(--primario-suave-borde);
+  color: var(--primario-suave-texto);
+  font-size: 0.8rem;
+  font-weight: 700;
+}
+
+.previa-paso-consigna {
+  min-block-size: 4.1rem;
+  resize: vertical;
+  line-height: 1.45;
+  font-size: 0.94rem;
+}
+
+.previa-reto-visual {
+  padding: 0.55rem 0.75rem;
+  border-radius: 0.65rem;
+  background-color: var(--reto-fondo);
+  border: 1px solid var(--reto-borde);
+  border-inline-start: 3px solid var(--reto-acento);
+}
+
+.previa-reto-etiqueta {
+  margin: 0 0 0.1rem;
+  font-size: 0.76rem;
+  font-weight: 700;
+  color: var(--reto-etiqueta);
+}
+
+.previa-reto-texto {
+  margin: 0;
+  font-size: 0.88rem;
+  color: var(--reto-texto);
+  line-height: 1.42;
+}
+
+.previa-opciones-lista {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+}
+
+.previa-opcion-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.22rem 0.68rem;
+  border-radius: var(--radio-pildora);
+  background-color: var(--superficie-suave);
+  border: 1px solid var(--borde-control);
+  color: var(--texto);
+  font-size: 0.84rem;
+  font-weight: 600;
+}
+
+.previa-pista-details {
+  border-radius: 0.65rem;
+  background-color: var(--superficie-suave);
+  border: 1px solid var(--borde);
+  padding: 0.2rem 0.7rem;
+}
+
+.previa-pista-details > summary {
+  cursor: pointer;
+  padding-block: 0.3rem;
+  font-size: 0.82rem;
+  font-weight: 700;
+  color: var(--texto-suave);
+}
+
+.previa-pista-texto {
+  margin: 0 0 0.45rem;
+  font-size: 0.86rem;
+  color: var(--texto);
+  line-height: 1.45;
+}
+
 /* Corregido: sin superposición de Icono sobre Materia */
 .fila-dos-columnas {
   display: grid;
@@ -2329,6 +2535,11 @@ dialog::backdrop {
   .pildora-estrellas,
   .btn-control,
   .progreso-segmento,
+  .aviso-estudiante-profe,
+  .vista-previa-guia,
+  .previa-paso-card,
+  .previa-reto-visual,
+  .previa-opcion-chip,
   dialog {
     border: 2px solid CanvasText;
   }
@@ -2389,7 +2600,10 @@ dialog::backdrop {
     grid-template-columns: 1fr;
   }
 
-  .fila-dos-columnas {
+  .fila-dos-columnas,
+  .fila-ambito-titulo,
+  .acciones-creador-ia,
+  .previa-meta-grid {
     grid-template-columns: 1fr;
   }
 

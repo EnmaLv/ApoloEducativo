@@ -78,7 +78,7 @@
             <span class="icono-tema-oscuro" aria-hidden="true">☀️</span>
           </button>
           <button type="button" id="btn-modo-profe" class="btn-enlace-cabecera" aria-haspopup="dialog">
-            Para profes
+            Panel Docente
           </button>
         </nav>
       </div>
@@ -128,7 +128,7 @@
             type="text"
             class="campo-texto campo-nombre-input"
             maxlength="40"
-            placeholder="Ejemplo: Mateo…"
+            placeholder="Ejemplo: Enmanuel o Mateo…"
             autocomplete="given-name"
           >
         </div>
@@ -139,26 +139,25 @@
       </button>
 
       <div class="divisor-oauth" aria-hidden="true">
-        <span>o</span>
+        <span>Docentes</span>
       </div>
 
-      <button type="button" id="btn-bienvenida-google" class="btn-google btn-gigante-google">
-        <svg class="icono-google" width="20" height="20" viewBox="0 0 24 24" aria-hidden="true">
-          <path fill="#4285F4" d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17z"/>
-          <path fill="#34A853" d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.88-3.05c-1.08.72-2.45 1.16-4.05 1.16-3.12 0-5.77-2.11-6.72-4.96H1.29v3.14C3.26 21.3 7.31 24 12 24z"/>
-          <path fill="#FBBC05" d="M5.28 14.24c-.24-.72-.38-1.49-.38-2.24s.14-1.52.38-2.24V6.62H1.29C.47 8.24 0 10.06 0 12s.47 3.76 1.29 5.38l3.99-3.14z"/>
-          <path fill="#EA4335" d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.26 2.7 1.29 6.62l3.99 3.14c.95-2.85 3.6-4.96 6.72-4.96z"/>
-        </svg>
-        <span>Continuar con Google (OAuth 2.0)</span>
-      </button>
+      <section class="seccion-docente-bienvenida" aria-label="Acceso para docentes">
+        <p class="texto-docente-bienvenida">
+          ¿Eres docente? Inicia sesión con tu cuenta de Google para crear guías con IA:
+        </p>
+        <button type="button" id="btn-bienvenida-google" class="btn-google btn-gigante-google">
+          <svg class="icono-google" width="20" height="20" viewBox="0 0 24 24" aria-hidden="true">
+            <path fill="#4285F4" d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17z"/>
+            <path fill="#34A853" d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.88-3.05c-1.08.72-2.45 1.16-4.05 1.16-3.12 0-5.77-2.11-6.72-4.96H1.29v3.14C3.26 21.3 7.31 24 12 24z"/>
+            <path fill="#FBBC05" d="M5.28 14.24c-.24-.72-.38-1.49-.38-2.24s.14-1.52.38-2.24V6.62H1.29C.47 8.24 0 10.06 0 12s.47 3.76 1.29 5.38l3.99-3.14z"/>
+            <path fill="#EA4335" d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.26 2.7 1.29 6.62l3.99 3.14c.95-2.85 3.6-4.96 6.72-4.96z"/>
+          </svg>
+          <span>Acceso Docente con Google (OAuth 2.0)</span>
+        </button>
+      </section>
 
       <div id="estado-bienvenida" class="estado-suave" role="status" aria-live="polite"></div>
-
-      <div class="nota-profe-bienvenida">
-        <button type="button" id="btn-abrir-profe-bienvenida" class="btn-enlace">
-          Acceso para docentes y familias
-        </button>
-      </div>
     </section>
 
     <!-- Pantalla 2: Espacio Principal de Aprendizaje (3 vistas claras) -->
@@ -427,7 +426,7 @@
   <footer class="pie">
     <p>Apolo Educativo · Aprender paso a paso con calma y accesibilidad.</p>
     <button type="button" id="btn-modo-profe-pie" class="btn-enlace-pie" aria-haspopup="dialog">
-      Para docentes y familias
+      Panel Docente (crear guías con IA)
     </button>
   </footer>
 
@@ -495,69 +494,55 @@
     </div>
   </dialog>
 
-  <!-- Modal nativo: Modo Profe / Familia -->
-  <dialog id="modal-profe" closedby="any" aria-labelledby="titulo-modal-profe">
+  <!-- Modal nativo: Panel Docente (Google OAuth 2.0 obligatorio + Creador con IA) -->
+  <dialog id="modal-profe" class="modal-profe" closedby="any" aria-labelledby="titulo-modal-profe">
     <div class="modal-interior">
       <div class="modal-cabecera">
-        <h1 id="titulo-modal-profe">Para docentes y familias</h1>
+        <h1 id="titulo-modal-profe">Panel Docente</h1>
         <form method="dialog">
-          <button type="submit" class="btn-icono-pequeno" aria-label="Cerrar panel de docentes y familias">✕</button>
+          <button type="submit" class="btn-icono-pequeno" aria-label="Cerrar panel docente">✕</button>
         </form>
       </div>
 
-      <!-- Paso 1: Acceso docente / familiar -->
+      <!-- Paso 1: Autenticación obligatoria Docente con Google OAuth 2.0 -->
       <div id="profe-paso-auth" class="profe-bloque">
-        <p class="texto-ayuda">
-          Crea guías paso a paso y compártelas por enlace, WhatsApp o Telegram.
+        <div id="profe-aviso-estudiante" class="aviso-estudiante-profe" role="note" hidden></div>
+
+        <p id="profe-texto-auth-base" class="texto-ayuda">
+          Para crear y publicar guías educativas con IA es obligatorio verificar tu cuenta docente con Google (OAuth 2.0).
         </p>
+
         <div id="profe-estado-auth" class="estado-suave" role="status" aria-live="polite"></div>
-        <button type="button" id="btn-google-oauth" class="btn-google btn-tactil">
+
+        <button type="button" id="btn-google-oauth" class="btn-google btn-tactil btn-google-modal" autofocus>
           <svg class="icono-google" width="20" height="20" viewBox="0 0 24 24" aria-hidden="true">
             <path fill="#4285F4" d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17z"/>
             <path fill="#34A853" d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.88-3.05c-1.08.72-2.45 1.16-4.05 1.16-3.12 0-5.77-2.11-6.72-4.96H1.29v3.14C3.26 21.3 7.31 24 12 24z"/>
             <path fill="#FBBC05" d="M5.28 14.24c-.24-.72-.38-1.49-.38-2.24s.14-1.52.38-2.24V6.62H1.29C.47 8.24 0 10.06 0 12s.47 3.76 1.29 5.38l3.99-3.14z"/>
             <path fill="#EA4335" d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.26 2.7 1.29 6.62l3.99 3.14c.95-2.85 3.6-4.96 6.72-4.96z"/>
           </svg>
-          <span>Iniciar sesión con Google (OAuth 2.0)</span>
+          <span>Iniciar sesión Docente con Google (OAuth 2.0)</span>
         </button>
-        <button type="button" id="btn-profe-rapido" class="btn-primario btn-tactil" autofocus>
-          Continuar como docente o familia
+
+        <button type="button" id="btn-cerrar-sesion-estudiante" class="btn-texto-accion btn-cerrar-sesion-sec" hidden>
+          Cerrar sesión actual
         </button>
       </div>
 
-      <!-- Paso 2: Creador de guías compartibles (validado contra AMBITOS_PERMITIDOS y 3–5 pasos) -->
-      <form id="form-crear-guia" class="profe-bloque" hidden>
+      <!-- Paso 2: Creador de Guías Asistido por IA (solo visible para rol === "docente") -->
+      <form id="form-crear-guia" class="profe-bloque" novalidate hidden>
         <div id="profe-sesion-tarjeta" class="profe-sesion-tarjeta">
           <div class="profe-sesion-fila">
             <p class="profe-sesion-info" id="profe-sesion-info">
-              <strong id="profe-nombre-sesion">Sesión activa</strong>
+              <strong id="profe-nombre-sesion">Docente verificado (Google OAuth 2.0)</strong>
             </p>
             <button type="button" id="btn-cerrar-sesion" class="btn-texto-accion btn-cerrar-sesion">
               Cerrar sesión
             </button>
           </div>
-          <button type="button" id="btn-profe-conectar-google" class="btn-google btn-google-compacto" hidden>
-            <svg class="icono-google" width="18" height="18" viewBox="0 0 24 24" aria-hidden="true">
-              <path fill="#4285F4" d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17z"/>
-              <path fill="#34A853" d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.88-3.05c-1.08.72-2.45 1.16-4.05 1.16-3.12 0-5.77-2.11-6.72-4.96H1.29v3.14C3.26 21.3 7.31 24 12 24z"/>
-              <path fill="#FBBC05" d="M5.28 14.24c-.24-.72-.38-1.49-.38-2.24s.14-1.52.38-2.24V6.62H1.29C.47 8.24 0 10.06 0 12s.47 3.76 1.29 5.38l3.99-3.14z"/>
-              <path fill="#EA4335" d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.26 2.7 1.29 6.62l3.99 3.14c.95-2.85 3.6-4.96 6.72-4.96z"/>
-            </svg>
-            <span>Conectar con Google (OAuth 2.0)</span>
-          </button>
-          <div id="profe-estado-oauth-inline" class="estado-suave" role="status" aria-live="polite"></div>
         </div>
 
-        <div class="campo-grupo">
-          <label for="guia-titulo" class="etiqueta-campo">Título de la guía</label>
-          <input id="guia-titulo" type="text" class="campo-texto" required maxlength="110" placeholder="Ejemplo: Detective de vocales">
-        </div>
-
-        <div class="fila-dos-columnas">
-          <div class="campo-grupo">
-            <label for="guia-icono" class="etiqueta-campo">Icono</label>
-            <input id="guia-icono" type="text" class="campo-texto campo-icono" maxlength="4" value="🌟">
-          </div>
+        <div class="fila-ambito-titulo">
           <div class="campo-grupo">
             <label for="guia-ambito" class="etiqueta-campo">Materia</label>
             <select id="guia-ambito" class="campo-texto campo-select">
@@ -569,27 +554,67 @@
               <option value="salud_habitos">Hábitos y bienestar</option>
             </select>
           </div>
+          <div class="campo-grupo">
+            <label for="guia-titulo" class="etiqueta-campo">Título (opcional)</label>
+            <input id="guia-titulo" type="text" class="campo-texto" maxlength="110" placeholder="Opcional: Apolo puede sugerir el título…">
+          </div>
         </div>
 
         <div class="campo-grupo">
-          <label for="guia-descripcion" class="etiqueta-campo">Descripción corta</label>
-          <span id="ayuda-descripcion" class="texto-ayuda">Una frase clara (máximo 20 palabras).</span>
-          <input id="guia-descripcion" type="text" class="campo-texto" aria-describedby="ayuda-descripcion" required maxlength="180" placeholder="Aprende a reconocer vocales en tres pasos sencillos.">
-        </div>
-
-        <div class="campo-grupo">
-          <label for="guia-pasos" class="etiqueta-campo">Pasos (uno por línea)</label>
-          <span id="ayuda-pasos" class="texto-ayuda">Escribe entre 3 y 5 pasos cortos y claros.</span>
-          <textarea id="guia-pasos" class="campo-texto campo-textarea" rows="4" aria-describedby="ayuda-pasos" required placeholder="Encuentra la vocal A en la primera palabra&#10;Encuentra la vocal E en la segunda palabra&#10;Di en voz alta una palabra con la vocal O"></textarea>
+          <label for="guia-idea-docente" class="etiqueta-campo">¿Qué quieres que practiquen tus estudiantes?</label>
+          <span id="ayuda-idea-docente" class="texto-ayuda">Escribe con tus palabras los ejercicios o el tema (entre 3 y 5 puntos). La IA de Apolo redactará cada paso con buena ortografía, pistas graduales, apoyo visual y botones de respuesta para los niños.</span>
+          <textarea
+            id="guia-idea-docente"
+            class="campo-texto campo-textarea campo-idea-ia"
+            rows="4"
+            aria-describedby="ayuda-idea-docente"
+            required
+            maxlength="1500"
+            placeholder="Ejemplo: Quiero que cuenten cuántas letras A hay en Piedra, cuántas E hay en Esternocleidomastoideo y cuánto es 18 por 9."
+          ></textarea>
         </div>
 
         <div id="profe-estado-crear" class="estado-suave" role="status" aria-live="polite"></div>
 
-        <div class="modal-acciones">
+        <div class="acciones-creador-ia">
+          <button type="button" id="btn-previsualizar-guia" class="btn-secundario btn-tactil">
+            ✨ Previsualizar pasos con IA
+          </button>
           <button type="submit" id="btn-guardar-guia" class="btn-primario btn-tactil">
-            Crear y compartir guía
+            🚀 Crear y compartir guía con IA
           </button>
         </div>
+
+        <!-- Vista previa limpia y editable generada por IA -->
+        <section id="vista-previa-guia" class="vista-previa-guia" aria-labelledby="titulo-vista-previa" hidden>
+          <div class="previa-cabecera">
+            <h2 id="titulo-vista-previa" class="previa-titulo-seccion">Vista previa armada por Apolo IA</h2>
+            <button type="button" id="btn-limpiar-previa" class="btn-texto-accion">
+              Descartar
+            </button>
+          </div>
+          <p class="previa-nota-edicion">
+            Revisa cómo quedaron los pasos. Puedes editar el título, la descripción o cualquier consigna antes de publicar.
+          </p>
+
+          <div class="previa-meta-grid">
+            <div class="campo-grupo">
+              <label for="previa-icono" class="etiqueta-campo">Icono</label>
+              <input id="previa-icono" type="text" class="campo-texto campo-icono" maxlength="4">
+            </div>
+            <div class="campo-grupo">
+              <label for="previa-titulo" class="etiqueta-campo">Título sugerido</label>
+              <input id="previa-titulo" type="text" class="campo-texto" maxlength="110">
+            </div>
+          </div>
+
+          <div class="campo-grupo">
+            <label for="previa-descripcion" class="etiqueta-campo">Descripción corta</label>
+            <input id="previa-descripcion" type="text" class="campo-texto" maxlength="180">
+          </div>
+
+          <ol id="previa-lista-pasos" class="previa-lista-pasos"></ol>
+        </section>
       </form>
     </div>
   </dialog>

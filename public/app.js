@@ -43,6 +43,7 @@
     icono: "Icono",
     ambito: "Materia",
     descripcion_corta: "Descripción corta",
+    idea_docente: "Tu idea de la guía",
     pasos: "Pasos",
     nombre: "Nombre",
     mensaje: "Mensaje",
@@ -95,7 +96,8 @@
     eventoInstalacionPwa: null,
     ultimoMensajeCopia: "",
     temporizadoresCopia: new WeakMap(),
-    firebaseAuthInicializado: false
+    firebaseAuthInicializado: false,
+    borradorGuiaIA: null
   };
 
   estado.audioApolo.preload = "auto";
@@ -113,7 +115,7 @@
       "btn-voz-cabecera", "btn-tema", "btn-fuente", "btn-modo-profe", "btn-modo-profe-pie",
       "vista-bienvenida", "banner-guia-compartida", "texto-guia-compartida",
       "input-nombre-propio",
-      "btn-entrar-nino", "btn-bienvenida-google", "estado-bienvenida", "btn-abrir-profe-bienvenida",
+      "btn-entrar-nino", "btn-bienvenida-google", "estado-bienvenida",
       "vista-estudio", "btn-tab-chat", "btn-tab-mision", "btn-tab-guias", "btn-instalar-pwa",
       "banner-celebracion", "texto-celebracion", "btn-cerrar-celebracion",
       "caja-error", "texto-error", "btn-cerrar-error",
@@ -136,11 +138,14 @@
       "texto-resumen-medallas", "lista-medallas",
       "modal-compartir", "compartir-descripcion", "input-enlace-compartir",
       "btn-copiar-enlace", "enlace-whatsapp", "enlace-telegram", "btn-compartir-nativo",
-      "modal-profe", "profe-paso-auth", "profe-estado-auth", "btn-google-oauth", "btn-profe-rapido",
+      "modal-profe", "profe-paso-auth", "profe-aviso-estudiante", "profe-texto-auth-base",
+      "profe-estado-auth", "btn-google-oauth", "btn-cerrar-sesion-estudiante",
       "form-crear-guia", "profe-sesion-tarjeta", "profe-sesion-info", "profe-nombre-sesion",
-      "btn-cerrar-sesion", "btn-profe-conectar-google", "profe-estado-oauth-inline",
-      "guia-titulo", "guia-icono", "guia-ambito",
-      "guia-descripcion", "guia-pasos", "profe-estado-crear", "btn-guardar-guia"
+      "btn-cerrar-sesion",
+      "guia-ambito", "guia-titulo", "guia-idea-docente",
+      "profe-estado-crear", "btn-previsualizar-guia", "btn-guardar-guia",
+      "vista-previa-guia", "btn-limpiar-previa", "previa-icono", "previa-titulo",
+      "previa-descripcion", "previa-lista-pasos"
     ].forEach((id) => {
       el[id] = $(id);
     });
@@ -687,7 +692,9 @@
     }
 
     if (!respuesta.ok) {
-      throw new Error(formatearDetalleError(datos));
+      const error = new Error(formatearDetalleError(datos));
+      error.status = respuesta.status;
+      throw error;
     }
 
     return datos;
@@ -710,36 +717,61 @@
     return guia.pasos[indice] || null;
   }
 
+  function esDocenteGoogle(usuario = estado.usuario) {
+    return Boolean(estado.token && usuario && usuario.rol === "docente");
+  }
+
   function esSesionGoogleOAuth(usuario = estado.usuario) {
-    return Boolean(usuario && usuario.metodo_auth === "firebase_oauth2");
+    return Boolean(usuario && (usuario.metodo_auth === "firebase_oauth2" || usuario.rol === "docente"));
   }
 
   function actualizarPanelSesionProfe() {
-    const autenticado = Boolean(estado.token && estado.usuario);
     if (!el["profe-paso-auth"] || !el["form-crear-guia"]) return;
 
-    el["profe-paso-auth"].hidden = autenticado;
-    el["form-crear-guia"].hidden = !autenticado;
+    const tieneSesion = Boolean(estado.token && estado.usuario);
+    const esDocente = esDocenteGoogle(estado.usuario);
 
-    if (!autenticado) {
+    el["profe-paso-auth"].hidden = esDocente;
+    el["form-crear-guia"].hidden = !esDocente;
+
+    if (!esDocente) {
+      if (el["profe-aviso-estudiante"]) {
+        limpiarHijos(el["profe-aviso-estudiante"]);
+        if (tieneSesion) {
+          const nombreEstudiante = String(estado.usuario.nombre || "Explorador").trim();
+          el["profe-aviso-estudiante"].appendChild(document.createTextNode("Ahora estás en modo estudiante ("));
+          const strong = document.createElement("strong");
+          strong.textContent = nombreEstudiante;
+          el["profe-aviso-estudiante"].appendChild(strong);
+          el["profe-aviso-estudiante"].appendChild(
+            document.createTextNode("). Para crear y publicar guías educativas es obligatorio verificar tu cuenta docente con Google (OAuth 2.0).")
+          );
+          el["profe-aviso-estudiante"].hidden = false;
+        } else {
+          el["profe-aviso-estudiante"].hidden = true;
+        }
+      }
+      if (el["profe-texto-auth-base"]) {
+        el["profe-texto-auth-base"].hidden = tieneSesion;
+      }
+      if (el["btn-cerrar-sesion-estudiante"]) {
+        el["btn-cerrar-sesion-estudiante"].hidden = !tieneSesion;
+      }
       return;
     }
 
     const usuario = estado.usuario;
-    const nombre = usuario.nombre || "Explorador";
-    const correo = usuario.email || usuario.correo || "";
-    const esOAuth = esSesionGoogleOAuth(usuario);
+    const nombre = String(usuario.nombre || "").trim();
+    const correo = String(usuario.email || usuario.correo || "").trim();
+    const identidad = (nombre && correo && nombre.toLowerCase() !== correo.toLowerCase())
+      ? `${nombre} · ${correo}`
+      : (correo || nombre || "Docente");
 
     if (el["profe-sesion-tarjeta"]) {
-      el["profe-sesion-tarjeta"].classList.toggle("es-invitado", !esOAuth);
+      el["profe-sesion-tarjeta"].classList.remove("es-invitado");
     }
     if (el["profe-nombre-sesion"]) {
-      el["profe-nombre-sesion"].textContent = esOAuth
-        ? `🔐 Sesión OAuth 2.0 (Google): ${correo || nombre}`
-        : `🔑 Sesión rápida JWT: ${nombre}`;
-    }
-    if (el["btn-profe-conectar-google"]) {
-      el["btn-profe-conectar-google"].hidden = esOAuth;
+      el["profe-nombre-sesion"].textContent = `🔐 Docente verificado (Google OAuth 2.0): ${identidad}`;
     }
   }
 
@@ -1903,7 +1935,10 @@
     });
   }
 
-  async function iniciarSesionGoogleFirebase(nodoEstado = el["profe-estado-auth"], { irAChatAlEntrar = false } = {}) {
+  async function iniciarSesionGoogleFirebase(
+    nodoEstado = el["profe-estado-auth"],
+    { abrirCreadorAlEntrar = false, irAChatAlEntrar = false } = {}
+  ) {
     if (!estado.salud) {
       await cargarSalud();
     }
@@ -1911,12 +1946,14 @@
     if (!cfg || !cfg.habilitado) {
       mostrarEstadoSuave(
         nodoEstado,
-        "Google OAuth 2.0 aún no está configurado en el servidor. Usa el acceso rápido mientras tanto.",
+        "Google OAuth 2.0 aún no está configurado en el servidor. Intenta más tarde.",
         true
       );
       return;
     }
 
+    if (el["btn-google-oauth"]) el["btn-google-oauth"].disabled = true;
+    if (el["btn-bienvenida-google"]) el["btn-bienvenida-google"].disabled = true;
     mostrarEstadoSuave(nodoEstado, "Abriendo ventana segura de Google (OAuth 2.0)…");
     try {
       await cargarScriptExterno("https://www.gstatic.com/firebasejs/10.14.1/firebase-app-compat.js");
@@ -1937,9 +1974,15 @@
       await autenticarOAuth({ id_token: idToken });
       mostrarEstadoSuave(nodoEstado, "");
       actualizarPanelSesionProfe();
-      anunciar("Sesión iniciada con Google OAuth 2.0.");
+      anunciar("Sesión docente verificada con Google OAuth 2.0.");
 
-      if (irAChatAlEntrar) {
+      if (abrirCreadorAlEntrar) {
+        mostrarVista("chat");
+        abrirModalProfe();
+        if (esDocenteGoogle() && el["guia-idea-docente"]) {
+          el["guia-idea-docente"].focus({ preventScroll: true });
+        }
+      } else if (irAChatAlEntrar) {
         if (estado.guiaCompartidaUrl && obtenerGuiaPorId(estado.guiaCompartidaUrl)) {
           await iniciarGuia(estado.guiaCompartidaUrl);
         } else {
@@ -1949,9 +1992,188 @@
     } catch (error) {
       mostrarEstadoSuave(
         nodoEstado,
-        (error && error.message) || "No se pudo completar el acceso con Google.",
+        (error && error.message) || "No se pudo completar el acceso docente con Google.",
         true
       );
+    } finally {
+      if (el["btn-google-oauth"]) el["btn-google-oauth"].disabled = false;
+      if (el["btn-bienvenida-google"]) el["btn-bienvenida-google"].disabled = false;
+    }
+  }
+
+  function limpiarVistaPreviaIA() {
+    estado.borradorGuiaIA = null;
+    if (el["vista-previa-guia"]) {
+      el["vista-previa-guia"].hidden = true;
+    }
+    if (el["previa-icono"]) el["previa-icono"].value = "";
+    if (el["previa-titulo"]) el["previa-titulo"].value = "";
+    if (el["previa-descripcion"]) el["previa-descripcion"].value = "";
+    if (el["previa-lista-pasos"]) {
+      limpiarHijos(el["previa-lista-pasos"]);
+    }
+  }
+
+  function renderizarVistaPreviaGuia(borrador) {
+    if (!borrador || !Array.isArray(borrador.pasos)) return;
+    el["previa-icono"].value = String(borrador.icono || "🌟").trim() || "🌟";
+    el["previa-titulo"].value = String(borrador.titulo || "").trim();
+    el["previa-descripcion"].value = String(borrador.descripcion_corta || "").trim();
+
+    limpiarHijos(el["previa-lista-pasos"]);
+    borrador.pasos.forEach((paso, indice) => {
+      const numero = Number(paso.numero) || (indice + 1);
+      const li = document.createElement("li");
+      li.className = "previa-paso-card";
+
+      const cab = document.createElement("div");
+      cab.className = "previa-paso-cabecera";
+      const badge = document.createElement("span");
+      badge.className = "previa-paso-num numero-tabular";
+      badge.textContent = `Paso ${numero}`;
+      cab.appendChild(badge);
+      li.appendChild(cab);
+
+      const idConsigna = `previa-consigna-${numero}`;
+      const label = document.createElement("label");
+      label.htmlFor = idConsigna;
+      label.className = "visually-hidden";
+      label.textContent = `Consigna del paso ${numero}`;
+      li.appendChild(label);
+
+      const textarea = document.createElement("textarea");
+      textarea.id = idConsigna;
+      textarea.className = "campo-texto previa-paso-consigna";
+      textarea.rows = 2;
+      textarea.maxLength = 400;
+      textarea.value = String(paso.consigna || "");
+      textarea.addEventListener("input", () => {
+        if (estado.borradorGuiaIA && Array.isArray(estado.borradorGuiaIA.pasos) && estado.borradorGuiaIA.pasos[indice]) {
+          estado.borradorGuiaIA.pasos[indice].consigna = textarea.value;
+        }
+      });
+      li.appendChild(textarea);
+
+      const retoVisual = String(paso.reto_visual || "").trim();
+      if (retoVisual) {
+        const cajaReto = document.createElement("div");
+        cajaReto.className = "previa-reto-visual";
+        const etReto = document.createElement("p");
+        etReto.className = "previa-reto-etiqueta";
+        etReto.textContent = "Apoyo visual";
+        const txtReto = document.createElement("p");
+        txtReto.className = "previa-reto-texto";
+        txtReto.textContent = retoVisual;
+        cajaReto.appendChild(etReto);
+        cajaReto.appendChild(txtReto);
+        li.appendChild(cajaReto);
+      }
+
+      const opciones = Array.isArray(paso.opciones_rapidas)
+        ? paso.opciones_rapidas.filter((op) => String(op || "").trim())
+        : [];
+      if (opciones.length > 0) {
+        const filaOp = document.createElement("div");
+        filaOp.className = "previa-opciones-lista";
+        opciones.forEach((op) => {
+          const chip = document.createElement("span");
+          chip.className = "previa-opcion-chip";
+          chip.textContent = typeof op === "string" ? op : String(op.texto || op.label || "");
+          filaOp.appendChild(chip);
+        });
+        li.appendChild(filaOp);
+      }
+
+      const pista = String(paso.pista || "").trim();
+      if (pista) {
+        const details = document.createElement("details");
+        details.className = "previa-pista-details";
+        const summary = document.createElement("summary");
+        summary.textContent = "Ver pista oculta redactada por IA";
+        const pPista = document.createElement("p");
+        pPista.className = "previa-pista-texto";
+        pPista.textContent = pista;
+        details.appendChild(summary);
+        details.appendChild(pPista);
+        li.appendChild(details);
+      }
+
+      el["previa-lista-pasos"].appendChild(li);
+    });
+
+    el["vista-previa-guia"].hidden = false;
+    el["vista-previa-guia"].scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }
+
+  function fijarOcupadoCreadorGuia(ocupado) {
+    if (el["btn-previsualizar-guia"]) el["btn-previsualizar-guia"].disabled = ocupado;
+    if (el["btn-guardar-guia"]) el["btn-guardar-guia"].disabled = ocupado;
+    if (el["btn-limpiar-previa"]) el["btn-limpiar-previa"].disabled = ocupado;
+  }
+
+  async function manejarPrevisualizarGuia() {
+    if (!esDocenteGoogle()) {
+      actualizarPanelSesionProfe();
+      return;
+    }
+
+    const idea_docente = el["guia-idea-docente"].value.trim();
+    const ambito = el["guia-ambito"].value;
+    const titulo = el["guia-titulo"].value.trim();
+
+    if (idea_docente.length < 8) {
+      mostrarEstadoSuave(
+        el["profe-estado-crear"],
+        "Cuéntale a Apolo qué quieres que practiquen tus estudiantes (al menos una frase breve).",
+        true
+      );
+      el["guia-idea-docente"].focus();
+      return;
+    }
+
+    fijarOcupadoCreadorGuia(true);
+    mostrarEstadoSuave(el["profe-estado-crear"], "Apolo IA está redactando y ordenando los pasos…");
+
+    try {
+      const datos = await apiFetch("/api/guias/estructurar", {
+        method: "POST",
+        body: JSON.stringify({ idea_docente, ambito, titulo })
+      });
+      if (!datos || !datos.borrador || !Array.isArray(datos.borrador.pasos)) {
+        throw new Error("La IA no devolvió pasos válidos. Intenta describir la actividad con un poco más de detalle.");
+      }
+
+      estado.borradorGuiaIA = {
+        titulo: String(datos.borrador.titulo || titulo || "Nueva guía").trim(),
+        icono: String(datos.borrador.icono || "🌟").trim() || "🌟",
+        ambito: String(datos.borrador.ambito || ambito || "lenguaje"),
+        descripcion_corta: String(datos.borrador.descripcion_corta || "").trim(),
+        pasos: datos.borrador.pasos.map((p, i) => ({
+          numero: Number(p.numero) || (i + 1),
+          consigna: String(p.consigna || "").trim(),
+          pista: String(p.pista || "").trim(),
+          reto_visual: String(p.reto_visual || "").trim(),
+          opciones_rapidas: Array.isArray(p.opciones_rapidas)
+            ? p.opciones_rapidas.map((op) => (typeof op === "string" ? op : String((op && (op.texto || op.label)) || ""))).filter(Boolean)
+            : []
+        }))
+      };
+
+      renderizarVistaPreviaGuia(estado.borradorGuiaIA);
+      mostrarEstadoSuave(
+        el["profe-estado-crear"],
+        "¡Vista previa lista! Revisa o edita cualquier consigna antes de publicar."
+      );
+      anunciar("Vista previa generada por la IA de Apolo.");
+    } catch (error) {
+      if (error && (error.status === 401 || error.status === 403)) {
+        actualizarPanelSesionProfe();
+        mostrarEstadoSuave(el["profe-estado-auth"], error.message, true);
+      } else {
+        mostrarEstadoSuave(el["profe-estado-crear"], error.message, true);
+      }
+    } finally {
+      fijarOcupadoCreadorGuia(false);
     }
   }
 
@@ -1973,6 +2195,7 @@
     estado.chatMensajes = [];
     estado.guiaActivaId = "";
     guardarStorage(CLAVE_TOKEN, null);
+    limpiarVistaPreviaIA();
 
     if (el["modal-profe"] && el["modal-profe"].open) {
       el["modal-profe"].close();
@@ -1980,7 +2203,6 @@
 
     mostrarEstadoSuave(el["estado-bienvenida"], "");
     mostrarEstadoSuave(el["profe-estado-auth"], "");
-    mostrarEstadoSuave(el["profe-estado-oauth-inline"], "");
     mostrarEstadoSuave(el["profe-estado-crear"], "");
 
     el["vista-estudio"].hidden = true;
@@ -1993,59 +2215,100 @@
 
   function abrirModalProfe() {
     mostrarEstadoSuave(el["profe-estado-auth"], "");
-    mostrarEstadoSuave(el["profe-estado-oauth-inline"], "");
     mostrarEstadoSuave(el["profe-estado-crear"], "");
     actualizarPanelSesionProfe();
-    el["modal-profe"].showModal();
+    if (!el["modal-profe"].open) {
+      el["modal-profe"].showModal();
+    }
   }
 
   async function manejarCrearGuia(evento) {
     evento.preventDefault();
-    const titulo = el["guia-titulo"].value.trim();
-    const icono = el["guia-icono"].value.trim() || "🌟";
+    if (!esDocenteGoogle()) {
+      actualizarPanelSesionProfe();
+      return;
+    }
+
     const ambito = el["guia-ambito"].value;
-    const descripcion_corta = el["guia-descripcion"].value.trim();
-    const pasos = el["guia-pasos"].value
-      .split(/\r?\n/)
-      .map((linea) => linea.trim())
-      .filter(Boolean);
+    const tituloOpcional = el["guia-titulo"].value.trim();
+    const idea_docente = el["guia-idea-docente"].value.trim();
 
-    if (!titulo || !descripcion_corta) {
-      mostrarEstadoSuave(el["profe-estado-crear"], "Escribe un título y una descripción corta.", true);
-      return;
+    let payload = null;
+    let mensajeCarga = "Apolo IA está creando y puliendo tu guía…";
+
+    if (estado.borradorGuiaIA && Array.isArray(estado.borradorGuiaIA.pasos) && estado.borradorGuiaIA.pasos.length >= 1) {
+      const tituloFinal = el["previa-titulo"].value.trim() || estado.borradorGuiaIA.titulo;
+      const iconoFinal = el["previa-icono"].value.trim() || estado.borradorGuiaIA.icono || "🌟";
+      const descripcionFinal = el["previa-descripcion"].value.trim() || estado.borradorGuiaIA.descripcion_corta;
+      const pasosFinales = estado.borradorGuiaIA.pasos.map((p, i) => ({
+        numero: i + 1,
+        consigna: String(p.consigna || "").trim(),
+        pista: String(p.pista || "").trim(),
+        reto_visual: String(p.reto_visual || "").trim(),
+        opciones_rapidas: Array.isArray(p.opciones_rapidas) ? p.opciones_rapidas : []
+      }));
+
+      if (!tituloFinal || !descripcionFinal || pasosFinales.some((p) => !p.consigna)) {
+        mostrarEstadoSuave(
+          el["profe-estado-crear"],
+          "Revisa que el título, la descripción corta y todas las consignas estén completos.",
+          true
+        );
+        return;
+      }
+
+      payload = {
+        titulo: tituloFinal,
+        icono: iconoFinal,
+        ambito: estado.borradorGuiaIA.ambito || ambito,
+        descripcion_corta: descripcionFinal,
+        pasos: pasosFinales
+      };
+      mensajeCarga = "Publicando tu guía educativa…";
+    } else {
+      if (idea_docente.length < 8) {
+        mostrarEstadoSuave(
+          el["profe-estado-crear"],
+          "Cuéntale a Apolo qué quieres que practiquen tus estudiantes (al menos una frase breve).",
+          true
+        );
+        el["guia-idea-docente"].focus();
+        return;
+      }
+
+      payload = {
+        idea_docente,
+        ambito,
+        titulo: tituloOpcional
+      };
     }
 
-    if (descripcion_corta.split(/\s+/).filter(Boolean).length > 20) {
-      mostrarEstadoSuave(el["profe-estado-crear"], "La descripción corta debe tener máximo 20 palabras.", true);
-      return;
-    }
-
-    if (pasos.length < 3 || pasos.length > 5) {
-      mostrarEstadoSuave(el["profe-estado-crear"], "Escribe entre 3 y 5 pasos cortos (uno por línea).", true);
-      return;
-    }
-
-    el["btn-guardar-guia"].disabled = true;
-    mostrarEstadoSuave(el["profe-estado-crear"], "Guardando tu guía educativa…");
+    fijarOcupadoCreadorGuia(true);
+    mostrarEstadoSuave(el["profe-estado-crear"], mensajeCarga);
 
     try {
       const datos = await apiFetch("/api/guias", {
         method: "POST",
-        body: JSON.stringify({ titulo, icono, ambito, descripcion_corta, pasos })
+        body: JSON.stringify(payload)
       });
       await cargarGuias();
       el["form-crear-guia"].reset();
-      el["guia-icono"].value = "🌟";
+      limpiarVistaPreviaIA();
       mostrarEstadoSuave(el["profe-estado-crear"], "");
       el["modal-profe"].close();
       if (datos && datos.guia) {
         abrirModalCompartir(datos.guia);
       }
-      anunciar("Guía creada y lista para compartir.");
+      anunciar("Guía creada con IA y lista para compartir.");
     } catch (error) {
-      mostrarEstadoSuave(el["profe-estado-crear"], error.message, true);
+      if (error && (error.status === 401 || error.status === 403)) {
+        actualizarPanelSesionProfe();
+        mostrarEstadoSuave(el["profe-estado-auth"], error.message, true);
+      } else {
+        mostrarEstadoSuave(el["profe-estado-crear"], error.message, true);
+      }
     } finally {
-      el["btn-guardar-guia"].disabled = false;
+      fijarOcupadoCreadorGuia(false);
     }
   }
 
@@ -2126,12 +2389,11 @@
       entrarComoInvitado(obtenerNombreElegidoActual());
     });
     el["btn-bienvenida-google"].addEventListener("click", () => {
-      iniciarSesionGoogleFirebase(el["estado-bienvenida"], { irAChatAlEntrar: true });
+      iniciarSesionGoogleFirebase(el["estado-bienvenida"], { abrirCreadorAlEntrar: true });
     });
 
     el["btn-modo-profe"].addEventListener("click", abrirModalProfe);
     el["btn-modo-profe-pie"].addEventListener("click", abrirModalProfe);
-    el["btn-abrir-profe-bienvenida"].addEventListener("click", abrirModalProfe);
 
     el["btn-ver-medallas"].addEventListener("click", () => {
       el["modal-medallas"].showModal();
@@ -2242,29 +2504,26 @@
     }
 
     el["btn-google-oauth"].addEventListener("click", () => {
-      iniciarSesionGoogleFirebase(el["profe-estado-auth"], { irAChatAlEntrar: false });
-    });
-    el["btn-profe-conectar-google"].addEventListener("click", () => {
-      iniciarSesionGoogleFirebase(el["profe-estado-oauth-inline"], { irAChatAlEntrar: false });
+      iniciarSesionGoogleFirebase(el["profe-estado-auth"], { abrirCreadorAlEntrar: false, irAChatAlEntrar: false });
     });
     el["btn-cerrar-sesion"].addEventListener("click", cerrarSesion);
-    el["btn-profe-rapido"].addEventListener("click", async () => {
-      el["btn-profe-rapido"].disabled = true;
-      mostrarEstadoSuave(el["profe-estado-auth"], "Preparando sesión docente…");
-      try {
-        const datos = await apiFetch("/api/auth/invitado", {
-          method: "POST",
-          body: JSON.stringify({ nombre: "Profe" })
-        });
-        completarInicioSesion(datos);
-        mostrarEstadoSuave(el["profe-estado-auth"], "");
-        if (estado.guias.length === 0) {
-          void cargarGuias().catch(() => {});
-        }
-      } catch (error) {
-        mostrarEstadoSuave(el["profe-estado-auth"], error.message, true);
-      } finally {
-        el["btn-profe-rapido"].disabled = false;
+    el["btn-cerrar-sesion-estudiante"].addEventListener("click", cerrarSesion);
+
+    el["btn-previsualizar-guia"].addEventListener("click", manejarPrevisualizarGuia);
+    el["btn-limpiar-previa"].addEventListener("click", () => {
+      limpiarVistaPreviaIA();
+      mostrarEstadoSuave(el["profe-estado-crear"], "");
+    });
+    el["guia-idea-docente"].addEventListener("input", () => {
+      if (estado.borradorGuiaIA) {
+        limpiarVistaPreviaIA();
+        mostrarEstadoSuave(el["profe-estado-crear"], "");
+      }
+    });
+    el["guia-ambito"].addEventListener("change", () => {
+      if (estado.borradorGuiaIA) {
+        limpiarVistaPreviaIA();
+        mostrarEstadoSuave(el["profe-estado-crear"], "");
       }
     });
 

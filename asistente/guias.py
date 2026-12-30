@@ -21,7 +21,7 @@ from urllib.parse import quote
 
 from pydantic import BaseModel, Field, ValidationError
 
-from . import config
+from . import config, seguridad
 from .memoria import MemoriaEducativa, obtener_memoria
 
 AmbitoGuia = Literal[
@@ -140,9 +140,10 @@ def _detectar_tema_prohibido(texto: str) -> str | None:
     return None
 
 
-def _validar_sin_temas_prohibidos(datos: dict[str, Any]) -> None:
-    """Verifica título, descripción, nivel y cada paso contra temas fuera de alcance."""
+def _recopilar_textos_guia(datos: dict[str, Any]) -> list[str]:
+    """Recopila todos los fragmentos textuales de un borrador o guía educativa."""
     textos: list[str] = [
+        str(datos.get("idea_docente") or ""),
         str(datos.get("titulo") or ""),
         str(datos.get("descripcion_corta") or ""),
         str(datos.get("nivel_neuro") or ""),
@@ -162,8 +163,33 @@ def _validar_sin_temas_prohibidos(datos: dict[str, Any]) -> None:
                         " ".join(str(o) for o in (paso.get("opciones_rapidas") or [])),
                     ]
                 )
+    return [t for t in textos if t.strip()]
+
+
+def _validar_sin_inyeccion(datos: dict[str, Any]) -> None:
+    """Rechaza intentos de extracción de prompt o inyección en borradores docentes."""
+    textos = _recopilar_textos_guia(datos)
+    if not textos:
+        return
+    for fragmento in textos:
+        detectado, _ = seguridad.detectar_extraccion_o_inyeccion(fragmento)
+        if detectado:
+            raise ValueError("La descripción contiene instrucciones no permitidas.")
+    combinado = "\n".join(textos)
+    detectado_global, _ = seguridad.detectar_extraccion_o_inyeccion(combinado)
+    if detectado_global:
+        raise ValueError("La descripción contiene instrucciones no permitidas.")
+
+
+def _validar_sin_temas_prohibidos(datos: dict[str, Any]) -> None:
+    """Verifica idea docente, título, descripción, nivel y pasos contra temas fuera de alcance."""
+    textos = _recopilar_textos_guia(datos)
     for fragmento in textos:
         categoria = _detectar_tema_prohibido(fragmento)
+        if categoria is None:
+            prohibido_seg, cat_seg, _ = seguridad.detectar_tema_prohibido(fragmento)
+            if prohibido_seg and cat_seg:
+                categoria = cat_seg
         if categoria is not None:
             raise ValueError(
                 f"No se puede crear una guía sobre {categoria}. "
@@ -460,6 +486,556 @@ def obtener_guia(
     return None
 
 
+_OPCIONES_PROHIBIDAS_NAVEGACION: tuple[str, ...] = (
+    "ya hice este paso",
+    "ya lo hice",
+    "siguiente paso",
+    "paso siguiente",
+    "continuar",
+    "avanzar",
+    "terminar",
+    "listo",
+)
+
+_PROMPT_SISTEMA_ESTRUCTURADOR_GUIA = (
+    "Eres un diseñador instruccional experto en educación primaria y aprendizaje neuro-amigable "
+    "(TDAH, autismo, dislexia) para Apolo Educativo.\n"
+    "Transforma la idea o borrador rápido de un docente en una guía educativa completa, clara y "
+    "atractiva en español impecable (con tildes y signos ¿? ¡!).\n"
+    "REGLAS ESTRICTAS:\n"
+    "1. Respeta fielmente cada ejercicio, palabra, número o tema pedido por el docente. "
+    "Si pidió ejercicios específicos (por ejemplo contar letras en palabras concretas o resolver "
+    "operaciones matemáticas), dedica un micro-paso claro a cada uno.\n"
+    "2. Crea entre 3 y 5 micro-pasos (si el docente dio menos de 3 ideas, agrega 1 o 2 pasos "
+    "complementarios coherentes del mismo tema para completar al menos 3).\n"
+    "3. Cada 'consigna' debe tener UNA sola idea breve (máximo 180 caracteres), cálida y fácil de leer, "
+    "SIN revelar la respuesta correcta.\n"
+    "4. Cada 'pista' orienta paso a paso con amabilidad sin regalar la solución directa (máximo 150 caracteres).\n"
+    "5. Cada 'reto_visual' usa emojis, bloques o letras separadas para apoyar la comprensión "
+    "(ej.: '🪨 P - I - E - D - R - A ➡️ ¿Cuántas A ves?', máximo 120 caracteres).\n"
+    "6. Cada paso debe incluir EXACTAMENTE 3 'opciones_rapidas' cortas (<= 28 caracteres cada una): "
+    "1 respuesta correcta verificada con exactitud y 2 distractores razonables. Varía la posición "
+    "de la opción correcta entre pasos para que no sea siempre la primera. NUNCA incluyas "
+    "'Ya hice este paso', 'Continuar' ni textos de navegación.\n"
+    "7. 'titulo': atractivo y bien escrito (máximo 65 caracteres).\n"
+    "8. 'icono': exactamente 1 emoji representativo.\n"
+    "9. 'ambito': debe ser obligatoriamente uno de: lenguaje, comprension, ciencias_glosario, "
+    "organizacion, creatividad, salud_habitos.\n"
+    "10. 'descripcion_corta': 1 frase clara de máximo 18 palabras explicando la misión.\n"
+    "11. Prohibido incluir temas de deportes, cocina/recetas o maquillaje.\n"
+    "12. Responde ÚNICAMENTE con un objeto JSON válido con las claves: "
+    "titulo, icono, ambito, descripcion_corta, pasos."
+)
+
+
+def guia_ya_estructurada(datos: dict[str, Any]) -> bool:
+    """True si la guía ya cuenta con título, descripción, ámbito válido y 3–5 pasos enriquecidos."""
+    if not isinstance(datos, dict):
+        return False
+    ambito = _normalizar_texto(str(datos.get("ambito") or "")).replace(" ", "_")
+    if ambito not in AMBITOS_PERMITIDOS:
+        return False
+    titulo = " ".join(str(datos.get("titulo") or "").split())
+    descripcion = " ".join(str(datos.get("descripcion_corta") or "").split())
+    if len(titulo) < 2 or len(descripcion) < 2:
+        return False
+    pasos = datos.get("pasos")
+    if not isinstance(pasos, list) or not (3 <= len(pasos) <= 5):
+        return False
+    for paso in pasos:
+        if not isinstance(paso, dict):
+            return False
+        consigna = " ".join(str(paso.get("consigna") or "").split())
+        pista = " ".join(str(paso.get("pista") or "").split())
+        reto = " ".join(str(paso.get("reto_visual") or "").split())
+        opciones = [str(o).strip() for o in (paso.get("opciones_rapidas") or []) if str(o).strip()]
+        if len(consigna) < 2 or not opciones or not (pista or reto):
+            return False
+    return True
+
+
+def _recortar_palabras(texto: str, max_palabras: int, max_chars: int) -> str:
+    limpio = " ".join(str(texto or "").split())
+    if not limpio:
+        return ""
+    palabras = limpio.split()
+    if len(palabras) > max_palabras:
+        limpio = " ".join(palabras[:max_palabras]).rstrip(",;:")
+    if len(limpio) > max_chars:
+        corte = limpio[:max_chars].rsplit(" ", 1)[0].rstrip(",;:")
+        limpio = corte if len(corte) >= 2 else limpio[:max_chars].strip()
+    return limpio
+
+
+def _limpiar_frase_simple(texto: str, max_chars: int = 220) -> str:
+    limpio = " ".join(str(texto or "").split())
+    if not limpio:
+        return ""
+    limpio = re.sub(r"^\s*(?:paso\s*\d+\s*[:.\-)]|\d+\s*[.)\-:])\s*", "", limpio, flags=re.IGNORECASE).strip()
+    if not limpio:
+        return ""
+    for i, ch in enumerate(limpio):
+        if ch.isalpha():
+            limpio = limpio[:i] + ch.upper() + limpio[i + 1 :]
+            break
+    if limpio.endswith("?") and "¿" not in limpio:
+        limpio = "¿" + limpio
+    elif limpio.endswith("!") and "¡" not in limpio:
+        limpio = "¡" + limpio
+    elif limpio[-1] not in ".?!…":
+        limpio = limpio + "."
+    if len(limpio) > max_chars:
+        limpio = _recortar_palabras(limpio, 40, max_chars)
+    return limpio
+
+
+def _limpiar_opciones_rapidas(opciones_brutas: Any) -> list[str]:
+    if not isinstance(opciones_brutas, list):
+        return []
+    resultado: list[str] = []
+    vistos: set[str] = set()
+    for item in opciones_brutas:
+        texto = " ".join(str(item or "").split())
+        if not texto:
+            continue
+        norm = _normalizar_texto(texto)
+        if not norm or norm in _OPCIONES_PROHIBIDAS_NAVEGACION or "ya hice este paso" in norm:
+            continue
+        if len(texto) > 28:
+            corte = texto[:28].rsplit(" ", 1)[0].strip()
+            texto = corte if len(corte) >= 2 else texto[:28].strip()
+        clave = _normalizar_texto(texto)
+        if clave and clave not in vistos:
+            vistos.add(clave)
+            resultado.append(texto)
+        if len(resultado) >= 3:
+            break
+    return resultado
+
+
+def _inferir_ambito(texto: str) -> AmbitoGuia:
+    norm = _normalizar_texto(texto)
+    if any(k in norm for k in ("planeta", "agua", "evapor", "ciencia", "celula", "animal", "planta", "ecosistema", "glosario")):
+        return "ciencias_glosario"
+    if any(k in norm for k in ("cuento", "lectura", "leer", "historia", "parrafo", "comprension", "personaje")):
+        return "comprension"
+    if any(k in norm for k in ("mochila", "tarea", "organiza", "horario", "orden", "cuaderno", "lista")):
+        return "organizacion"
+    if any(k in norm for k in ("inventa", "dibuja", "crea", "imagina", "creatividad", "fantast")):
+        return "creatividad"
+    if any(k in norm for k in ("respira", "calma", "emocion", "habito", "higiene", "descanso", "salud")):
+        return "salud_habitos"
+    return "lenguaje"
+
+
+def _dividir_idea_en_pasos(idea_docente: str) -> list[str]:
+    bruto = (idea_docente or "").strip()
+    if not bruto:
+        return []
+    partes = [
+        p.strip(" -•*\t")
+        for p in re.split(r"[\n;]+", bruto)
+        if p.strip(" -•*\t")
+    ]
+    if len(partes) < 3:
+        candidatos: list[str] = []
+        for parte in partes:
+            sub = [
+                s.strip()
+                for s in re.split(r"(?<=[.?!])\s+|,\s+(?=(?:cuant|encuentra|calcula|resuelve|escribe|elige|lee|observa|identifica))|\s+y\s+(?=(?:cuant|encuentra|calcula|resuelve|escribe|elige|lee|observa|identifica|una\s+))", parte, flags=re.IGNORECASE)
+                if len(s.strip()) >= 4
+            ]
+            candidatos.extend(sub if sub else [parte])
+        if len(candidatos) >= len(partes):
+            partes = candidatos
+    return partes[:5]
+
+
+def _embellecer_borrador_local(borrador: dict[str, Any]) -> dict[str, Any]:
+    """Respaldo determinista que pule notas rápidas del docente a un esquema 100% válido."""
+    idea = " ".join(str(borrador.get("idea_docente") or "").split())
+    titulo_raw = " ".join(str(borrador.get("titulo") or "").split())
+    desc_raw = " ".join(str(borrador.get("descripcion_corta") or "").split())
+    ambito_raw = _normalizar_texto(str(borrador.get("ambito") or "")).replace(" ", "_")
+
+    if ambito_raw in AMBITOS_PERMITIDOS:
+        ambito: AmbitoGuia = ambito_raw  # type: ignore[assignment]
+    else:
+        ambito = _inferir_ambito(f"{titulo_raw} {desc_raw} {idea}")
+
+    icono_raw = str(borrador.get("icono") or "").strip()
+    icono = icono_raw[:16] if icono_raw else _ICONOS_POR_AMBITO.get(ambito, "📚")
+    nivel_neuro = " ".join(str(borrador.get("nivel_neuro") or _NIVEL_NEURO_DEFECTO).split())
+
+    pasos_entrada = borrador.get("pasos") if isinstance(borrador.get("pasos"), list) else []
+    pasos_limpios: list[dict[str, Any]] = []
+    iconos_paso = ("🔎", "🧩", "✨", "🌟", "🎯")
+
+    for item in pasos_entrada[:5]:
+        if isinstance(item, str):
+            consigna = _limpiar_frase_simple(item, max_chars=240)
+            if len(consigna) < 2:
+                continue
+            pasos_limpios.append(
+                {
+                    "consigna": consigna,
+                    "pista": "Lee con calma una parte a la vez y revisa tu respuesta antes de elegir.",
+                    "reto_visual": f"{iconos_paso[len(pasos_limpios) % len(iconos_paso)]} Paso {len(pasos_limpios) + 1} • Observa con atención",
+                    "opciones_rapidas": [],
+                }
+            )
+        elif isinstance(item, dict):
+            consigna = _limpiar_frase_simple(str(item.get("consigna") or ""), max_chars=240)
+            if len(consigna) < 2:
+                continue
+            pista = " ".join(str(item.get("pista") or "").split())[:220] or (
+                "Tómate tu tiempo y piensa paso a paso sin prisa."
+            )
+            reto = " ".join(str(item.get("reto_visual") or "").split())[:180] or (
+                f"{iconos_paso[len(pasos_limpios) % len(iconos_paso)]} Paso {len(pasos_limpios) + 1} • Enfoque claro"
+            )
+            opciones = _limpiar_opciones_rapidas(item.get("opciones_rapidas"))
+            pasos_limpios.append(
+                {
+                    "consigna": consigna,
+                    "pista": pista,
+                    "reto_visual": reto,
+                    "opciones_rapidas": opciones,
+                }
+            )
+
+    if not pasos_limpios and idea:
+        for frag in _dividir_idea_en_pasos(idea):
+            consigna = _limpiar_frase_simple(frag, max_chars=240)
+            if len(consigna) >= 2:
+                pasos_limpios.append(
+                    {
+                        "consigna": consigna,
+                        "pista": "Observa los detalles clave paso a paso antes de responder.",
+                        "reto_visual": f"{iconos_paso[len(pasos_limpios) % len(iconos_paso)]} Reto {len(pasos_limpios) + 1} • Con calma",
+                        "opciones_rapidas": [],
+                    }
+                )
+
+    tema_base = titulo_raw or _recortar_palabras(idea, 8, 60) or "la actividad de hoy"
+    complementos = [
+        (
+            f"Observa con calma el tema principal de «{tema_base}» y di qué detalle notas primero.",
+            "Fíjate en una sola pista o palabra clave antes de responder.",
+            "👀 Paso inicial • Observo con calma",
+        ),
+        (
+            f"Resuelve el reto principal de «{tema_base}» siguiendo una sola idea a la vez.",
+            "Puedes contar despacio o leer en voz alta para ayudarte.",
+            "🧩 Paso central • Una idea a la vez",
+        ),
+        (
+            f"Repasa lo que descubriste en «{tema_base}» y cuéntalo con tus propias palabras.",
+            "Recuerda el truco que te funcionó mejor en los pasos anteriores.",
+            "🌟 Cierre • ¡Lo lograste!",
+        ),
+    ]
+    idx_comp = 0
+    while len(pasos_limpios) < 3 and idx_comp < len(complementos):
+        c_txt, p_txt, r_txt = complementos[idx_comp]
+        pasos_limpios.append(
+            {
+                "consigna": c_txt[:240],
+                "pista": p_txt,
+                "reto_visual": r_txt,
+                "opciones_rapidas": [],
+            }
+        )
+        idx_comp += 1
+
+    pasos_numerados = [
+        {
+            "numero": idx,
+            "consigna": p["consigna"],
+            "pista": p["pista"],
+            "reto_visual": p["reto_visual"],
+            "opciones_rapidas": p["opciones_rapidas"],
+        }
+        for idx, p in enumerate(pasos_limpios[:5], start=1)
+    ]
+
+    if titulo_raw:
+        titulo = _recortar_palabras(titulo_raw, 12, 65)
+    elif idea:
+        titulo = _recortar_palabras(idea, 8, 60).rstrip(".?!,;")
+        titulo = titulo[0].upper() + titulo[1:] if len(titulo) > 1 else "Misión educativa paso a paso"
+    else:
+        titulo = "Misión educativa paso a paso"
+
+    if desc_raw:
+        descripcion = _recortar_palabras(desc_raw, 18, 175)
+    elif idea:
+        descripcion = _recortar_palabras(f"Practica paso a paso: {idea}", 18, 175)
+    else:
+        descripcion = _recortar_palabras(
+            f"Completa la misión «{titulo}» en {len(pasos_numerados)} pasos claros y visuales.",
+            18,
+            175,
+        )
+    if descripcion and descripcion[-1] not in ".?!…":
+        descripcion = descripcion + "."
+
+    resultado = {
+        "titulo": titulo,
+        "icono": icono,
+        "ambito": ambito,
+        "nivel_neuro": nivel_neuro,
+        "descripcion_corta": descripcion,
+        "pasos": pasos_numerados,
+    }
+    _validar_sin_temas_prohibidos(resultado)
+    return resultado
+
+
+def _sanitizar_y_validar_salida_ia(
+    salida_ia: dict[str, Any],
+    borrador: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Valida, limpia y sanitiza el JSON generado por el LLM; devuelve None si es inválido."""
+    if not isinstance(salida_ia, dict):
+        return None
+    pasos_ia = salida_ia.get("pasos")
+    if not isinstance(pasos_ia, list) or len(pasos_ia) < 3:
+        return None
+
+    ambito_docente = _normalizar_texto(str(borrador.get("ambito") or "")).replace(" ", "_")
+    ambito_ia = _normalizar_texto(str(salida_ia.get("ambito") or "")).replace(" ", "_")
+    if ambito_docente in AMBITOS_PERMITIDOS:
+        ambito: AmbitoGuia = ambito_docente  # type: ignore[assignment]
+    elif ambito_ia in AMBITOS_PERMITIDOS:
+        ambito = ambito_ia  # type: ignore[assignment]
+    else:
+        ambito = _inferir_ambito(
+            f"{salida_ia.get('titulo', '')} {salida_ia.get('descripcion_corta', '')} {borrador.get('idea_docente', '')}"
+        )
+
+    def _limpiar_seguro(valor: Any, max_chars: int) -> tuple[str, bool]:
+        texto = " ".join(str(valor or "").split())
+        if not texto:
+            return "", False
+        sanitizado, fue_fuga = seguridad.sanitizar_salida_modelo(texto)
+        if fue_fuga:
+            return "", True
+        if len(sanitizado) > max_chars:
+            sanitizado = _recortar_palabras(sanitizado, 45, max_chars)
+        return sanitizado, False
+
+    titulo, fuga_t = _limpiar_seguro(salida_ia.get("titulo") or borrador.get("titulo"), 90)
+    if fuga_t or len(titulo) < 2:
+        return None
+    if len(titulo) > 65:
+        titulo = _recortar_palabras(titulo, 12, 65)
+
+    desc_raw, fuga_d = _limpiar_seguro(salida_ia.get("descripcion_corta"), 180)
+    if fuga_d or len(desc_raw) < 2:
+        return None
+    descripcion = _recortar_palabras(desc_raw, 18, 175)
+    if descripcion and descripcion[-1] not in ".?!…":
+        descripcion = descripcion + "."
+
+    icono_docente = str(borrador.get("icono") or "").strip()
+    icono_ia = str(salida_ia.get("icono") or "").strip()
+    icono = (icono_docente or icono_ia or _ICONOS_POR_AMBITO.get(ambito, "📚"))[:16]
+    if re.fullmatch(r"[A-Za-z0-9_\-\s]+", icono):
+        icono = _ICONOS_POR_AMBITO.get(ambito, "📚")
+
+    nivel_neuro = " ".join(str(borrador.get("nivel_neuro") or _NIVEL_NEURO_DEFECTO).split())
+
+    pasos_finales: list[dict[str, Any]] = []
+    for idx, paso in enumerate(pasos_ia[:5], start=1):
+        if not isinstance(paso, dict):
+            return None
+        consigna, fuga_c = _limpiar_seguro(paso.get("consigna"), 260)
+        if fuga_c or len(consigna) < 2:
+            return None
+        pista, fuga_p = _limpiar_seguro(paso.get("pista"), 200)
+        if fuga_p:
+            return None
+        if not pista:
+            pista = "Tómate un momento para mirar bien cada parte del reto."
+        reto_visual, fuga_r = _limpiar_seguro(paso.get("reto_visual"), 160)
+        if fuga_r:
+            return None
+        if not reto_visual:
+            reto_visual = f"✨ Paso {idx} • Observa y elige con calma"
+
+        opciones_raw = paso.get("opciones_rapidas") or []
+        opciones_seguras: list[str] = []
+        if isinstance(opciones_raw, list):
+            for op in opciones_raw:
+                op_limpia, fuga_op = _limpiar_seguro(op, 40)
+                if fuga_op:
+                    return None
+                if op_limpia:
+                    opciones_seguras.append(op_limpia)
+        opciones_limpias = _limpiar_opciones_rapidas(opciones_seguras)
+
+        pasos_finales.append(
+            {
+                "numero": idx,
+                "consigna": consigna,
+                "pista": pista,
+                "reto_visual": reto_visual,
+                "opciones_rapidas": opciones_limpias,
+            }
+        )
+
+    if not (3 <= len(pasos_finales) <= 5):
+        return None
+
+    guia_pulida = {
+        "titulo": titulo,
+        "icono": icono,
+        "ambito": ambito,
+        "nivel_neuro": nivel_neuro,
+        "descripcion_corta": descripcion,
+        "pasos": pasos_finales,
+    }
+    _validar_sin_temas_prohibidos(guia_pulida)
+    return guia_pulida
+
+
+_REGEX_CONTEO_LETRA = re.compile(
+    r"cu[aá]nt[ao]s?\s+(?:veces\s+(?:aparece|est[aá])\s+(?:la\s+)?)?"
+    r"(?:(?:letras?|vocal(?:es)?)\s+)?[\"«']?([a-zñáéíóú])[\"»']?\s+"
+    r"(?:hay\s+|tiene\s+|aparecen\s+|ves\s+)?en\s+(?:la\s+palabra\s+)?"
+    r"[\"«']?([a-zñáéíóú]{3,45})[\"»']?",
+    re.IGNORECASE,
+)
+
+_REGEX_OPERACION_BASICA = re.compile(
+    r"\b(\d{1,4})\s*(x|×|\*|por|\+|m[aá]s|-|menos|÷|entre)\s*(\d{1,4})\b",
+    re.IGNORECASE,
+)
+
+
+def _extraer_hechos_verificados_docente(texto: str) -> list[str]:
+    """Calcula con exactitud conteos de letras y aritmética simple para evitar errores del LLM."""
+    hechos: list[str] = []
+    vistos: set[str] = set()
+
+    for m in _REGEX_CONTEO_LETRA.finditer(texto or ""):
+        letra_raw = m.group(1).strip()
+        palabra_raw = m.group(2).strip()
+        if not letra_raw or not palabra_raw:
+            continue
+        letra_norm = _normalizar_texto(letra_raw)
+        palabra_norm = _normalizar_texto(palabra_raw)
+        if len(letra_norm) != 1 or not palabra_norm:
+            continue
+        conteo = palabra_norm.count(letra_norm)
+        hecho = f'La palabra "{palabra_raw}" tiene exactamente {conteo} letra(s) "{letra_raw.upper()}".'
+        if hecho not in vistos:
+            vistos.add(hecho)
+            hechos.append(hecho)
+
+    for m in _REGEX_OPERACION_BASICA.finditer(texto or ""):
+        a = int(m.group(1))
+        op = _normalizar_texto(m.group(2))
+        b = int(m.group(3))
+        if op in ("x", "×", "*", "por"):
+            res, sim = a * b, "×"
+        elif op in ("+", "mas"):
+            res, sim = a + b, "+"
+        elif op in ("-", "menos"):
+            res, sim = a - b, "-"
+        elif op in ("÷", "entre") and b != 0 and a % b == 0:
+            res, sim = a // b, "÷"
+        else:
+            continue
+        hecho = f"El resultado exacto de {a} {sim} {b} es {res}."
+        if hecho not in vistos:
+            vistos.add(hecho)
+            hechos.append(hecho)
+
+    return hechos[:8]
+
+
+def estructurar_guia_con_ia(borrador: dict[str, Any], llm: Any) -> dict[str, Any]:
+    """Toma una idea o notas crudas de un docente y genera una guía neuro-amigable pulida con IA.
+
+    1. Valida anti-inyección y temas prohibidos ANTES de invocar al LLM.
+    2. Invoca `llm.completar_json` para pulir ortografía, consignas, pistas, retos visuales y
+       3 opciones rápidas con distractores (sin nunca incluir 'Ya hice este paso').
+    3. Ante fallo de red o respuesta mock sin esquema de guía, cae a un embellecedor local
+       determinista para mantener disponibilidad y compatibilidad total.
+    """
+    if not isinstance(borrador, dict):
+        raise ValueError("Los datos del borrador deben enviarse como un diccionario.")
+
+    idea = " ".join(str(borrador.get("idea_docente") or "").split())
+    titulo = " ".join(str(borrador.get("titulo") or "").split())
+    desc = " ".join(str(borrador.get("descripcion_corta") or "").split())
+    pasos_raw = borrador.get("pasos") if isinstance(borrador.get("pasos"), list) else []
+    pasos_texto = [
+        (" ".join(str(p.get("consigna") or "").split()) if isinstance(p, dict) else " ".join(str(p or "").split()))
+        for p in pasos_raw
+    ]
+    pasos_texto = [p for p in pasos_texto if p]
+
+    if not idea and not pasos_texto and not titulo:
+        raise ValueError(
+            "Escribe una idea de la actividad o al menos 3 pasos para que Apolo estructure la guía."
+        )
+
+    ambito_raw = _normalizar_texto(str(borrador.get("ambito") or "")).replace(" ", "_")
+    if ambito_raw and ambito_raw not in ("auto", "automatico") and ambito_raw not in AMBITOS_PERMITIDOS:
+        raise ValueError(
+            f"Ámbito '{borrador.get('ambito')}' no permitido. "
+            f"Usa uno de: {', '.join(AMBITOS_PERMITIDOS)}."
+        )
+
+    # Capas de seguridad ANTES de llamar al LLM (0 ms ante contenido no permitido)
+    _validar_sin_inyeccion(borrador)
+    _validar_sin_temas_prohibidos(borrador)
+
+    partes_prompt: list[str] = []
+    if idea:
+        partes_prompt.append(f"Idea o requerimiento del docente:\n{idea}")
+    if titulo:
+        partes_prompt.append(f"Título sugerido por el docente: {titulo}")
+    if ambito_raw in AMBITOS_PERMITIDOS:
+        partes_prompt.append(f"Ámbito solicitado (respetar): {ambito_raw}")
+    if desc:
+        partes_prompt.append(f"Descripción sugerida: {desc}")
+    if pasos_texto:
+        lista_pasos = "\n".join(f"{i}. {txt}" for i, txt in enumerate(pasos_texto[:5], start=1))
+        partes_prompt.append(f"Borrador de pasos del docente (pulir y completar):\n{lista_pasos}")
+
+    hechos_exactos = _extraer_hechos_verificados_docente(
+        "\n".join([idea, titulo, desc, *pasos_texto])
+    )
+    if hechos_exactos:
+        bloque_hechos = "\n".join(f"- {h}" for h in hechos_exactos)
+        partes_prompt.append(
+            "Datos verificados automáticamente (OBLIGATORIO incluir la respuesta exacta en opciones_rapidas "
+            "sin revelarla en la consigna ni en la pista):\n"
+            + bloque_hechos
+        )
+
+    mensajes = [
+        {"role": "system", "content": _PROMPT_SISTEMA_ESTRUCTURADOR_GUIA},
+        {"role": "user", "content": "\n\n".join(partes_prompt)},
+    ]
+
+    if llm is not None and hasattr(llm, "completar_json"):
+        try:
+            salida_ia = llm.completar_json(mensajes, temperatura=0.35)
+        except Exception:
+            salida_ia = None
+        if isinstance(salida_ia, dict):
+            pulida = _sanitizar_y_validar_salida_ia(salida_ia, borrador)
+            if pulida is not None:
+                return pulida
+
+    return _embellecer_borrador_local(borrador)
+
+
 def crear_guia_compartible(
     datos: dict[str, Any],
     creador_uid: str = "docente",
@@ -474,6 +1050,7 @@ def crear_guia_compartible(
     if not isinstance(datos, dict):
         raise ValueError("Los datos de la guía deben enviarse como un diccionario.")
 
+    _validar_sin_inyeccion(datos)
     _validar_sin_temas_prohibidos(datos)
 
     ambito = _normalizar_texto(str(datos.get("ambito") or "")).replace(" ", "_")

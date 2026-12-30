@@ -178,11 +178,16 @@ def verificar_jwt_propio(token: str) -> IdentidadUsuario:
     nombre = str(datos.get("nombre") or "Explorador").strip() or "Explorador"
     email = datos.get("email")
     email_str = str(email).strip() if isinstance(email, str) and email.strip() else None
+    auth_bruto = str(datos.get("auth") or "").strip().lower()
+    if auth_bruto in ("firebase_oauth2", "telegram_init_data", "jwt_propio"):
+        metodo_auth = auth_bruto
+    else:
+        metodo_auth = "jwt_propio"
 
     return IdentidadUsuario(
         uid=sub,
         rol=rol,
-        metodo_auth="jwt_propio",
+        metodo_auth=metodo_auth,
         nombre=nombre,
         email=email_str,
     )
