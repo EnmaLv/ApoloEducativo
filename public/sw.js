@@ -2,12 +2,12 @@
    Cachea únicamente el cascarón estático de la PWA.
    NUNCA cachea respuestas de /api/* ni peticiones de otros orígenes. */
 
-const CACHE_SHELL = "apolo-educativo-shell-v7";
+const CACHE_SHELL = "apolo-educativo-shell-v8";
 const ARCHIVOS_SHELL = [
   "/",
   "/index.html",
-  "/estilos.css",
-  "/app.js",
+  "/estilos.css?v=20261230v8",
+  "/app.js?v=20261230v8",
   "/manifest.webmanifest",
   "/iconos/apolo.svg",
   "/iconos/apolo-192.png",
@@ -53,27 +53,41 @@ self.addEventListener("fetch", (evento) => {
     return;
   }
 
-  // Para navegación HTML: red primero con respaldo al shell cacheado
+  // Para navegación HTML: red primero con actualización de caché y respaldo offline
   if (solicitud.mode === "navigate") {
     evento.respondWith(
-      fetch(solicitud).catch(() => caches.match("/index.html"))
+      fetch(solicitud)
+        .then((respuesta) => {
+          if (respuesta && respuesta.ok && respuesta.type === "basic") {
+            const copia = respuesta.clone();
+            caches.open(CACHE_SHELL).then((cache) => cache.put("/index.html", copia));
+          }
+          return respuesta;
+        })
+        .catch(() =>
+          caches.match(solicitud).then((exacto) =>
+            exacto || caches.match("/index.html")
+          )
+        )
     );
     return;
   }
 
-  // Para recursos estáticos del shell: caché con actualización en segundo plano
+  // Para TODOS los demás recursos del shell (CSS, JS, manifest, iconos):
+  // red primero con actualización de caché y respaldo offline
   evento.respondWith(
-    caches.match(solicitud).then((enCache) => {
-      const enRed = fetch(solicitud)
-        .then((respuesta) => {
-          if (respuesta && respuesta.ok && respuesta.type === "basic") {
-            const copia = respuesta.clone();
-            caches.open(CACHE_SHELL).then((cache) => cache.put(solicitud, copia));
-          }
-          return respuesta;
-        })
-        .catch(() => enCache);
-      return enCache || enRed;
-    })
+    fetch(solicitud)
+      .then((respuesta) => {
+        if (respuesta && respuesta.ok && respuesta.type === "basic") {
+          const copia = respuesta.clone();
+          caches.open(CACHE_SHELL).then((cache) => cache.put(solicitud, copia));
+        }
+        return respuesta;
+      })
+      .catch(() =>
+        caches.match(solicitud).then((exacto) =>
+          exacto || caches.match(url.pathname, { ignoreSearch: true })
+        )
+      )
   );
 });

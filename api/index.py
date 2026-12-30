@@ -43,7 +43,7 @@ from asistente.guias import (
     obtener_guia,
 )
 from asistente.llm import CadenaLLM, ErrorLLM
-from asistente.memoria import MEDALLAS_POR_ESTRELLAS, MemoriaEducativa, obtener_memoria
+from asistente.memoria import ErrorFirestore, MEDALLAS_POR_ESTRELLAS, MemoriaEducativa, obtener_memoria
 from asistente.registro import registrar
 from asistente.seguridad import (
     ErrorAutenticacion,
@@ -135,6 +135,7 @@ class SolicitudCrearGuia(SolicitudEstructurarGuia):
     """Datos para crear y publicar una guía educativa compartible en redes."""
 
     usar_ia: bool | None = Field(default=None)
+    firebase_id_token: str | None = Field(default=None, max_length=4096)
 
 
 # --- Inicialización de aplicación y servicios compartidos --------------------
@@ -752,18 +753,55 @@ def estructurar_borrador_guia(
 
 @app.post("/api/guias", status_code=201)
 def crear_nueva_guia(
+    request: Request,
     datos: SolicitudCrearGuia,
     usuario: IdentidadUsuario = Depends(obtener_docente_autenticado),
 ) -> dict[str, Any]:
     """Crea y valida una nueva guía educativa compartible (con pulido automático IA si aplica)."""
     memoria = _obtener_memoria_activa()
     carga = datos.model_dump(exclude_none=True)
+    carga.pop("firebase_id_token", None)
+    fb_token = (
+        request.headers.get("X-Firebase-Id-Token")
+        or datos.firebase_id_token
+        or ""
+    ).strip() or None
+
+    if fb_token:
+        try:
+            identidad_fb = verificar_token_firebase(fb_token)
+        except ErrorAutenticacion as exc:
+            raise HTTPException(
+                status_code=401,
+                detail="Tu sesión de Google expiró. Vuelve a confirmar con Google (OAuth 2.0) para publicar la guía.",
+            ) from exc
+        if identidad_fb.rol != "docente":
+            raise HTTPException(
+                status_code=403,
+                detail="Solo los docentes autenticados con Google (OAuth 2.0) pueden publicar guías educativas.",
+            )
+        creador_uid_final = identidad_fb.uid
+    else:
+        cliente_fs = getattr(memoria, "firestore", None)
+        tiene_sa = bool(getattr(cliente_fs, "tiene_cuenta_servicio", False))
+        if (
+            bool(os.getenv("VERCEL"))
+            and getattr(memoria, "usar_firestore_publico", False)
+            and not tiene_sa
+        ):
+            raise HTTPException(
+                status_code=401,
+                detail="Para guardar tu guía en la nube y compartirla, confirma tu sesión docente con Google (OAuth 2.0).",
+            )
+        creador_uid_final = usuario.uid
+
     usar_ia_opt = carga.pop("usar_ia", None)
     debe_usar_ia = (
         usar_ia_opt
         if isinstance(usar_ia_opt, bool)
         else not guia_ya_estructurada(carga)
     )
+    exigir_nube = bool(fb_token and getattr(memoria, "usar_firestore_publico", False))
     try:
         datos_finales = (
             estructurar_guia_con_ia(carga, llm=_obtener_llm_activo())
@@ -772,11 +810,19 @@ def crear_nueva_guia(
         )
         guia_creada = crear_guia_compartible(
             datos_finales,
-            creador_uid=usuario.uid,
+            creador_uid=creador_uid_final,
             memoria=memoria,
+            id_token=fb_token,
+            exigir_nube=exigir_nube,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except ErrorFirestore as exc:
+        registrar("guia_error_firestore", uid=creador_uid_final, detalle=str(exc)[:140])
+        raise HTTPException(
+            status_code=502,
+            detail="No pudimos guardar la guía en la nube en este momento. Reintenta en unos segundos.",
+        ) from exc
     return {"guia": guia_creada}
 
 
@@ -863,14 +909,17 @@ def emitir_mochila_progreso(
     codigo = mochila["codigo"]
     pase = mochila["pase_token"]
 
-    memoria.guardar_estado_usuario(
-        f"mochila_{codigo}",
-        {
-            "nombre": nombre_actual,
-            "rol": "mochila",
-            "tema_actual": pase,
-        },
-    )
+    if hasattr(memoria, "guardar_codigo_mochila"):
+        memoria.guardar_codigo_mochila(codigo, pase)
+    else:
+        memoria.guardar_estado_usuario(
+            f"mochila_{codigo}",
+            {
+                "nombre": nombre_actual,
+                "rol": "mochila",
+                "tema_actual": pase,
+            },
+        )
 
     public_app_url = (
         config.PUBLIC_APP_URL
@@ -904,8 +953,11 @@ def restaurar_mochila_progreso(
     codigo_norm, pase_token = _extraer_codigo_o_pase(datos.codigo_o_pase)
 
     if codigo_norm:
-        registro_codigo = memoria.obtener_estado_usuario(f"mochila_{codigo_norm}")
-        pase_guardado = str(registro_codigo.get("tema_actual") or "").strip()
+        if hasattr(memoria, "obtener_pase_mochila"):
+            pase_guardado = str(memoria.obtener_pase_mochila(codigo_norm) or "").strip()
+        else:
+            registro_codigo = memoria.obtener_estado_usuario(f"mochila_{codigo_norm}")
+            pase_guardado = str(registro_codigo.get("tema_actual") or "").strip()
         if not pase_guardado:
             raise HTTPException(
                 status_code=404,

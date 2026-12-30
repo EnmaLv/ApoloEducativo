@@ -33,8 +33,11 @@ except ImportError:  # pragma: no cover - PyJWT está en requirements.txt
 
 TIMEOUT_FIRESTORE_SEG = 4.0
 URL_TOKEN_GOOGLE = "https://oauth2.googleapis.com/token"
+URL_FIREBASE_SIGNUP_ANONIMO = "https://identitytoolkit.googleapis.com/v1/accounts:signUp"
 SCOPE_FIRESTORE = "https://www.googleapis.com/auth/datastore"
 MARGEN_RENOVACION_TOKEN_SEG = 300  # Renovar 5 minutos antes de expirar
+MARGEN_RENOVACION_ANON_SEG = 120  # Renovar 2 minutos antes de expirar
+TTL_CACHE_GUIAS_REMOTAS_SEG = 5.0
 
 MEDALLAS_POR_ESTRELLAS: tuple[tuple[int, str], ...] = (
     (1, "🌟 Primera Chispa"),
@@ -244,6 +247,8 @@ class ClienteFirestoreREST:
         self._token_lock = threading.Lock()
         self._access_token: str = ""
         self._token_expira_en: float = 0.0
+        self._anon_id_token: str = ""
+        self._anon_expira_en: float = 0.0
         self._sin_permiso_anonimo: bool = False
         self._http = httpx.Client(
             timeout=self.timeout,
@@ -283,20 +288,84 @@ class ClienteFirestoreREST:
     def _tiene_auth_efectiva(self, id_token: str | None = None) -> bool:
         return self.tiene_cuenta_servicio or bool((id_token or self._id_token_defecto or "").strip())
 
-    def _verificar_permiso_antes_de_red(self, coleccion: str, id_token: str | None = None) -> None:
-        """Evita viajes HTTP redundantes a colecciones privadas cuando no hay credenciales."""
+    def _verificar_permiso_antes_de_red(
+        self,
+        coleccion: str,
+        id_token: str | None = None,
+        *,
+        escritura: bool = False,
+    ) -> None:
+        """Evita viajes HTTP redundantes cuando faltan credenciales para la colección."""
         if self._tiene_auth_efectiva(id_token):
             return
-        if (
-            self._sin_permiso_anonimo
-            or coleccion.endswith("_sesiones")
-            or coleccion.endswith("_ratelimit")
-        ):
+        if coleccion.endswith("_sesiones") or coleccion.endswith("_ratelimit"):
+            raise ErrorFirestore("Firestore requiere credencial autenticada para esta operación.")
+        if coleccion.endswith("_guias") or coleccion.endswith("_mochilas"):
+            if escritura:
+                raise ErrorFirestore(
+                    "Firestore requiere credencial autenticada para escribir en esta colección."
+                )
+            if self._web_api_key:
+                return
+            raise ErrorFirestore(
+                "Falta FIREBASE_WEB_API_KEY o credencial autenticada para leer esta colección."
+            )
+        if self._sin_permiso_anonimo:
             raise ErrorFirestore("Firestore requiere credencial autenticada para esta operación.")
 
-    def _marcar_si_prohibido(self, status_code: int, id_token: str | None = None) -> None:
+    def _marcar_si_prohibido(
+        self,
+        status_code: int,
+        id_token: str | None = None,
+        coleccion: str = "",
+    ) -> None:
+        if coleccion.endswith("_guias") or coleccion.endswith("_mochilas"):
+            return
         if status_code in (401, 403) and not self._tiene_auth_efectiva(id_token):
             self._sin_permiso_anonimo = True
+
+    def obtener_id_token_anonimo(self) -> str:
+        """Obtiene y cachea en RAM un idToken anónimo de Firebase Auth (uso exclusivo de mochilas)."""
+        ahora = time.time()
+        with self._token_lock:
+            if (
+                self._anon_id_token
+                and ahora < (self._anon_expira_en - MARGEN_RENOVACION_ANON_SEG)
+            ):
+                return self._anon_id_token
+
+            if not self._web_api_key:
+                raise ErrorFirestore(
+                    "Falta FIREBASE_WEB_API_KEY para autenticar sesión anónima en Firebase."
+                )
+
+            try:
+                resp = self._http.post(
+                    f"{URL_FIREBASE_SIGNUP_ANONIMO}?key={self._web_api_key}",
+                    json={"returnSecureToken": True},
+                )
+                if resp.status_code >= 400:
+                    raise ErrorFirestore(
+                        f"Firebase Auth anónimo rechazó la solicitud (HTTP {resp.status_code})."
+                    )
+                carga = resp.json()
+            except ErrorFirestore:
+                raise
+            except (httpx.HTTPError, ValueError) as exc:
+                raise ErrorFirestore(
+                    f"Error de red al obtener token anónimo de Firebase: {exc.__class__.__name__}"
+                ) from exc
+
+            token = str(carga.get("idToken") or "").strip()
+            if not token:
+                raise ErrorFirestore("Respuesta de Firebase Auth anónimo sin idToken.")
+            try:
+                expires_in = int(carga.get("expiresIn") or 3600)
+            except (TypeError, ValueError):
+                expires_in = 3600
+            self._anon_id_token = token
+            self._anon_expira_en = ahora + max(60, expires_in)
+            return self._anon_id_token
 
     def nombre_coleccion(self, sufijo: str) -> str:
         """Construye el nombre de colección prefijado (ej. `apolo_educativo_sesiones`)."""
@@ -485,7 +554,7 @@ class ClienteFirestoreREST:
         """Lee un documento de Firestore; retorna `None` si no existe (HTTP 404)."""
         if not self.esta_configurado:
             raise ErrorFirestore("FIREBASE_PROJECT_ID no está configurado.")
-        self._verificar_permiso_antes_de_red(coleccion, id_token=id_token)
+        self._verificar_permiso_antes_de_red(coleccion, id_token=id_token, escritura=False)
         cabeceras, params = self._preparar_auth(id_token=id_token)
         try:
             resp = self._http.get(
@@ -499,7 +568,7 @@ class ClienteFirestoreREST:
         if resp.status_code == 404:
             return None
         if resp.status_code >= 400:
-            self._marcar_si_prohibido(resp.status_code, id_token=id_token)
+            self._marcar_si_prohibido(resp.status_code, id_token=id_token, coleccion=coleccion)
             raise ErrorFirestore(f"Firestore devolvió HTTP {resp.status_code} al leer documento.")
         try:
             return self.documento_a_dict(resp.json())
@@ -517,7 +586,7 @@ class ClienteFirestoreREST:
         """Crea o actualiza un documento en Firestore mediante PATCH REST."""
         if not self.esta_configurado:
             raise ErrorFirestore("FIREBASE_PROJECT_ID no está configurado.")
-        self._verificar_permiso_antes_de_red(coleccion, id_token=id_token)
+        self._verificar_permiso_antes_de_red(coleccion, id_token=id_token, escritura=True)
         cabeceras, params = self._preparar_auth(id_token=id_token)
         cabeceras["Content-Type"] = "application/json"
 
@@ -538,7 +607,7 @@ class ClienteFirestoreREST:
             raise ErrorFirestore(f"Error de red al escribir Firestore: {exc.__class__.__name__}") from exc
 
         if resp.status_code >= 400:
-            self._marcar_si_prohibido(resp.status_code, id_token=id_token)
+            self._marcar_si_prohibido(resp.status_code, id_token=id_token, coleccion=coleccion)
             raise ErrorFirestore(f"Firestore devolvió HTTP {resp.status_code} al guardar documento.")
         try:
             decodificado = self.documento_a_dict(resp.json())
@@ -555,7 +624,7 @@ class ClienteFirestoreREST:
         """Lista documentos de una colección hasta `limite` elementos."""
         if not self.esta_configurado:
             raise ErrorFirestore("FIREBASE_PROJECT_ID no está configurado.")
-        self._verificar_permiso_antes_de_red(coleccion, id_token=id_token)
+        self._verificar_permiso_antes_de_red(coleccion, id_token=id_token, escritura=False)
         cabeceras, params = self._preparar_auth(id_token=id_token)
         params["pageSize"] = str(max(1, min(100, int(limite))))
         try:
@@ -570,7 +639,7 @@ class ClienteFirestoreREST:
         if resp.status_code == 404:
             return []
         if resp.status_code >= 400:
-            self._marcar_si_prohibido(resp.status_code, id_token=id_token)
+            self._marcar_si_prohibido(resp.status_code, id_token=id_token, coleccion=coleccion)
             raise ErrorFirestore(f"Firestore devolvió HTTP {resp.status_code} al listar colección.")
         try:
             carga = resp.json()
@@ -597,7 +666,7 @@ class ClienteFirestoreREST:
         """Elimina un documento de Firestore; retorna `True` si no hubo error."""
         if not self.esta_configurado:
             raise ErrorFirestore("FIREBASE_PROJECT_ID no está configurado.")
-        self._verificar_permiso_antes_de_red(coleccion, id_token=id_token)
+        self._verificar_permiso_antes_de_red(coleccion, id_token=id_token, escritura=True)
         cabeceras, params = self._preparar_auth(id_token=id_token)
         try:
             resp = self._http.delete(
@@ -610,7 +679,7 @@ class ClienteFirestoreREST:
 
         if resp.status_code in (200, 204, 404):
             return True
-        self._marcar_si_prohibido(resp.status_code, id_token=id_token)
+        self._marcar_si_prohibido(resp.status_code, id_token=id_token, coleccion=coleccion)
         raise ErrorFirestore(f"Firestore devolvió HTTP {resp.status_code} al eliminar documento.")
 
 
@@ -832,18 +901,28 @@ class MemoriaEducativa:
         if usar_firestore is None:
             if cliente_firestore is not None:
                 self.usar_firestore = self.firestore.esta_configurado
+                self.usar_firestore_publico = self.firestore.esta_configurado
             else:
                 self.usar_firestore = (
                     self.firestore.esta_configurado
                     and self.firestore.tiene_credencial_autenticada
                 )
+                self.usar_firestore_publico = self.firestore.esta_configurado and (
+                    self.firestore.tiene_credencial_autenticada
+                    or bool(self.firestore._web_api_key)
+                )
         else:
             self.usar_firestore = bool(usar_firestore)
+            self.usar_firestore_publico = bool(usar_firestore)
         self.max_mensajes = max(1, int(max_mensajes if max_mensajes is not None else config.MAX_MENSAJES))
 
         self._col_sesiones = self.firestore.nombre_coleccion("sesiones")
         self._col_guias = self.firestore.nombre_coleccion("guias")
         self._col_ratelimit = self.firestore.nombre_coleccion("ratelimit")
+        self._col_mochilas = self.firestore.nombre_coleccion("mochilas")
+        self._cache_guias_remotas: list[dict[str, Any]] | None = None
+        self._cache_guias_ts: float = 0.0
+        self._cache_guias_limite: int = 0
 
     # --- Helpers internos de lectura/escritura híbrida -----------------------
 
@@ -1100,23 +1179,46 @@ class MemoriaEducativa:
 
     # --- API pública de guías personalizadas ---------------------------------
 
-    def guardar_guia_personalizada(self, guia: dict[str, Any]) -> dict[str, Any]:
-        """Persiste una guía personalizada en almacenamiento local y Firestore."""
+    def guardar_guia_personalizada(
+        self,
+        guia: dict[str, Any],
+        *,
+        id_token: str | None = None,
+        exigir_nube: bool = False,
+    ) -> dict[str, Any]:
+        """Persiste una guía personalizada en almacenamiento local y Cloud Firestore."""
         if not isinstance(guia, dict) or not str(guia.get("id") or "").strip():
             raise ValueError("La guía debe ser un diccionario con un campo 'id' válido.")
         copia = copy.deepcopy(guia)
         copia["id"] = _sanitizar_id_doc(str(copia["id"]))
         with self._lock:
             guardada = self._local.guardar_guia(copia)
-            if self.usar_firestore:
-                try:
-                    self.firestore.guardar_documento(self._col_guias, guardada["id"], guardada)
-                except ErrorFirestore:
-                    pass
+            self._cache_guias_remotas = None
+            if self.usar_firestore or self.usar_firestore_publico:
+                tiene_auth = (
+                    self.firestore._tiene_auth_efectiva(id_token)
+                    if hasattr(self.firestore, "_tiene_auth_efectiva")
+                    else bool(id_token or getattr(self.firestore, "tiene_credencial_autenticada", True))
+                )
+                if tiene_auth:
+                    try:
+                        self.firestore.guardar_documento(
+                            self._col_guias,
+                            guardada["id"],
+                            guardada,
+                            id_token=id_token,
+                        )
+                    except ErrorFirestore:
+                        if exigir_nube:
+                            raise
+                elif exigir_nube:
+                    raise ErrorFirestore(
+                        "Falta token de Google OAuth 2.0 vigente para persistir la guía en Cloud Firestore."
+                    )
             return guardada
 
     def obtener_guia_personalizada(self, guia_id: str) -> dict[str, Any] | None:
-        """Recupera una guía personalizada por su `id`."""
+        """Recupera una guía personalizada por su `id` desde almacenamiento local o Cloud Firestore."""
         clave = _sanitizar_id_doc(guia_id)
         with self._lock:
             if self.usar_firestore:
@@ -1127,28 +1229,131 @@ class MemoriaEducativa:
                         return remota
                 except ErrorFirestore:
                     pass
-            return self._local.leer_guia(clave)
+                return self._local.leer_guia(clave)
+
+            local = self._local.leer_guia(clave)
+            if local is not None:
+                return local
+
+            if self.usar_firestore_publico:
+                try:
+                    remota = self.firestore.obtener_documento(self._col_guias, clave)
+                    if remota is not None:
+                        self._local.guardar_guia(remota)
+                        return remota
+                except ErrorFirestore:
+                    pass
+            return None
 
     def listar_guias_personalizadas(self, limite: int = 20) -> list[dict[str, Any]]:
         """Lista hasta `limite` guías personalizadas creadas por docentes o familias."""
         tope = max(1, int(limite))
         combinadas: dict[str, dict[str, Any]] = {}
         with self._lock:
-            if self.usar_firestore:
-                try:
-                    remotas = self.firestore.listar_documentos(self._col_guias, limite=tope)
+            if self.usar_firestore or self.usar_firestore_publico:
+                remotas: list[dict[str, Any]] | None = None
+                desde_cache = False
+                ahora_mono = time.monotonic()
+                if (
+                    not self.usar_firestore
+                    and self._cache_guias_remotas is not None
+                    and (ahora_mono - self._cache_guias_ts) < TTL_CACHE_GUIAS_REMOTAS_SEG
+                    and tope <= self._cache_guias_limite
+                ):
+                    remotas = [copy.deepcopy(g) for g in self._cache_guias_remotas]
+                    desde_cache = True
+                else:
+                    try:
+                        remotas = self.firestore.listar_documentos(self._col_guias, limite=tope)
+                        if not self.usar_firestore:
+                            self._cache_guias_remotas = [copy.deepcopy(g) for g in remotas]
+                            self._cache_guias_ts = ahora_mono
+                            self._cache_guias_limite = tope
+                    except ErrorFirestore:
+                        remotas = None
+
+                if remotas:
                     for g in remotas:
+                        if not isinstance(g, dict):
+                            continue
                         gid = str(g.get("id") or "").strip()
                         if gid:
                             combinadas[gid] = g
-                            self._local.guardar_guia(g)
-                except ErrorFirestore:
-                    pass
+                            if not desde_cache:
+                                self._local.guardar_guia(g)
+
             for g in self._local.listar_guias(limite=tope):
                 gid = str(g.get("id") or "").strip()
                 if gid and gid not in combinadas:
                     combinadas[gid] = g
-        return list(combinadas.values())[:tope]
+
+        lista = list(combinadas.values())
+        if any(isinstance(g.get("creada_en"), str) and g.get("creada_en") for g in lista):
+            lista.sort(key=lambda g: str(g.get("creada_en") or ""), reverse=True)
+        return lista[:tope]
+
+    # --- API pública de códigos cortos de mochila ----------------------------
+
+    def guardar_codigo_mochila(self, codigo: str, pase: str) -> None:
+        """Persiste un código corto `AP-XXXX` asociado a su pase JWT en local y Cloud Firestore."""
+        codigo_limpio = str(codigo or "").strip().upper()
+        pase_limpio = str(pase or "").strip()
+        if not codigo_limpio or not pase_limpio:
+            return
+        self.guardar_estado_usuario(
+            f"mochila_{codigo_limpio}",
+            {
+                "nombre": "Mochila",
+                "rol": "mochila",
+                "tema_actual": pase_limpio,
+            },
+        )
+        if self.usar_firestore or self.usar_firestore_publico:
+            try:
+                token_escritura: str | None = None
+                if not self.firestore.tiene_credencial_autenticada:
+                    token_escritura = self.firestore.obtener_id_token_anonimo()
+                self.firestore.guardar_documento(
+                    self._col_mochilas,
+                    codigo_limpio,
+                    {
+                        "codigo": codigo_limpio,
+                        "pase": pase_limpio,
+                        "creado_en": _ahora_iso(),
+                    },
+                    id_token=token_escritura,
+                )
+            except ErrorFirestore:
+                pass
+
+    def obtener_pase_mochila(self, codigo: str) -> str | None:
+        """Recupera el pase JWT de un código corto `AP-XXXX` desde caché local o Cloud Firestore."""
+        codigo_limpio = str(codigo or "").strip().upper()
+        if not codigo_limpio:
+            return None
+        registro_local = self.obtener_estado_usuario(f"mochila_{codigo_limpio}")
+        pase_local = str(registro_local.get("tema_actual") or "").strip()
+        if pase_local:
+            return pase_local
+
+        if self.usar_firestore or self.usar_firestore_publico:
+            try:
+                remoto = self.firestore.obtener_documento(self._col_mochilas, codigo_limpio)
+                if isinstance(remoto, dict):
+                    pase_remoto = str(remoto.get("pase") or "").strip()
+                    if pase_remoto:
+                        self.guardar_estado_usuario(
+                            f"mochila_{codigo_limpio}",
+                            {
+                                "nombre": "Mochila",
+                                "rol": "mochila",
+                                "tema_actual": pase_remoto,
+                            },
+                        )
+                        return pase_remoto
+            except ErrorFirestore:
+                pass
+        return None
 
     # --- API pública de rate-limit persistente -------------------------------
 

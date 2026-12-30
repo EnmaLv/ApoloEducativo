@@ -25,25 +25,44 @@ rules_version = '2';
 // 2. Collection: apolo_educativo_guias
 //    Document ID: {guiaId}
 //    Access:
-//      - get, list: Any authenticated user (1-tap anonymous child or Google teacher)
-//      - create: Only authenticated Google OAuth 2.0 users ('google.com')
-//      - update, delete: Only the original creator (resource.data.creada_por == request.auth.uid)
+//      - get, list: Public read-only (true) for shareable ?guia=<id> links and
+//        public educational catalog (contains zero PII)
+//      - create: Strictly Google OAuth 2.0 teachers ('google.com') with
+//        creada_por == request.auth.uid
+//      - update, delete: Strictly the original Google OAuth 2.0 creator
+//        (isGoogleAuth() && resource.data.creada_por == request.auth.uid;
+//        id, creada_por, and creada_en are immutable on update)
 //    Allowed Fields (strict hasOnly):
 //      - id: string (required, immutable, must equal {guiaId}, 1..120 chars)
-//      - titulo: string (required, 3..120 chars)
+//      - titulo: string (required, 2..120 chars)
 //      - icono: string (optional, 0..40 chars)
 //      - ambito: string (required, enum: ['lenguaje', 'comprension',
 //                'ciencias_glosario', 'organizacion', 'creatividad', 'salud_habitos'])
 //      - nivel_neuro: string | list | null (optional, <= 120 chars or <= 10 tags)
 //      - descripcion_corta: string (optional, 0..300 chars)
-//      - pasos: list (required, 3..5 items; each item bounded string <= 600 or map <= 10 keys)
+//      - pasos: list (required, 3..5 items; each item string 1..600 chars or
+//               map <= 10 keys from ['numero', 'consigna', 'pista', 'reto_visual',
+//               'opciones_rapidas'] with consigna 1..600 chars)
 //      - creada_por: string (required, immutable, must equal request.auth.uid on create)
 //      - creada_en: timestamp | string | number (optional, immutable once set, string <= 64 chars)
 //      - enlace_compartir: string | map | null (optional, safe http/https/?guia= URL or social share map)
 //
-// 3. Collection: apolo_educativo_ratelimit
+// 3. Collection: apolo_educativo_mochilas
+//    Document ID: {codigo} (short code matching ^AP-[A-Z2-9]{4,8}$)
+//    Access:
+//      - get: Allowed only when {codigo} matches ^AP-[A-Z2-9]{4,8}$ (for cross-device restore)
+//      - list: Forbidden (false) to prevent enumeration of student short codes
+//      - create, update: Authenticated users when {codigo} matches ^AP-[A-Z2-9]{4,8}$
+//        and payload passes isValidMochila
+//      - delete: Forbidden (false)
+//    Allowed Fields (strict hasOnly):
+//      - codigo: string (required, must equal {codigo}, matches ^AP-[A-Z2-9]{4,8}$)
+//      - pase: string (required, 20..4096 chars) - server-signed HS256 JWT token
+//      - creado_en: timestamp | string | number (optional, string <= 64 chars)
+//
+// 4. Collection: apolo_educativo_ratelimit
 //    Document ID: {bucketId}
-//    Access: Completely denied to client SDKs (Admin SDK / Vercel backend only).
+//    Access: Completely denied to client SDKs (Admin SDK / Service Account only).
 //
 // ===============================================================
 
@@ -81,6 +100,11 @@ service cloud.firestore {
       return val is timestamp ||
              (val is string && val.size() <= 64) ||
              (val is number && val >= 0);
+    }
+
+    function isValidCodigoMochila(codigo) {
+      return codigo is string &&
+             codigo.matches("^AP-[A-Z2-9]{4,8}$");
     }
 
     function isValidShareLink(urlStr) {
@@ -128,7 +152,24 @@ service cloud.firestore {
              (paso is map &&
               paso.keys().size() >= 1 &&
               paso.keys().size() <= 10 &&
-              (!('consigna' in paso) || (paso.consigna is string && paso.consigna.size() <= 600)));
+              paso.keys().hasOnly(['numero', 'consigna', 'pista', 'reto_visual', 'opciones_rapidas']) &&
+              'consigna' in paso &&
+              paso.consigna is string &&
+              paso.consigna.size() >= 1 &&
+              paso.consigna.size() <= 600 &&
+              (!('numero' in paso) || (paso.numero is int && paso.numero >= 1 && paso.numero <= 10)) &&
+              (!('pista' in paso) || (paso.pista is string && paso.pista.size() <= 600)) &&
+              (!('reto_visual' in paso) || (paso.reto_visual is string && paso.reto_visual.size() <= 600)) &&
+              (!('opciones_rapidas' in paso) || (
+                paso.opciones_rapidas is list &&
+                paso.opciones_rapidas.size() <= 10 &&
+                (paso.opciones_rapidas.size() == 0 || (
+                  paso.opciones_rapidas[0] is string &&
+                  paso.opciones_rapidas[0].size() <= 120 &&
+                  paso.opciones_rapidas[paso.opciones_rapidas.size() - 1] is string &&
+                  paso.opciones_rapidas[paso.opciones_rapidas.size() - 1].size() <= 120
+                ))
+              )));
     }
 
     // ===============================================================
@@ -226,7 +267,7 @@ service cloud.firestore {
              data.id.size() >= 1 &&
              data.id.size() <= 120 &&
              data.titulo is string &&
-             data.titulo.size() >= 3 &&
+             data.titulo.size() >= 2 &&
              data.titulo.size() <= 120 &&
              data.ambito is string &&
              data.ambito in allowedAmbitos &&
@@ -259,6 +300,21 @@ service cloud.firestore {
              (!('enlace_compartir' in data) || isValidEnlaceCompartir(data.enlace_compartir));
     }
 
+    function isValidMochila(data, codigo) {
+      let allowedFields = ['codigo', 'pase', 'creado_en'];
+      let requiredFields = ['codigo', 'pase'];
+
+      return hasOnlyAllowedFields(data, allowedFields) &&
+             hasRequiredFields(data, requiredFields) &&
+             data.codigo is string &&
+             data.codigo == codigo &&
+             isValidCodigoMochila(data.codigo) &&
+             data.pase is string &&
+             data.pase.size() >= 20 &&
+             data.pase.size() <= 4096 &&
+             (!('creado_en' in data) || isValidTimestampOrIso(data.creado_en));
+    }
+
     // ===============================================================
     // Collection Rules
     // ===============================================================
@@ -275,13 +331,13 @@ service cloud.firestore {
       allow delete: if false;
     }
 
-    // 2. Shareable Educational Guides (?guia=<id>)
+    // 2. Publicly Shareable Educational Guides (?guia=<id> & GET /api/guias)
     match /apolo_educativo_guias/{guiaId} {
-      allow get, list: if isAuthenticated();
+      allow get, list: if true;
       allow create: if isGoogleAuth() &&
                        request.resource.data.creada_por == request.auth.uid &&
                        isValidGuia(request.resource.data, guiaId);
-      allow update: if isAuthenticated() &&
+      allow update: if isGoogleAuth() &&
                        resource.data.creada_por == request.auth.uid &&
                        request.resource.data.creada_por == resource.data.creada_por &&
                        request.resource.data.id == resource.data.id &&
@@ -290,16 +346,26 @@ service cloud.firestore {
                          request.resource.data.creada_en == resource.data.creada_en
                        )) &&
                        isValidGuia(request.resource.data, guiaId);
-      allow delete: if isAuthenticated() &&
+      allow delete: if isGoogleAuth() &&
                        resource.data.creada_por == request.auth.uid;
     }
 
-    // 3. Server-Managed Rate-Limit Buckets (Admin / Service Account only)
+    // 3. Cross-Device Student Backpack Short Codes (AP-XXXX -> HS256 JWT pase)
+    match /apolo_educativo_mochilas/{codigo} {
+      allow get: if codigo.matches("^AP-[A-Z2-9]{4,8}$");
+      allow list: if false;
+      allow create, update: if isAuthenticated() &&
+                               codigo.matches("^AP-[A-Z2-9]{4,8}$") &&
+                               isValidMochila(request.resource.data, codigo);
+      allow delete: if false;
+    }
+
+    // 4. Server-Managed Rate-Limit Buckets (Admin / Service Account only)
     match /apolo_educativo_ratelimit/{bucketId} {
       allow read, write: if false;
     }
 
-    // 4. Default Deny-All Catch-All
+    // 5. Default Deny-All Catch-All
     match /{document=**} {
       allow read, write: if false;
     }

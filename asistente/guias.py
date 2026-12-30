@@ -1040,6 +1040,9 @@ def crear_guia_compartible(
     datos: dict[str, Any],
     creador_uid: str = "docente",
     memoria: MemoriaEducativa | None = None,
+    *,
+    id_token: str | None = None,
+    exigir_nube: bool = False,
 ) -> dict[str, Any]:
     """Valida, persiste y devuelve una guía educativa lista para compartir en redes.
 
@@ -1135,5 +1138,12 @@ def crear_guia_compartible(
 
     guia_dict = modelo.model_dump()
     mem = memoria if memoria is not None else obtener_memoria()
-    guardada = mem.guardar_guia_personalizada(guia_dict)
+    try:
+        guardada = mem.guardar_guia_personalizada(
+            guia_dict,
+            id_token=id_token,
+            exigir_nube=exigir_nube,
+        )
+    except TypeError:
+        guardada = mem.guardar_guia_personalizada(guia_dict)
     return _enriquecer_guia(guardada)
