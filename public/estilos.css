@@ -638,8 +638,8 @@ button:disabled {
 @media (prefers-reduced-motion: no-preference) {
   .btn-primario:active:not(:disabled),
   .btn-secundario:active:not(:disabled),
-  .btn-microfono:active:not(:disabled),
-  .btn-accion-sugerida:active:not(:disabled) {
+  .btn-google:active:not(:disabled),
+  .btn-microfono:active:not(:disabled) {
     transform: translateY(2px);
     box-shadow: none;
   }
@@ -663,6 +663,67 @@ button:disabled {
   font-size: 0.94rem;
   font-weight: 600;
   color: var(--exito-suave-texto);
+}
+
+.estado-suave.es-error {
+  color: var(--peligro-texto);
+}
+
+.divisor-oauth {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  inline-size: min(100%, 22rem);
+  color: var(--texto-suave);
+  font-size: 0.9rem;
+  font-weight: 600;
+}
+
+.divisor-oauth::before,
+.divisor-oauth::after {
+  content: "";
+  flex: 1;
+  block-size: 1px;
+  background-color: var(--borde);
+}
+
+.btn-google {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.65rem;
+  border-radius: var(--radio-boton);
+  border: 1.5px solid var(--borde-control);
+  background-color: var(--superficie);
+  color: var(--texto);
+  box-shadow: 0 2px 0 var(--borde);
+  font-family: var(--fuente-titulo);
+  font-weight: 800;
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease, transform 0.1s ease;
+}
+
+.btn-google:hover:not(:disabled) {
+  background-color: var(--superficie-suave);
+  border-color: var(--primario);
+}
+
+.btn-gigante-google {
+  min-block-size: 3.45rem;
+  inline-size: min(100%, 22rem);
+  padding: 0.7rem 1.35rem;
+  font-size: 1rem;
+}
+
+.btn-google-compacto {
+  min-block-size: 2.75rem;
+  inline-size: 100%;
+  padding: 0.5rem 0.95rem;
+  font-size: 0.92rem;
+}
+
+.icono-google {
+  flex-shrink: 0;
 }
 
 .nota-profe-bienvenida {
@@ -767,6 +828,19 @@ button:disabled {
   font-size: 0.82rem;
   color: var(--texto-suave);
   line-height: 1.35;
+}
+
+.chat-cabecera-acciones {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  flex-shrink: 0;
+}
+
+.btn-ritmo-compacto {
+  min-block-size: 2.15rem;
+  padding: 0.25rem 0.7rem;
+  font-size: 0.8rem;
 }
 
 .chat-hilo {
@@ -965,36 +1039,6 @@ button:disabled {
   background-color: var(--primario-suave);
   border-color: var(--primario);
   color: var(--primario-suave-texto);
-}
-
-.chat-chips-accion {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.45rem;
-  margin-block-start: 0.1rem;
-}
-
-.chip-chat-accion {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.35rem;
-  min-block-size: 2.35rem;
-  padding: 0.35rem 0.8rem;
-  border-radius: var(--radio-pildora);
-  border: 1.5px solid var(--primario-suave-borde);
-  background-color: var(--primario-suave);
-  color: var(--primario-suave-texto);
-  font-family: inherit;
-  font-size: 0.86rem;
-  font-weight: 600;
-  cursor: pointer;
-  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
-}
-
-.chip-chat-accion:hover:not(:disabled) {
-  background-color: var(--primario);
-  border-color: var(--primario);
-  color: var(--primario-texto);
 }
 
 .chat-pensando {
@@ -1653,59 +1697,24 @@ button:disabled {
   max-inline-size: 56ch;
 }
 
-/* Rejilla par 2x2 de botones de apoyo (sin huérfanos ni alturas desiguales) */
-.rejilla-botones-grandes {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 0.7rem;
-  align-items: stretch;
-}
-
-.btn-accion-sugerida {
+/* Barrita limpia y compacta de respuesta escrita dentro de la guía */
+.form-respuesta-guia {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  justify-content: flex-start;
-  gap: 0.65rem;
-  min-block-size: 3.6rem;
-  padding: 0.75rem 1rem;
-  border-radius: var(--radio-boton);
-  border: 1.5px solid var(--borde-control);
-  background-color: var(--superficie);
-  color: var(--texto);
-  font-family: inherit;
-  font-size: 0.98rem;
-  font-weight: 600;
-  text-align: start;
-  cursor: pointer;
-  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease, transform 0.1s ease;
+  gap: 0.6rem;
+  padding-block-start: 0.25rem;
 }
 
-.btn-accion-sugerida:hover:not(:disabled) {
-  background-color: var(--superficie-suave);
-  border-color: var(--primario);
+.campo-respuesta-guia {
+  flex: 1 1 12rem;
+  min-block-size: 3.15rem;
 }
 
-/* Acción principal destacada suavemente ("Ya hice este paso") */
-.btn-accion-sugerida.es-principal {
-  background-color: var(--primario-suave);
-  border: 1.5px solid var(--primario);
-  color: var(--primario-suave-texto);
-  font-weight: 700;
-}
-
-.btn-accion-sugerida.es-principal:hover:not(:disabled) {
-  background-color: var(--primario);
-  color: var(--primario-texto);
-}
-
-/* Si llegan 3 botones desde el servidor, el 3.º ocupa el ancho completo sin dejar hueco */
-.btn-accion-sugerida:last-child:nth-child(odd) {
-  grid-column: 1 / -1;
-}
-
-.btn-accion-icono {
-  font-size: 1.3rem;
-  line-height: 1;
+.btn-responder-guia {
+  min-block-size: 3.15rem;
+  padding: 0.6rem 1.35rem;
+  font-size: 1rem;
   flex-shrink: 0;
 }
 
@@ -2224,14 +2233,45 @@ dialog::backdrop {
   gap: 0.85rem;
 }
 
-.profe-sesion-info {
-  margin: 0;
-  padding: 0.65rem 0.9rem;
-  border-radius: 0.75rem;
+.profe-sesion-tarjeta {
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+  padding: 0.75rem 0.9rem;
+  border-radius: 0.85rem;
   background-color: var(--exito-suave);
   border: 1px solid var(--exito-suave-borde);
+}
+
+.profe-sesion-tarjeta.es-invitado {
+  background-color: var(--superficie-suave);
+  border-color: var(--borde-control);
+}
+
+.profe-sesion-fila {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.4rem 0.75rem;
+}
+
+.profe-sesion-info {
+  margin: 0;
   color: var(--exito-suave-texto);
-  font-size: 0.92rem;
+  font-size: 0.9rem;
+  line-height: 1.4;
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+}
+
+.profe-sesion-tarjeta.es-invitado .profe-sesion-info {
+  color: var(--texto);
+}
+
+.btn-cerrar-sesion {
+  font-size: 0.84rem;
+  flex-shrink: 0;
 }
 
 /* Corregido: sin superposición de Icono sobre Materia */
@@ -2283,7 +2323,7 @@ dialog::backdrop {
   .chip-inicio-chat,
   .btn-chat-icono,
   .caja-reto-visual,
-  .btn-accion-sugerida,
+  .btn-google,
   .btn-opcion-rapida,
   .btn-microfono,
   .pildora-estrellas,
@@ -2340,8 +2380,9 @@ dialog::backdrop {
     block-size: 42px;
   }
 
-  .rejilla-botones-grandes {
-    grid-template-columns: 1fr;
+  .form-respuesta-guia {
+    flex-direction: column;
+    align-items: stretch;
   }
 
   .guia-acciones {
@@ -2365,7 +2406,20 @@ dialog::backdrop {
     padding: 0.75rem 0.95rem;
   }
 
-  .chat-hilo {
+  .chat-cabecera-acciones {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  flex-shrink: 0;
+}
+
+.btn-ritmo-compacto {
+  min-block-size: 2.15rem;
+  padding: 0.25rem 0.7rem;
+  font-size: 0.8rem;
+}
+
+.chat-hilo {
     padding: 0.9rem;
   }
 

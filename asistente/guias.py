@@ -98,7 +98,7 @@ class PasoGuia(BaseModel):
     """Un micro-paso claro y manejable dentro de una guía educativa."""
 
     numero: int = Field(ge=1, le=5)
-    consigna: str = Field(min_length=3, max_length=280)
+    consigna: str = Field(min_length=2, max_length=280)
     pista: str = Field(default="", max_length=220)
     reto_visual: str = Field(default="", max_length=180)
     opciones_rapidas: list[str] = Field(default_factory=list, max_length=6)
@@ -108,11 +108,11 @@ class GuiaEducativa(BaseModel):
     """Esquema validado de una guía educativa neuro-amigable y compartible."""
 
     id: str = Field(pattern=r"^[a-z0-9][a-z0-9_-]{2,63}$")
-    titulo: str = Field(min_length=3, max_length=110)
+    titulo: str = Field(min_length=2, max_length=110)
     icono: str = Field(default="📚", min_length=1, max_length=16)
     ambito: AmbitoGuia
     nivel_neuro: str = Field(default=_NIVEL_NEURO_DEFECTO, min_length=3, max_length=120)
-    descripcion_corta: str = Field(min_length=5, max_length=180)
+    descripcion_corta: str = Field(min_length=2, max_length=180)
     pasos: list[PasoGuia] = Field(min_length=3, max_length=5)
     creada_por: str = Field(default="sistema", max_length=120)
     creada_en: str = Field(default="", max_length=64)
@@ -535,7 +535,26 @@ def crear_guia_compartible(
             enlace_compartir=enlaces,
         )
     except ValidationError as exc:
-        raise ValueError(f"Guía inválida: {exc.errors()[0].get('msg', 'revisa los campos')}.") from exc
+        primer_error = exc.errors()[0] if exc.errors() else {}
+        loc = primer_error.get("loc") or ()
+        campo_raw = str(loc[-1]) if loc else "campo"
+        nombres_campos = {
+            "titulo": "el título",
+            "descripcion_corta": "la descripción corta",
+            "ambito": "el ámbito",
+            "consigna": "la consigna del paso",
+            "pasos": "los pasos",
+        }
+        etiqueta = nombres_campos.get(campo_raw, campo_raw)
+        tipo = str(primer_error.get("type") or "")
+        ctx = primer_error.get("ctx") or {}
+        if tipo == "string_too_short":
+            minimo = ctx.get("min_length", 2)
+            raise ValueError(f"Revisa {etiqueta}: debe tener al menos {minimo} caracteres.") from exc
+        if tipo == "string_too_long":
+            maximo = ctx.get("max_length", 180)
+            raise ValueError(f"Revisa {etiqueta}: supera el máximo de {maximo} caracteres.") from exc
+        raise ValueError(f"Guía inválida: revisa {etiqueta} e intenta de nuevo.") from exc
 
     guia_dict = modelo.model_dump()
     mem = memoria if memoria is not None else obtener_memoria()

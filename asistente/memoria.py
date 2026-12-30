@@ -244,6 +244,18 @@ class ClienteFirestoreREST:
         self._token_lock = threading.Lock()
         self._access_token: str = ""
         self._token_expira_en: float = 0.0
+        self._sin_permiso_anonimo: bool = False
+        self._http = httpx.Client(
+            timeout=self.timeout,
+            limits=httpx.Limits(max_keepalive_connections=10, max_connections=20),
+        )
+
+    def cerrar(self) -> None:
+        """Cierra el pool HTTP persistente de forma segura."""
+        try:
+            self._http.close()
+        except Exception:
+            pass
 
     @property
     def url_base(self) -> str:
@@ -262,6 +274,29 @@ class ClienteFirestoreREST:
     def tiene_cuenta_servicio(self) -> bool:
         """Indica si se cargó correctamente una cuenta de servicio válida."""
         return self._service_account is not None
+
+    @property
+    def tiene_credencial_autenticada(self) -> bool:
+        """Indica si existe cuenta de servicio o `id_token` autenticado para Firestore."""
+        return self.tiene_cuenta_servicio or bool(self._id_token_defecto)
+
+    def _tiene_auth_efectiva(self, id_token: str | None = None) -> bool:
+        return self.tiene_cuenta_servicio or bool((id_token or self._id_token_defecto or "").strip())
+
+    def _verificar_permiso_antes_de_red(self, coleccion: str, id_token: str | None = None) -> None:
+        """Evita viajes HTTP redundantes a colecciones privadas cuando no hay credenciales."""
+        if self._tiene_auth_efectiva(id_token):
+            return
+        if (
+            self._sin_permiso_anonimo
+            or coleccion.endswith("_sesiones")
+            or coleccion.endswith("_ratelimit")
+        ):
+            raise ErrorFirestore("Firestore requiere credencial autenticada para esta operación.")
+
+    def _marcar_si_prohibido(self, status_code: int, id_token: str | None = None) -> None:
+        if status_code in (401, 403) and not self._tiene_auth_efectiva(id_token):
+            self._sin_permiso_anonimo = True
 
     def nombre_coleccion(self, sufijo: str) -> str:
         """Construye el nombre de colección prefijado (ej. `apolo_educativo_sesiones`)."""
@@ -397,14 +432,13 @@ class ClienteFirestoreREST:
                 raise ErrorFirestore(f"No se pudo firmar JWT de servicio: {exc.__class__.__name__}") from exc
 
             try:
-                with httpx.Client(timeout=self.timeout) as cliente:
-                    resp = cliente.post(
-                        token_uri,
-                        data={
-                            "grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer",
-                            "assertion": asercion,
-                        },
-                    )
+                resp = self._http.post(
+                    token_uri,
+                    data={
+                        "grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer",
+                        "assertion": asercion,
+                    },
+                )
                 if resp.status_code >= 400:
                     raise ErrorFirestore(f"OAuth2 rechazó la credencial (HTTP {resp.status_code}).")
                 carga = resp.json()
@@ -451,20 +485,21 @@ class ClienteFirestoreREST:
         """Lee un documento de Firestore; retorna `None` si no existe (HTTP 404)."""
         if not self.esta_configurado:
             raise ErrorFirestore("FIREBASE_PROJECT_ID no está configurado.")
+        self._verificar_permiso_antes_de_red(coleccion, id_token=id_token)
         cabeceras, params = self._preparar_auth(id_token=id_token)
         try:
-            with httpx.Client(timeout=self.timeout) as cliente:
-                resp = cliente.get(
-                    self._url_documento(coleccion, doc_id),
-                    headers=cabeceras,
-                    params=params,
-                )
+            resp = self._http.get(
+                self._url_documento(coleccion, doc_id),
+                headers=cabeceras,
+                params=params,
+            )
         except httpx.HTTPError as exc:
             raise ErrorFirestore(f"Error de red al leer Firestore: {exc.__class__.__name__}") from exc
 
         if resp.status_code == 404:
             return None
         if resp.status_code >= 400:
+            self._marcar_si_prohibido(resp.status_code, id_token=id_token)
             raise ErrorFirestore(f"Firestore devolvió HTTP {resp.status_code} al leer documento.")
         try:
             return self.documento_a_dict(resp.json())
@@ -482,6 +517,7 @@ class ClienteFirestoreREST:
         """Crea o actualiza un documento en Firestore mediante PATCH REST."""
         if not self.esta_configurado:
             raise ErrorFirestore("FIREBASE_PROJECT_ID no está configurado.")
+        self._verificar_permiso_antes_de_red(coleccion, id_token=id_token)
         cabeceras, params = self._preparar_auth(id_token=id_token)
         cabeceras["Content-Type"] = "application/json"
 
@@ -492,17 +528,17 @@ class ClienteFirestoreREST:
 
         cuerpo = {"fields": self.dict_a_campos_firestore(datos)}
         try:
-            with httpx.Client(timeout=self.timeout) as cliente:
-                resp = cliente.patch(
-                    self._url_documento(coleccion, doc_id),
-                    headers=cabeceras,
-                    params=parametros,
-                    json=cuerpo,
-                )
+            resp = self._http.patch(
+                self._url_documento(coleccion, doc_id),
+                headers=cabeceras,
+                params=parametros,
+                json=cuerpo,
+            )
         except httpx.HTTPError as exc:
             raise ErrorFirestore(f"Error de red al escribir Firestore: {exc.__class__.__name__}") from exc
 
         if resp.status_code >= 400:
+            self._marcar_si_prohibido(resp.status_code, id_token=id_token)
             raise ErrorFirestore(f"Firestore devolvió HTTP {resp.status_code} al guardar documento.")
         try:
             decodificado = self.documento_a_dict(resp.json())
@@ -519,21 +555,22 @@ class ClienteFirestoreREST:
         """Lista documentos de una colección hasta `limite` elementos."""
         if not self.esta_configurado:
             raise ErrorFirestore("FIREBASE_PROJECT_ID no está configurado.")
+        self._verificar_permiso_antes_de_red(coleccion, id_token=id_token)
         cabeceras, params = self._preparar_auth(id_token=id_token)
         params["pageSize"] = str(max(1, min(100, int(limite))))
         try:
-            with httpx.Client(timeout=self.timeout) as cliente:
-                resp = cliente.get(
-                    f"{self.url_base}/{coleccion}",
-                    headers=cabeceras,
-                    params=params,
-                )
+            resp = self._http.get(
+                f"{self.url_base}/{coleccion}",
+                headers=cabeceras,
+                params=params,
+            )
         except httpx.HTTPError as exc:
             raise ErrorFirestore(f"Error de red al listar Firestore: {exc.__class__.__name__}") from exc
 
         if resp.status_code == 404:
             return []
         if resp.status_code >= 400:
+            self._marcar_si_prohibido(resp.status_code, id_token=id_token)
             raise ErrorFirestore(f"Firestore devolvió HTTP {resp.status_code} al listar colección.")
         try:
             carga = resp.json()
@@ -560,19 +597,20 @@ class ClienteFirestoreREST:
         """Elimina un documento de Firestore; retorna `True` si no hubo error."""
         if not self.esta_configurado:
             raise ErrorFirestore("FIREBASE_PROJECT_ID no está configurado.")
+        self._verificar_permiso_antes_de_red(coleccion, id_token=id_token)
         cabeceras, params = self._preparar_auth(id_token=id_token)
         try:
-            with httpx.Client(timeout=self.timeout) as cliente:
-                resp = cliente.delete(
-                    self._url_documento(coleccion, doc_id),
-                    headers=cabeceras,
-                    params=params,
-                )
+            resp = self._http.delete(
+                self._url_documento(coleccion, doc_id),
+                headers=cabeceras,
+                params=params,
+            )
         except httpx.HTTPError as exc:
             raise ErrorFirestore(f"Error de red al eliminar en Firestore: {exc.__class__.__name__}") from exc
 
         if resp.status_code in (200, 204, 404):
             return True
+        self._marcar_si_prohibido(resp.status_code, id_token=id_token)
         raise ErrorFirestore(f"Firestore devolvió HTTP {resp.status_code} al eliminar documento.")
 
 
@@ -792,7 +830,13 @@ class MemoriaEducativa:
         self._local = _AlmacenLocal(ruta)
         self.firestore = cliente_firestore if cliente_firestore is not None else ClienteFirestoreREST()
         if usar_firestore is None:
-            self.usar_firestore = self.firestore.esta_configurado
+            if cliente_firestore is not None:
+                self.usar_firestore = self.firestore.esta_configurado
+            else:
+                self.usar_firestore = (
+                    self.firestore.esta_configurado
+                    and self.firestore.tiene_credencial_autenticada
+                )
         else:
             self.usar_firestore = bool(usar_firestore)
         self.max_mensajes = max(1, int(max_mensajes if max_mensajes is not None else config.MAX_MENSAJES))
@@ -839,6 +883,110 @@ class MemoriaEducativa:
             doc = self._cargar_doc_sesion(clave)
             return _documento_a_estado(clave, doc)
 
+    @staticmethod
+    def _aplicar_cambios_estado(estado: dict[str, Any], cambios: dict[str, Any] | None) -> None:
+        if not isinstance(cambios, dict):
+            return
+        tutor_extra = cambios.get("estado_tutor")
+        if isinstance(tutor_extra, dict):
+            for campo in _CAMPOS_ESTADO_TUTOR:
+                if campo in tutor_extra:
+                    estado[campo] = tutor_extra[campo]
+
+        for k, v in cambios.items():
+            if k == "uid" or k == "estado_tutor":
+                continue
+            if k == "estrellas":
+                try:
+                    estado["estrellas"] = max(0, int(v))
+                except (TypeError, ValueError):
+                    pass
+            elif k == "medallas" and isinstance(v, list):
+                estado["medallas"] = [str(m) for m in v if str(m).strip()]
+            elif k in ("paso_actual", "total_pasos"):
+                try:
+                    estado[k] = max(0, int(v or 0))
+                except (TypeError, ValueError):
+                    pass
+            elif k == "esperando_confirmacion":
+                estado["esperando_confirmacion"] = bool(v)
+            elif k == "guia_activa":
+                estado["guia_activa"] = str(v).strip() if v else None
+            elif k in ("tema_actual", "nombre", "rol"):
+                estado[k] = str(v or "")
+
+    def obtener_sesion_completa(
+        self,
+        uid: str,
+        limite_historial: int = 12,
+    ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        """Lee estado e historial reciente en una sola operación (evita lecturas duplicadas)."""
+        clave = _sanitizar_id_doc(uid)
+        tope = max(0, int(limite_historial))
+        with self._lock:
+            doc = self._cargar_doc_sesion(clave)
+            estado = _documento_a_estado(clave, doc)
+            if tope <= 0:
+                return estado, []
+            mensajes = doc.get("mensajes") if isinstance(doc.get("mensajes"), list) else []
+            recientes = [copy.deepcopy(m) for m in mensajes[-tope:] if isinstance(m, dict)]
+            return estado, recientes
+
+    def registrar_turno_completo(
+        self,
+        uid: str,
+        *,
+        cambios_estado: dict[str, Any] | None = None,
+        sumar_estrellas: int = 0,
+        mensajes_nuevos: list[dict[str, Any]] | None = None,
+    ) -> tuple[dict[str, Any], str | None]:
+        """Persiste estrellas, estado y mensajes de un turno en una sola lectura y escritura."""
+        clave = _sanitizar_id_doc(uid)
+        incremento = max(0, int(sumar_estrellas or 0))
+        with self._lock:
+            doc = self._cargar_doc_sesion(clave)
+            estado = _documento_a_estado(clave, doc)
+            mensajes = list(doc.get("mensajes") or []) if isinstance(doc.get("mensajes"), list) else []
+
+            nueva_medalla: str | None = None
+            if incremento > 0:
+                total = max(0, int(estado["estrellas"]) + incremento)
+                medallas, nueva_medalla = _calcular_medallas(total, list(estado["medallas"]))
+                estado["estrellas"] = total
+                estado["medallas"] = medallas
+
+            self._aplicar_cambios_estado(estado, cambios_estado)
+
+            if mensajes_nuevos:
+                ahora_turno = _ahora_iso()
+                for item in mensajes_nuevos:
+                    if not isinstance(item, dict):
+                        continue
+                    contenido = str(item.get("texto") or "").strip()
+                    if not contenido:
+                        continue
+                    turno: dict[str, Any] = {
+                        "rol": _normalizar_rol(str(item.get("rol") or "usuario")),
+                        "texto": contenido,
+                        "via": str(item.get("via") or "pwa").strip() or "pwa",
+                        "cuando": ahora_turno,
+                    }
+                    meta = item.get("meta")
+                    if isinstance(meta, dict):
+                        if "paso" in meta and meta["paso"] is not None:
+                            turno["paso"] = meta["paso"]
+                        for mk, mv in meta.items():
+                            if mk not in turno and (isinstance(mv, (str, int, float, bool)) or mv is None):
+                                turno[mk] = mv
+                    mensajes.append(turno)
+                if len(mensajes) > self.max_mensajes:
+                    mensajes = mensajes[-self.max_mensajes :]
+
+            estado["actualizado_en"] = _ahora_iso()
+            nuevo_doc = _estado_y_mensajes_a_documento(estado, mensajes)
+            self._guardar_doc_sesion(clave, nuevo_doc)
+            return _documento_a_estado(clave, nuevo_doc), nueva_medalla
+
     def guardar_estado_usuario(self, uid: str, cambios: dict[str, Any]) -> dict[str, Any]:
         """Actualiza y persiste los campos indicados en el estado del estudiante."""
         clave = _sanitizar_id_doc(uid)
@@ -847,34 +995,7 @@ class MemoriaEducativa:
             estado = _documento_a_estado(clave, doc)
             mensajes = list(doc.get("mensajes") or []) if isinstance(doc.get("mensajes"), list) else []
 
-            if isinstance(cambios, dict):
-                tutor_extra = cambios.get("estado_tutor")
-                if isinstance(tutor_extra, dict):
-                    for campo in _CAMPOS_ESTADO_TUTOR:
-                        if campo in tutor_extra:
-                            estado[campo] = tutor_extra[campo]
-
-                for k, v in cambios.items():
-                    if k == "uid" or k == "estado_tutor":
-                        continue
-                    if k == "estrellas":
-                        try:
-                            estado["estrellas"] = max(0, int(v))
-                        except (TypeError, ValueError):
-                            pass
-                    elif k == "medallas" and isinstance(v, list):
-                        estado["medallas"] = [str(m) for m in v if str(m).strip()]
-                    elif k in ("paso_actual", "total_pasos"):
-                        try:
-                            estado[k] = max(0, int(v or 0))
-                        except (TypeError, ValueError):
-                            pass
-                    elif k == "esperando_confirmacion":
-                        estado["esperando_confirmacion"] = bool(v)
-                    elif k == "guia_activa":
-                        estado["guia_activa"] = str(v).strip() if v else None
-                    elif k in ("tema_actual", "nombre", "rol"):
-                        estado[k] = str(v or "")
+            self._aplicar_cambios_estado(estado, cambios)
 
             estado["actualizado_en"] = _ahora_iso()
             nuevo_doc = _estado_y_mensajes_a_documento(estado, mensajes)

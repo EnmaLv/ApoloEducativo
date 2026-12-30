@@ -32,18 +32,22 @@
     salud_habitos: "Hábitos y bienestar"
   };
 
-  const BOTONES_RESPALDO = [
-    { id: "confirmar_paso", texto: "Ya hice este paso", icono: "✅" },
-    { id: "pedir_pista", texto: "Dame otra pista", icono: "💡" },
-    { id: "ejemplo_visual", texto: "Ver ejemplo visual", icono: "🎨" },
-    { id: "ver_estrellas", texto: "Ver mis estrellas", icono: "⭐" }
-  ];
-
   const FRASES_LOGRO_CORTO = [
     "¡Genial, una estrella por tu esfuerzo!",
     "¡Muy bien, sumaste una estrella!",
     "¡Excelente, otra estrella para ti!"
   ];
+
+  const NOMBRES_CAMPOS_ERROR = {
+    titulo: "Título",
+    icono: "Icono",
+    ambito: "Materia",
+    descripcion_corta: "Descripción corta",
+    pasos: "Pasos",
+    nombre: "Nombre",
+    mensaje: "Mensaje",
+    guia_id: "Guía"
+  };
 
   const estado = {
     token: "",
@@ -109,11 +113,11 @@
       "btn-voz-cabecera", "btn-tema", "btn-fuente", "btn-modo-profe", "btn-modo-profe-pie",
       "vista-bienvenida", "banner-guia-compartida", "texto-guia-compartida",
       "input-nombre-propio",
-      "btn-entrar-nino", "estado-bienvenida", "btn-abrir-profe-bienvenida",
+      "btn-entrar-nino", "btn-bienvenida-google", "estado-bienvenida", "btn-abrir-profe-bienvenida",
       "vista-estudio", "btn-tab-chat", "btn-tab-mision", "btn-tab-guias", "btn-instalar-pwa",
       "banner-celebracion", "texto-celebracion", "btn-cerrar-celebracion",
       "caja-error", "texto-error", "btn-cerrar-error",
-      "panel-chat", "titulo-chat", "btn-nuevo-chat",
+      "panel-chat", "titulo-chat", "btn-ritmo-chat", "texto-ritmo-chat", "btn-nuevo-chat",
       "chat-hilo", "chat-bienvenida", "chat-mensajes", "chat-pensando", "texto-chat-pensando",
       "chat-estado-microfono", "texto-chat-estado-mic",
       "form-chat", "input-chat", "btn-chat-microfono", "icono-chat-mic", "btn-chat-enviar",
@@ -125,15 +129,17 @@
       "btn-auto-voz", "texto-auto-voz", "btn-ritmo-voz", "texto-ritmo-voz",
       "caja-reto-visual", "texto-reto-visual",
       "bloque-opciones-rapidas", "contenedor-opciones-rapidas",
-      "bloque-botones-sugeridos", "contenedor-botones-sugeridos",
       "btn-hablar", "icono-microfono", "texto-microfono", "estado-microfono", "texto-transcripcion",
+      "form-respuesta-guia", "input-respuesta-guia", "btn-responder-guia",
       "panel-guias", "rejilla-guias",
       "modal-medallas", "modal-total-estrellas", "texto-resumen-estrellas",
       "texto-resumen-medallas", "lista-medallas",
       "modal-compartir", "compartir-descripcion", "input-enlace-compartir",
       "btn-copiar-enlace", "enlace-whatsapp", "enlace-telegram", "btn-compartir-nativo",
       "modal-profe", "profe-paso-auth", "profe-estado-auth", "btn-google-oauth", "btn-profe-rapido",
-      "form-crear-guia", "profe-nombre-sesion", "guia-titulo", "guia-icono", "guia-ambito",
+      "form-crear-guia", "profe-sesion-tarjeta", "profe-sesion-info", "profe-nombre-sesion",
+      "btn-cerrar-sesion", "btn-profe-conectar-google", "profe-estado-oauth-inline",
+      "guia-titulo", "guia-icono", "guia-ambito",
       "guia-descripcion", "guia-pasos", "profe-estado-crear", "btn-guardar-guia"
     ].forEach((id) => {
       el[id] = $(id);
@@ -248,6 +254,21 @@
     return `${base}/?guia=${encodeURIComponent(guiaId)}`;
   }
 
+  function mostrarEstadoSuave(nodo, texto, esError = false) {
+    if (!nodo) return;
+    nodo.textContent = texto || "";
+    nodo.classList.toggle("es-error", Boolean(esError && texto));
+  }
+
+  function esPistaUtil(texto) {
+    const limpio = String(texto || "").trim();
+    if (limpio.length < 10) return false;
+    if (/^(¡?t[uú] puedes!?|muy bien|sigue as[ií]|escucha con calma|intenta de nuevo|excelente|genial)\.?$/i.test(limpio)) {
+      return false;
+    }
+    return true;
+  }
+
   function actualizarEstadoPensando(activo, texto = "Apolo está escribiendo…", modo = "guia") {
     estado.ocupado = activo;
 
@@ -267,7 +288,9 @@
     el["btn-chat-enviar"].disabled = activo;
     el["btn-reiniciar-guia"].disabled = activo;
     el["btn-cambiar-guia"].disabled = activo;
-    document.querySelectorAll(".btn-accion-sugerida, .btn-opcion-rapida, .chip-chat-accion, .chip-inicio-chat").forEach((btn) => {
+    if (el["input-respuesta-guia"]) el["input-respuesta-guia"].disabled = activo;
+    if (el["btn-responder-guia"]) el["btn-responder-guia"].disabled = activo;
+    document.querySelectorAll(".btn-opcion-rapida, .chip-inicio-chat").forEach((btn) => {
       btn.disabled = activo;
     });
 
@@ -367,11 +390,13 @@
     if (!("speechSynthesis" in window)) return null;
     const voces = window.speechSynthesis.getVoices() || [];
     const esEspanol = (v) => v.lang && v.lang.toLowerCase().startsWith("es");
-    const esNatural = (v) => /natural|online|neural|paola|dalia|paloma|elena/i.test(v.name || "");
+    const esNatural = (v) => /natural|online|neural|camila|paola|dalia|paloma|elena/i.test(v.name || "");
 
     return (
+      voces.find((v) => esEspanol(v) && esNatural(v) && v.lang.toLowerCase().startsWith("es-pe")) ||
       voces.find((v) => esEspanol(v) && esNatural(v) && v.lang.toLowerCase().startsWith("es-ve")) ||
       voces.find((v) => esEspanol(v) && esNatural(v)) ||
+      voces.find((v) => v.lang && v.lang.toLowerCase().startsWith("es-pe")) ||
       voces.find((v) => v.lang && v.lang.toLowerCase().startsWith("es-ve")) ||
       voces.find((v) => v.lang && v.lang.toLowerCase().startsWith("es-mx")) ||
       voces.find((v) => v.lang && v.lang.toLowerCase().startsWith("es-es")) ||
@@ -388,8 +413,8 @@
     try {
       window.speechSynthesis.cancel();
       const locucion = new SpeechSynthesisUtterance(texto);
-      locucion.lang = "es-VE";
-      locucion.rate = estado.vozLenta ? 0.84 : 0.98;
+      locucion.lang = "es-PE";
+      locucion.rate = estado.vozLenta ? 0.92 : 1.12;
       locucion.pitch = 1.0;
       const voz = elegirVozNaturalRespaldo();
       if (voz) {
@@ -411,7 +436,10 @@
   function reproducirBlobUrl(url, miId) {
     if (miId !== estado.solicitudTtsId) return;
     try {
+      const velocidad = estado.vozLenta ? 0.92 : 1.06;
       estado.audioApolo.src = url;
+      estado.audioApolo.defaultPlaybackRate = velocidad;
+      estado.audioApolo.playbackRate = velocidad;
       estado.audioApolo.currentTime = 0;
       estado.audioApolo.onended = () => {
         if (miId === estado.solicitudTtsId) limpiarBotonAudioActivo();
@@ -522,12 +550,24 @@
 
   function aplicarRitmoVoz(lenta) {
     estado.vozLenta = lenta;
+    const etiqueta = lenta ? "Ritmo: Lento" : "Ritmo: Normal";
     if (el["btn-ritmo-voz"]) {
       el["btn-ritmo-voz"].setAttribute("aria-pressed", String(lenta));
     }
     if (el["texto-ritmo-voz"]) {
-      el["texto-ritmo-voz"].textContent = lenta ? "Ritmo: Lento" : "Ritmo: Normal";
+      el["texto-ritmo-voz"].textContent = etiqueta;
     }
+    if (el["btn-ritmo-chat"]) {
+      el["btn-ritmo-chat"].setAttribute("aria-pressed", String(lenta));
+    }
+    if (el["texto-ritmo-chat"]) {
+      el["texto-ritmo-chat"].textContent = etiqueta;
+    }
+    try {
+      const velocidad = lenta ? 0.92 : 1.06;
+      estado.audioApolo.defaultPlaybackRate = velocidad;
+      estado.audioApolo.playbackRate = velocidad;
+    } catch (_) {}
   }
 
   function alternarRitmoVoz() {
@@ -538,6 +578,93 @@
   }
 
   /* ==================== CLIENTE HTTP HACIA /api/* ==================== */
+  function traducirMensajeValidacion(msg) {
+    let texto = String(msg || "").trim();
+    texto = texto.replace(/^Value error,\s*/i, "");
+    if (/^Field required$/i.test(texto)) {
+      return "falta completar este campo obligatorio";
+    }
+    const minChars = texto.match(/String should have at least (\d+) characters?/i);
+    if (minChars) {
+      return `debe tener al menos ${minChars[1]} caracteres`;
+    }
+    const maxChars = texto.match(/String should have at most (\d+) characters?/i);
+    if (maxChars) {
+      return `debe tener máximo ${maxChars[1]} caracteres`;
+    }
+    const minItems = texto.match(/List should have at least (\d+) items?/i);
+    if (minItems) {
+      return `debe incluir al menos ${minItems[1]} elementos`;
+    }
+    const maxItems = texto.match(/List should have at most (\d+) items?/i);
+    if (maxItems) {
+      return `debe incluir máximo ${maxItems[1]} elementos`;
+    }
+    if (/Input should be a valid/i.test(texto)) {
+      return "revisa que el valor tenga un formato válido";
+    }
+    return texto;
+  }
+
+  function nombreLegibleCampo(loc) {
+    if (!Array.isArray(loc) || loc.length === 0) return "";
+    const clave = String(loc[loc.length - 1] || "");
+    if (NOMBRES_CAMPOS_ERROR[clave]) return NOMBRES_CAMPOS_ERROR[clave];
+    const padre = loc.length > 1 ? String(loc[loc.length - 2] || "") : "";
+    if (NOMBRES_CAMPOS_ERROR[padre]) return NOMBRES_CAMPOS_ERROR[padre];
+    return "";
+  }
+
+  function formatearDetalleError(datos) {
+    const respaldo = "No pude conectar con Apolo en este momento. Inténtalo de nuevo.";
+    if (!datos) return respaldo;
+    const raw = datos.error !== undefined
+      ? datos.error
+      : (datos.mensaje !== undefined ? datos.mensaje : datos.detail);
+    if (raw === undefined || raw === null || raw === "") return respaldo;
+
+    if (typeof raw === "string") {
+      return raw.trim() || respaldo;
+    }
+
+    if (Array.isArray(raw)) {
+      const partes = raw
+        .map((item) => {
+          if (typeof item === "string") return item.trim();
+          if (item && typeof item === "object") {
+            const campo = nombreLegibleCampo(item.loc);
+            const msgBase = item.msg || item.mensaje || item.message || "";
+            const msg = msgBase ? traducirMensajeValidacion(msgBase) : "";
+            if (campo && msg) return `${campo}: ${msg}`;
+            if (msg) return msg;
+            if (item.error) return String(item.error);
+            try {
+              return JSON.stringify(item);
+            } catch (_) {
+              return "";
+            }
+          }
+          return "";
+        })
+        .filter(Boolean);
+      return partes.length > 0 ? partes.join(". ") : respaldo;
+    }
+
+    if (typeof raw === "object") {
+      const directo = raw.mensaje || raw.message || raw.error || raw.msg;
+      if (typeof directo === "string" && directo.trim()) {
+        return directo.trim();
+      }
+      try {
+        return JSON.stringify(raw);
+      } catch (_) {
+        return respaldo;
+      }
+    }
+
+    return String(raw);
+  }
+
   async function apiFetch(ruta, opciones = {}) {
     const headers = new Headers(opciones.headers || {});
     if (estado.token) {
@@ -560,10 +687,7 @@
     }
 
     if (!respuesta.ok) {
-      const detalle = (datos && (datos.error || datos.mensaje || datos.detail))
-        ? String(datos.error || datos.mensaje || datos.detail)
-        : "No pude conectar con Apolo en este momento. Inténtalo de nuevo.";
-      throw new Error(detalle);
+      throw new Error(formatearDetalleError(datos));
     }
 
     return datos;
@@ -586,16 +710,50 @@
     return guia.pasos[indice] || null;
   }
 
+  function esSesionGoogleOAuth(usuario = estado.usuario) {
+    return Boolean(usuario && usuario.metodo_auth === "firebase_oauth2");
+  }
+
+  function actualizarPanelSesionProfe() {
+    const autenticado = Boolean(estado.token && estado.usuario);
+    if (!el["profe-paso-auth"] || !el["form-crear-guia"]) return;
+
+    el["profe-paso-auth"].hidden = autenticado;
+    el["form-crear-guia"].hidden = !autenticado;
+
+    if (!autenticado) {
+      return;
+    }
+
+    const usuario = estado.usuario;
+    const nombre = usuario.nombre || "Explorador";
+    const correo = usuario.email || usuario.correo || "";
+    const esOAuth = esSesionGoogleOAuth(usuario);
+
+    if (el["profe-sesion-tarjeta"]) {
+      el["profe-sesion-tarjeta"].classList.toggle("es-invitado", !esOAuth);
+    }
+    if (el["profe-nombre-sesion"]) {
+      el["profe-nombre-sesion"].textContent = esOAuth
+        ? `🔐 Sesión OAuth 2.0 (Google): ${correo || nombre}`
+        : `🔑 Sesión rápida JWT: ${nombre}`;
+    }
+    if (el["btn-profe-conectar-google"]) {
+      el["btn-profe-conectar-google"].hidden = esOAuth;
+    }
+  }
+
   function actualizarCabeceraUsuario() {
     if (estado.usuario) {
       const nombre = estado.usuario.nombre || "Explorador";
-      el["etiqueta-usuario"].textContent = `Hola, ${nombre}`;
+      const esOAuth = esSesionGoogleOAuth(estado.usuario);
+      el["etiqueta-usuario"].textContent = esOAuth ? `🔐 ${nombre}` : `Hola, ${nombre}`;
       el["resumen-logros"].hidden = false;
-      el["profe-nombre-sesion"].textContent = nombre;
     } else {
       el["etiqueta-usuario"].textContent = "Paso a paso";
       el["resumen-logros"].hidden = true;
     }
+    actualizarPanelSesionProfe();
   }
 
   function actualizarLogros(progreso) {
@@ -648,7 +806,7 @@
     input.style.height = `${Math.min(input.scrollHeight, 136)}px`;
   }
 
-  function crearNodoMensajeChat(msg, esUltimoApolo) {
+  function crearNodoMensajeChat(msg) {
     const fila = document.createElement("div");
     fila.className = `chat-msg ${msg.rol === "usuario" ? "usuario" : "apolo"}`;
 
@@ -671,10 +829,11 @@
     contenido.appendChild(burbuja);
 
     if (msg.rol !== "usuario") {
-      const textoPista = String(msg.reto_visual || "").trim();
+      const textoPistaCrudo = String(msg.reto_visual || "").trim();
+      const tienePistaUtil = esPistaUtil(textoPistaCrudo);
       let cajaPista = null;
 
-      if (textoPista) {
+      if (tienePistaUtil) {
         cajaPista = document.createElement("div");
         cajaPista.className = "chat-pista-visual";
         cajaPista.hidden = !msg.pistaAbierta;
@@ -685,7 +844,7 @@
 
         const cuerpoPista = document.createElement("p");
         cuerpoPista.className = "chat-pista-texto";
-        cuerpoPista.textContent = textoPista;
+        cuerpoPista.textContent = textoPistaCrudo;
 
         cajaPista.appendChild(etiqueta);
         cajaPista.appendChild(cuerpoPista);
@@ -705,17 +864,17 @@
       });
       acciones.appendChild(btnEscuchar);
 
-      if (textoPista && cajaPista) {
+      if (tienePistaUtil && cajaPista) {
         const btnPista = document.createElement("button");
         btnPista.type = "button";
         btnPista.className = "btn-chat-util";
         btnPista.setAttribute("aria-expanded", String(Boolean(msg.pistaAbierta)));
-        btnPista.textContent = msg.pistaAbierta ? "Ocultar pista" : "💡 Pedir pista";
+        btnPista.textContent = msg.pistaAbierta ? "Ocultar pista" : "💡 Ver pista";
         btnPista.addEventListener("click", () => {
           msg.pistaAbierta = !msg.pistaAbierta;
           cajaPista.hidden = !msg.pistaAbierta;
           btnPista.setAttribute("aria-expanded", String(msg.pistaAbierta));
-          btnPista.textContent = msg.pistaAbierta ? "Ocultar pista" : "💡 Pedir pista";
+          btnPista.textContent = msg.pistaAbierta ? "Ocultar pista" : "💡 Ver pista";
           if (msg.pistaAbierta) {
             desplazarChatAlFinal();
           }
@@ -724,28 +883,6 @@
       }
 
       contenido.appendChild(acciones);
-
-      if (esUltimoApolo && Array.isArray(msg.botones_sugeridos) && msg.botones_sugeridos.length > 0) {
-        const chips = document.createElement("div");
-        chips.className = "chat-chips-accion";
-        msg.botones_sugeridos.slice(0, 4).forEach((btnInfo) => {
-          const chip = document.createElement("button");
-          chip.type = "button";
-          chip.className = "chip-chat-accion";
-          chip.disabled = estado.ocupado;
-          const icono = btnInfo.icono ? `${btnInfo.icono} ` : "";
-          chip.textContent = `${icono}${btnInfo.texto || "Continuar"}`;
-          chip.addEventListener("click", () => {
-            enviarMensajeChat({
-              mensaje: btnInfo.texto || "Continuar",
-              accion_boton: btnInfo.id || null,
-              modo: "chat"
-            });
-          });
-          chips.appendChild(chip);
-        });
-        contenido.appendChild(chips);
-      }
     }
 
     fila.appendChild(contenido);
@@ -761,16 +898,8 @@
 
     if (!hayMensajes) return;
 
-    let ultimoIndiceApolo = -1;
-    for (let i = estado.chatMensajes.length - 1; i >= 0; i -= 1) {
-      if (estado.chatMensajes[i].rol !== "usuario") {
-        ultimoIndiceApolo = i;
-        break;
-      }
-    }
-
-    estado.chatMensajes.forEach((msg, idx) => {
-      contenedor.appendChild(crearNodoMensajeChat(msg, idx === ultimoIndiceApolo));
+    estado.chatMensajes.forEach((msg) => {
+      contenedor.appendChild(crearNodoMensajeChat(msg));
     });
     desplazarChatAlFinal();
   }
@@ -798,68 +927,70 @@
     }
   }
 
-  function renderizarBotonesSugeridos(botones) {
-    const lista = (Array.isArray(botones) && botones.length > 0) ? botones : BOTONES_RESPALDO;
-    limpiarHijos(el["contenedor-botones-sugeridos"]);
-
-    lista.forEach((btnInfo, indice) => {
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = "btn-accion-sugerida";
-      if (btnInfo.id === "confirmar_paso" || indice === 0) {
-        btn.classList.add("es-principal");
-      }
-      btn.disabled = estado.ocupado;
-
-      const icono = document.createElement("span");
-      icono.className = "btn-accion-icono";
-      icono.setAttribute("aria-hidden", "true");
-      icono.textContent = btnInfo.icono || "👉";
-
-      const texto = document.createElement("span");
-      texto.textContent = btnInfo.texto || "Continuar";
-
-      btn.appendChild(icono);
-      btn.appendChild(texto);
-      btn.addEventListener("click", () => {
-        enviarMensajeChat({
-          mensaje: btnInfo.texto || "Continuar",
-          accion_boton: btnInfo.id || null,
-          modo: "guia"
-        });
-      });
-      el["contenedor-botones-sugeridos"].appendChild(btn);
-    });
+  function esOpcionSaltar(opcion) {
+    if (typeof opcion === "object" && opcion !== null) {
+      if (opcion.id === "confirmar_paso" || opcion.id === "saltar_paso") return true;
+    }
+    const etiqueta = typeof opcion === "string"
+      ? opcion
+      : String((opcion && (opcion.texto || opcion.label)) || "");
+    return /^(ya hice|ya lo hice|ya me s[eé]|saltar|omitir|siguiente paso|siguiente\b)/i.test(etiqueta.trim());
   }
 
-  function renderizarOpcionesRapidas(guia, pasoActual) {
+  function esOpcionPista(opcion) {
+    if (typeof opcion === "object" && opcion !== null) {
+      if (opcion.id === "pedir_pista") return true;
+    }
+    const etiqueta = typeof opcion === "string"
+      ? opcion
+      : String((opcion && (opcion.texto || opcion.label)) || "");
+    return /(necesito una pista|dame otra pista|dame una pista|ver pista|pedir pista|\bpista\b)/i.test(etiqueta.trim());
+  }
+
+  function renderizarOpcionesRapidas(guia, pasoActual, respuesta = null) {
     const pasoObj = obtenerPasoObjeto(guia, pasoActual);
-    const opciones = (pasoObj && typeof pasoObj === "object" && Array.isArray(pasoObj.opciones_rapidas))
+    const opcionesPaso = (pasoObj && typeof pasoObj === "object" && Array.isArray(pasoObj.opciones_rapidas))
       ? pasoObj.opciones_rapidas
       : [];
+    const opcionesRespuesta = (respuesta && Array.isArray(respuesta.opciones_rapidas))
+      ? respuesta.opciones_rapidas
+      : [];
+    const opcionesBrutas = opcionesPaso.length > 0 ? opcionesPaso : opcionesRespuesta;
+    const opciones = opcionesBrutas.filter((op) => {
+      const etiqueta = typeof op === "string" ? op : String((op && (op.texto || op.label)) || "").trim();
+      return Boolean(etiqueta) && !esOpcionSaltar(op);
+    });
 
     limpiarHijos(el["contenedor-opciones-rapidas"]);
     if (opciones.length === 0) {
       el["bloque-opciones-rapidas"].hidden = true;
-      return;
+    } else {
+      el["bloque-opciones-rapidas"].hidden = false;
+      opciones.forEach((opcion) => {
+        const etiqueta = typeof opcion === "string" ? opcion : (opcion.texto || opcion.label || "");
+        const icono = (typeof opcion === "object" && opcion.icono) ? `${opcion.icono} ` : "";
+        const esPista = esOpcionPista(opcion);
+
+        const chip = document.createElement("button");
+        chip.type = "button";
+        chip.className = "btn-opcion-rapida";
+        chip.disabled = estado.ocupado;
+        chip.textContent = `${icono}${etiqueta}`;
+        chip.addEventListener("click", () => {
+          enviarMensajeChat({
+            mensaje: etiqueta,
+            accion_boton: esPista ? "pedir_pista" : "opcion_rapida",
+            modo: "guia"
+          });
+        });
+        el["contenedor-opciones-rapidas"].appendChild(chip);
+      });
     }
 
-    el["bloque-opciones-rapidas"].hidden = false;
-    opciones.forEach((opcion) => {
-      const etiqueta = typeof opcion === "string" ? opcion : (opcion.texto || opcion.label || "");
-      if (!etiqueta) return;
-      const icono = (typeof opcion === "object" && opcion.icono) ? `${opcion.icono} ` : "";
-
-      const chip = document.createElement("button");
-      chip.type = "button";
-      chip.className = "btn-opcion-rapida";
-      chip.disabled = estado.ocupado;
-      chip.textContent = `${icono}${etiqueta}`;
-      chip.addEventListener("click", () => {
-        enviarMensajeChat({ mensaje: etiqueta, accion_boton: "opcion_rapida", modo: "guia" });
-      });
-      el["contenedor-opciones-rapidas"].appendChild(chip);
-    });
+    const hayRespuestaOpcion = opciones.some((op) => !esOpcionPista(op));
+    if (el["form-respuesta-guia"]) {
+      el["form-respuesta-guia"].hidden = hayRespuestaOpcion;
+    }
   }
 
   function reiniciarPistaGuiaOculta(textoPista) {
@@ -900,8 +1031,7 @@
     /* Pista visual SIEMPRE oculta por defecto; solo se muestra bajo demanda */
     reiniciarPistaGuiaOculta(String(respuesta.reto_visual || "").trim());
 
-    renderizarOpcionesRapidas(guia, pasoActual);
-    renderizarBotonesSugeridos(respuesta.botones_sugeridos);
+    renderizarOpcionesRapidas(guia, pasoActual, respuesta);
 
     mostrarCelebracionCorta(respuesta);
 
@@ -1030,9 +1160,6 @@
     try {
       const datos = await apiFetch("/api/salud");
       estado.salud = datos;
-      if (datos && datos.firebase_publico && datos.firebase_publico.habilitado) {
-        el["btn-google-oauth"].hidden = false;
-      }
     } catch (_) {
       // Mantenemos valores por defecto seguros si /api/salud aún no responde
     }
@@ -1092,23 +1219,31 @@
   async function entrarComoInvitado(nombre) {
     const nombreFinal = String(nombre || "").trim().slice(0, 40) || "Explorador";
     el["btn-entrar-nino"].disabled = true;
-    el["estado-bienvenida"].textContent = "Preparando tu espacio tranquilo…";
+    mostrarEstadoSuave(el["estado-bienvenida"], "Preparando tu espacio tranquilo…");
     try {
       const datos = await apiFetch("/api/auth/invitado", {
         method: "POST",
         body: JSON.stringify({ nombre: nombreFinal })
       });
       completarInicioSesion(datos);
-      await cargarGuias();
-      await cargarProgreso();
+      mostrarEstadoSuave(el["estado-bienvenida"], "");
 
-      if (estado.guiaCompartidaUrl && obtenerGuiaPorId(estado.guiaCompartidaUrl)) {
-        await iniciarGuia(estado.guiaCompartidaUrl);
-      } else {
-        mostrarVista("chat");
+      const promesaGuias = estado.guias.length > 0
+        ? Promise.resolve()
+        : cargarGuias().catch(() => {});
+
+      if (estado.guiaCompartidaUrl) {
+        await promesaGuias;
+        if (obtenerGuiaPorId(estado.guiaCompartidaUrl)) {
+          await iniciarGuia(estado.guiaCompartidaUrl);
+          return;
+        }
       }
+
+      mostrarVista("chat");
+      void promesaGuias;
     } catch (error) {
-      el["estado-bienvenida"].textContent = error.message;
+      mostrarEstadoSuave(el["estado-bienvenida"], error.message, true);
       anunciar(error.message, true);
     } finally {
       el["btn-entrar-nino"].disabled = false;
@@ -1121,8 +1256,16 @@
       body: JSON.stringify(payload)
     });
     completarInicioSesion(datos);
-    await cargarGuias();
-    await cargarProgreso();
+    const tareas = [];
+    if (estado.guias.length === 0) {
+      tareas.push(cargarGuias().catch(() => {}));
+    }
+    if (!datos.progreso) {
+      tareas.push(cargarProgreso());
+    }
+    if (tareas.length > 0) {
+      await Promise.all(tareas);
+    }
     return datos;
   }
 
@@ -1155,8 +1298,7 @@
       texto: textoApolo,
       texto_voz: respuesta.texto_voz || textoApolo,
       reto_visual: String(respuesta.reto_visual || "").trim(),
-      pistaAbierta: false,
-      botones_sugeridos: Array.isArray(respuesta.botones_sugeridos) ? respuesta.botones_sugeridos : []
+      pistaAbierta: false
     });
     renderizarHiloChat();
     mostrarCelebracionCorta(respuesta);
@@ -1761,14 +1903,21 @@
     });
   }
 
-  async function iniciarSesionGoogleFirebase() {
+  async function iniciarSesionGoogleFirebase(nodoEstado = el["profe-estado-auth"], { irAChatAlEntrar = false } = {}) {
+    if (!estado.salud) {
+      await cargarSalud();
+    }
     const cfg = estado.salud && estado.salud.firebase_publico;
     if (!cfg || !cfg.habilitado) {
-      el["profe-estado-auth"].textContent = "Google OAuth no está configurado aún. Usa el acceso rápido.";
+      mostrarEstadoSuave(
+        nodoEstado,
+        "Google OAuth 2.0 aún no está configurado en el servidor. Usa el acceso rápido mientras tanto.",
+        true
+      );
       return;
     }
 
-    el["profe-estado-auth"].textContent = "Abriendo ventana segura de Google…";
+    mostrarEstadoSuave(nodoEstado, "Abriendo ventana segura de Google (OAuth 2.0)…");
     try {
       await cargarScriptExterno("https://www.gstatic.com/firebasejs/10.14.1/firebase-app-compat.js");
       await cargarScriptExterno("https://www.gstatic.com/firebasejs/10.14.1/firebase-auth-compat.js");
@@ -1786,22 +1935,67 @@
       const resultado = await window.firebase.auth().signInWithPopup(proveedor);
       const idToken = await resultado.user.getIdToken();
       await autenticarOAuth({ id_token: idToken });
-      el["profe-paso-auth"].hidden = true;
-      el["form-crear-guia"].hidden = false;
-      el["profe-estado-auth"].textContent = "";
+      mostrarEstadoSuave(nodoEstado, "");
+      actualizarPanelSesionProfe();
+      anunciar("Sesión iniciada con Google OAuth 2.0.");
+
+      if (irAChatAlEntrar) {
+        if (estado.guiaCompartidaUrl && obtenerGuiaPorId(estado.guiaCompartidaUrl)) {
+          await iniciarGuia(estado.guiaCompartidaUrl);
+        } else {
+          mostrarVista("chat");
+        }
+      }
     } catch (error) {
-      el["profe-estado-auth"].textContent = error.message || "No se pudo completar el acceso con Google.";
+      mostrarEstadoSuave(
+        nodoEstado,
+        (error && error.message) || "No se pudo completar el acceso con Google.",
+        true
+      );
     }
   }
 
-  function abrirModalProfe() {
-    const autenticado = Boolean(estado.token && estado.usuario);
-    el["profe-paso-auth"].hidden = autenticado;
-    el["form-crear-guia"].hidden = !autenticado;
-    el["profe-estado-crear"].textContent = "";
-    if (estado.salud && estado.salud.firebase_publico && estado.salud.firebase_publico.habilitado) {
-      el["btn-google-oauth"].hidden = false;
+  async function cerrarSesion() {
+    detenerAudioApolo();
+    if (estado.grabando) {
+      cancelarGrabacionSilenciosa();
     }
+
+    if (estado.firebaseAuthInicializado && window.firebase && typeof window.firebase.auth === "function") {
+      try {
+        await window.firebase.auth().signOut();
+      } catch (_) {}
+    }
+
+    estado.token = "";
+    estado.usuario = null;
+    estado.ultimaRespuesta = null;
+    estado.chatMensajes = [];
+    estado.guiaActivaId = "";
+    guardarStorage(CLAVE_TOKEN, null);
+
+    if (el["modal-profe"] && el["modal-profe"].open) {
+      el["modal-profe"].close();
+    }
+
+    mostrarEstadoSuave(el["estado-bienvenida"], "");
+    mostrarEstadoSuave(el["profe-estado-auth"], "");
+    mostrarEstadoSuave(el["profe-estado-oauth-inline"], "");
+    mostrarEstadoSuave(el["profe-estado-crear"], "");
+
+    el["vista-estudio"].hidden = true;
+    el["vista-bienvenida"].hidden = false;
+    ocultarError();
+    ocultarCelebracion();
+    actualizarCabeceraUsuario();
+    anunciar("Sesión cerrada");
+  }
+
+  function abrirModalProfe() {
+    mostrarEstadoSuave(el["profe-estado-auth"], "");
+    mostrarEstadoSuave(el["profe-estado-oauth-inline"], "");
+    mostrarEstadoSuave(el["profe-estado-crear"], "");
+    actualizarPanelSesionProfe();
     el["modal-profe"].showModal();
   }
 
@@ -1817,22 +2011,22 @@
       .filter(Boolean);
 
     if (!titulo || !descripcion_corta) {
-      el["profe-estado-crear"].textContent = "Escribe un título y una descripción corta.";
+      mostrarEstadoSuave(el["profe-estado-crear"], "Escribe un título y una descripción corta.", true);
       return;
     }
 
     if (descripcion_corta.split(/\s+/).filter(Boolean).length > 20) {
-      el["profe-estado-crear"].textContent = "La descripción corta debe tener máximo 20 palabras.";
+      mostrarEstadoSuave(el["profe-estado-crear"], "La descripción corta debe tener máximo 20 palabras.", true);
       return;
     }
 
     if (pasos.length < 3 || pasos.length > 5) {
-      el["profe-estado-crear"].textContent = "Escribe entre 3 y 5 pasos cortos (uno por línea).";
+      mostrarEstadoSuave(el["profe-estado-crear"], "Escribe entre 3 y 5 pasos cortos (uno por línea).", true);
       return;
     }
 
     el["btn-guardar-guia"].disabled = true;
-    el["profe-estado-crear"].textContent = "Guardando tu guía educativa…";
+    mostrarEstadoSuave(el["profe-estado-crear"], "Guardando tu guía educativa…");
 
     try {
       const datos = await apiFetch("/api/guias", {
@@ -1842,13 +2036,14 @@
       await cargarGuias();
       el["form-crear-guia"].reset();
       el["guia-icono"].value = "🌟";
+      mostrarEstadoSuave(el["profe-estado-crear"], "");
       el["modal-profe"].close();
       if (datos && datos.guia) {
         abrirModalCompartir(datos.guia);
       }
       anunciar("Guía creada y lista para compartir.");
     } catch (error) {
-      el["profe-estado-crear"].textContent = error.message;
+      mostrarEstadoSuave(el["profe-estado-crear"], error.message, true);
     } finally {
       el["btn-guardar-guia"].disabled = false;
     }
@@ -1929,6 +2124,9 @@
 
     el["btn-entrar-nino"].addEventListener("click", () => {
       entrarComoInvitado(obtenerNombreElegidoActual());
+    });
+    el["btn-bienvenida-google"].addEventListener("click", () => {
+      iniciarSesionGoogleFirebase(el["estado-bienvenida"], { irAChatAlEntrar: true });
     });
 
     el["btn-modo-profe"].addEventListener("click", abrirModalProfe);
@@ -2013,7 +2211,17 @@
 
     el["btn-auto-voz"].addEventListener("click", alternarAutoVoz);
     el["btn-ritmo-voz"].addEventListener("click", alternarRitmoVoz);
+    el["btn-ritmo-chat"].addEventListener("click", alternarRitmoVoz);
     el["btn-hablar"].addEventListener("click", () => alternarMicrofono("guia"));
+    el["form-respuesta-guia"].addEventListener("submit", (e) => {
+      e.preventDefault();
+      const respuesta = el["input-respuesta-guia"].value.trim();
+      if (!respuesta || estado.ocupado) return;
+      el["input-respuesta-guia"].value = "";
+      el["texto-transcripcion"].textContent = `Escribiste: «${respuesta}»`;
+      el["texto-transcripcion"].hidden = false;
+      enviarMensajeChat({ mensaje: respuesta, accion_boton: null, modo: "guia" });
+    });
 
     if ("CommandEvent" in window) {
       document.addEventListener("command", (evento) => {
@@ -2033,23 +2241,28 @@
       });
     }
 
-    el["btn-google-oauth"].addEventListener("click", iniciarSesionGoogleFirebase);
+    el["btn-google-oauth"].addEventListener("click", () => {
+      iniciarSesionGoogleFirebase(el["profe-estado-auth"], { irAChatAlEntrar: false });
+    });
+    el["btn-profe-conectar-google"].addEventListener("click", () => {
+      iniciarSesionGoogleFirebase(el["profe-estado-oauth-inline"], { irAChatAlEntrar: false });
+    });
+    el["btn-cerrar-sesion"].addEventListener("click", cerrarSesion);
     el["btn-profe-rapido"].addEventListener("click", async () => {
       el["btn-profe-rapido"].disabled = true;
-      el["profe-estado-auth"].textContent = "Preparando sesión docente…";
+      mostrarEstadoSuave(el["profe-estado-auth"], "Preparando sesión docente…");
       try {
         const datos = await apiFetch("/api/auth/invitado", {
           method: "POST",
           body: JSON.stringify({ nombre: "Profe" })
         });
         completarInicioSesion(datos);
-        await cargarGuias();
-        await cargarProgreso();
-        el["profe-paso-auth"].hidden = true;
-        el["form-crear-guia"].hidden = false;
-        el["profe-estado-auth"].textContent = "";
+        mostrarEstadoSuave(el["profe-estado-auth"], "");
+        if (estado.guias.length === 0) {
+          void cargarGuias().catch(() => {});
+        }
       } catch (error) {
-        el["profe-estado-auth"].textContent = error.message;
+        mostrarEstadoSuave(el["profe-estado-auth"], error.message, true);
       } finally {
         el["btn-profe-rapido"].disabled = false;
       }
@@ -2082,7 +2295,7 @@
     }
   }
 
-  /* ==================== ARRANQUE ==================== */
+  /* ==================== ARRANQUE EN PARALELO (SIN CASCADA) ==================== */
   async function iniciar() {
     mapearElementos();
     aplicarTema(document.documentElement.dataset.tema === "oscuro" ? "oscuro" : "claro");
@@ -2091,18 +2304,21 @@
     aplicarRitmoVoz(leerPref(CLAVE_RITMO_VOZ) === "lento");
     registrarEventos();
     registrarServiceWorker();
-    renderizarBotonesSugeridos(BOTONES_RESPALDO);
     renderizarHiloChat();
 
-    await cargarSalud();
+    const promesaSalud = cargarSalud();
 
     const tg = window.Telegram && window.Telegram.WebApp;
     if (tg && tg.initData) {
       try {
         tg.ready();
         if (typeof tg.expand === "function") tg.expand();
-        el["estado-bienvenida"].textContent = "Conectando tu sesión de Telegram…";
-        await autenticarOAuth({ telegram_init_data: tg.initData });
+        mostrarEstadoSuave(el["estado-bienvenida"], "Conectando tu sesión de Telegram…");
+        await Promise.all([
+          promesaSalud,
+          autenticarOAuth({ telegram_init_data: tg.initData })
+        ]);
+        mostrarEstadoSuave(el["estado-bienvenida"], "");
         if (estado.guiaCompartidaUrl && obtenerGuiaPorId(estado.guiaCompartidaUrl)) {
           await iniciarGuia(estado.guiaCompartidaUrl);
         } else {
@@ -2110,35 +2326,36 @@
         }
         return;
       } catch (_) {
-        el["estado-bienvenida"].textContent = "";
+        mostrarEstadoSuave(el["estado-bienvenida"], "");
       }
     }
 
     const tokenGuardado = leerStorage(CLAVE_TOKEN);
     if (tokenGuardado) {
       estado.token = tokenGuardado;
-      try {
-        await cargarGuias();
-        await cargarProgreso();
-        if (estado.usuario) {
-          el["vista-bienvenida"].hidden = true;
-          el["vista-estudio"].hidden = false;
-          if (estado.guiaCompartidaUrl && obtenerGuiaPorId(estado.guiaCompartidaUrl)) {
-            await iniciarGuia(estado.guiaCompartidaUrl);
-          } else {
-            mostrarVista("chat");
-          }
-          return;
+      await Promise.all([
+        promesaSalud,
+        cargarGuias().catch(() => {}),
+        cargarProgreso()
+      ]);
+      if (estado.usuario) {
+        el["vista-bienvenida"].hidden = true;
+        el["vista-estudio"].hidden = false;
+        if (estado.guiaCompartidaUrl && obtenerGuiaPorId(estado.guiaCompartidaUrl)) {
+          await iniciarGuia(estado.guiaCompartidaUrl);
+        } else {
+          mostrarVista("chat");
         }
-      } catch (_) {
-        estado.token = "";
-        guardarStorage(CLAVE_TOKEN, null);
+        return;
       }
+      estado.token = "";
+      guardarStorage(CLAVE_TOKEN, null);
     }
 
-    try {
-      await cargarGuias();
-    } catch (_) {}
+    await Promise.all([
+      promesaSalud,
+      cargarGuias().catch(() => {})
+    ]);
   }
 
   document.addEventListener("DOMContentLoaded", iniciar);

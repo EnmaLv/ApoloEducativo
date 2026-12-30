@@ -33,6 +33,7 @@ from .seguridad import (
 from .voz.texto import interpretar_confirmacion, para_hablar
 
 MAX_PALABRAS_MENSAJE = 45
+MAX_PALABRAS_MODO_LIBRE = 35
 
 BOTONES_PASO_ESTANDAR: list[dict[str, str]] = [
     {"id": "confirmar_paso", "texto": "Ya hice este paso", "icono": "✅"},
@@ -56,9 +57,9 @@ BOTONES_GUIA_COMPLETADA: list[dict[str, str]] = [
 ]
 
 BOTONES_CHAT_LIBRE: list[dict[str, str]] = [
-    {"id": "pedir_pista", "texto": "Dame otra pista", "icono": "💡"},
-    {"id": "ejemplo_visual", "texto": "Ver ejemplo visual", "icono": "🎨"},
-    {"id": "confirmar_paso", "texto": "Ya lo intenté", "icono": "✅"},
+    {"id": "guia_lenguaje", "texto": "Retos de lenguaje", "icono": "📚"},
+    {"id": "guia_comprension", "texto": "Cuento corto", "icono": "📖"},
+    {"id": "ejemplo_visual", "texto": "Ver un ejemplo", "icono": "🎨"},
     {"id": "ver_estrellas", "texto": "Mis estrellas", "icono": "🌟"},
 ]
 
@@ -160,8 +161,76 @@ _PATRON_RESPUESTA_RESUELTA_MODELO = re.compile(
 )
 
 
+_PATRON_SALUDO_O_RELLENO = re.compile(
+    r"^(hola+|hola\s+apolo|buenas|buenos\s+dias|buenas\s+tardes|buenas\s+noches|"
+    r"hey+|ey+|oye|que\s+tal|como\s+estas|quien\s+eres|como\s+te\s+llamas|"
+    r"quiero\s+empezar|empecemos|vamos\s+a\s+empezar|iniciar|comenzar|"
+    r"quiero\s+repetirlo|repetir|otra\s+vez|jaja+|jeje+|lol|xd|mmm+|emm+|eh+|uh+)$",
+    re.I,
+)
+
+# Evaluación determinista de respuestas claramente equivocadas en guías cerradas:
+# (guia_id, paso): (palabras_clave_correctas, distractores_evidentes)
+_EVALUACION_PASOS_GUIA: dict[tuple[str, int], tuple[tuple[str, ...], tuple[str, ...]]] = {
+    ("lenguaje-visual-1", 1): (("lapiz", "escribir"), ("perro", "gato", "conejo")),
+    ("lenguaje-visual-1", 2): (("4", "cuatro"), ("3", "tres", "2", "dos", "1", "uno", "5", "cinco")),
+    ("lenguaje-visual-1", 4): (("caracol", "farol", "col"), ("nube", "arbol")),
+    ("comprension-cuento-1", 1): (
+        ("nervioso", "nerviosa", "enredaron", "ansioso", "asustado"),
+        ("dormido", "volando"),
+    ),
+    ("comprension-cuento-1", 2): (("respirar", "aire", "contando", "tres"), ("correr", "apagar")),
+    ("comprension-cuento-1", 3): (
+        ("respire", "listo", "ya", "hecho", "hice", "calma"),
+        ("repetirlo", "repetir", "otra vez"),
+    ),
+    ("glosario-ciencias-1", 1): (
+        ("gira", "alrededor", "esfera", "orbita", "planeta", "mundo", "vivimos"),
+        ("es una estrella", "es una nube", "una estrella", "una nube"),
+    ),
+    ("glosario-ciencias-1", 2): (("vapor", "nube", "gas", "sube"), ("piedra", "piedras", "hielo")),
+    ("glosario-ciencias-1", 3): (("lluvia", "agua", "gotas", "nieve", "granizo"), ("arena", "hoja", "hojas")),
+}
+
+
+def _es_saludo_o_relleno(texto: str) -> bool:
+    limpio = re.sub(r"[¿?¡!.,;:…]+", " ", _normalizar(texto))
+    limpio = re.sub(r"\s+", " ", limpio).strip()
+    if not limpio:
+        return True
+    return bool(_PATRON_SALUDO_O_RELLENO.fullmatch(limpio))
+
+
+def _es_respuesta_equivocada_guia(
+    texto: str,
+    guia: dict[str, Any] | None,
+    paso_actual: int,
+) -> bool:
+    """Detecta respuestas claramente equivocadas en pasos cerrados para guiar sin regalar el paso."""
+    if not isinstance(guia, dict):
+        return False
+    gid = str(guia.get("id") or "").strip()
+    regla = _EVALUACION_PASOS_GUIA.get((gid, int(paso_actual)))
+    if regla is None:
+        return False
+    correctas, distractores = regla
+    norm = re.sub(r"[¿?¡!.,;:…]+", " ", _normalizar(texto))
+    norm = re.sub(r"\s+", " ", norm).strip()
+    if not norm:
+        return False
+    # Si menciona algún elemento correcto, nunca se marca como equivocada
+    for ok in correctas:
+        if re.search(rf"\b{re.escape(ok)}\b", norm):
+            return False
+    for dist in distractores:
+        if re.search(rf"\b{re.escape(dist)}\b", norm):
+            return True
+    return False
+
+
 def _pide_ayuda_o_pista(texto: str) -> bool:
-    return bool(_PATRON_PIDE_AYUDA.search(_normalizar(texto)))
+    norm = _normalizar(texto)
+    return bool(_PATRON_PIDE_AYUDA.search(norm)) or "necesito una pista" in norm
 
 
 def _pide_resolver_tarea(texto: str) -> bool:
@@ -174,7 +243,7 @@ def _modelo_resolvio_tarea(texto: str) -> bool:
 
 def _es_confirmacion_o_intento(texto: str) -> bool:
     norm = _normalizar(texto)
-    if not norm:
+    if not norm or _es_saludo_o_relleno(norm):
         return False
     if interpretar_confirmacion(norm) is True:
         return True
@@ -252,11 +321,11 @@ def _construir_instruccion_sistema(
     bloque_guia = ""
     if modo_libre:
         bloque_guia = (
-            "\n## Modo Chat Libre Educativo\n"
-            "- Estás en conversación libre escolar (matemáticas, ciencias, lenguaje, historia, lectura, creatividad u organización).\n"
-            "- Responde con fluidez, cercanía y naturalidad como un tutor socrático amigable (sin rigidez de guía fija).\n"
-            "- Mantén una sola idea breve (<= 40 palabras) y termina con una preguntita amable para que el estudiante piense.\n"
-            "- NUNCA resuelvas la tarea ni des el resultado final listo para copiar.\n"
+            "\n## Modo Chat Libre Educativo (Ágil y Directo)\n"
+            "- Responde natural, cálido y directo en MÁXIMO 35 palabras, sin rodeos largos.\n"
+            "- Si el niño solo saluda, salúdalo con alegría y pregúntale qué tema escolar quiere explorar.\n"
+            "- Si pregunta sobre una tarea, guía con 1 pista socrática breve sin dar el resultado final.\n"
+            "- NO sugieras botones como 'Ya hice este paso' ni 'Dame otra pista' en saludos o charla libre.\n"
         )
     elif isinstance(guia, dict) and guia:
         titulo = str(guia.get("titulo") or guia.get("nombre") or "").strip()
@@ -291,16 +360,37 @@ def _construir_instruccion_sistema(
 
     nota_evento = {
         "pista_extra": "El estudiante pidió ayuda o una pista extra: quédate en el MISMO paso con una explicación más fácil y visual.",
+        "revisar_intento": (
+            "El estudiante intentó responder, pero su respuesta todavía no coincide con la consigna del paso actual. "
+            "Valida su esfuerzo con cariño, nunca lo regañes, quédate en el MISMO paso y dale una pista corta para que vuelva a intentarlo sin regalar la respuesta."
+        ),
         "refuerzo_positivo": "El estudiante acaba de intentar o confirmar un paso: felicita brevemente su esfuerzo y presenta SOLO el siguiente micro-paso.",
         "paso_guiado": "Presenta SOLO una idea clara y concreta para este paso y termina invitando al niño a intentarlo.",
     }.get(categoria_evento, "Presenta una sola idea breve y espera confirmación.")
 
     accion_info = f"Acción de botón pulsada: {accion_boton}." if accion_boton else "Sin botón especial."
     linea_paso = (
-        "- Modalidad: Chat libre educativo paso a paso"
+        "- Modalidad: Chat libre educativo directo"
         if modo_libre
         else f"- Paso actual: {paso_actual} de {total_pasos}"
     )
+
+    if modo_libre:
+        ejemplo_botones = (
+            '    {"id": "guia_lenguaje", "texto": "Retos de lenguaje", "icono": "📚"},\n'
+            '    {"id": "guia_comprension", "texto": "Cuento corto", "icono": "📖"},\n'
+            '    {"id": "ejemplo_visual", "texto": "Ver un ejemplo", "icono": "🎨"},\n'
+            '    {"id": "ver_estrellas", "texto": "Mis estrellas", "icono": "🌟"}\n'
+        )
+        limite_palabras_prompt = "Máximo 35 palabras, directo, cálido y sin rodeos, sin resolver la tarea ni dar el resultado final."
+    else:
+        ejemplo_botones = (
+            '    {"id": "confirmar_paso", "texto": "Ya hice este paso", "icono": "✅"},\n'
+            '    {"id": "pedir_pista", "texto": "Dame otra pista", "icono": "💡"},\n'
+            '    {"id": "ejemplo_visual", "texto": "Ver ejemplo visual", "icono": "🎨"},\n'
+            '    {"id": "ver_estrellas", "texto": "Mis estrellas", "icono": "🌟"}\n'
+        )
+        limite_palabras_prompt = "Máximo 40 palabras, 1 sola idea clara y cálida, sin resolver la tarea ni dar el resultado final, termina invitando a pensar o intentar."
 
     return (
         f"{personalidad}\n\n"
@@ -313,13 +403,10 @@ def _construir_instruccion_sistema(
         f"## Formato de salida OBLIGATORIO (JSON estricto)\n"
         f"Responde ÚNICAMENTE con un objeto JSON válido con estas claves exactas:\n"
         f'{{\n'
-        f'  "mensaje_corto": "Máximo 40 palabras, 1 sola idea clara y cálida, sin resolver la tarea ni dar el resultado final, termina invitando a pensar o intentar.",\n'
-        f'  "reto_visual": "Apoyo visual breve con emojis o bloques claros (máx 18 palabras) sin dar la solución final.",\n'
+        f'  "mensaje_corto": "{limite_palabras_prompt}",\n'
+        f'  "reto_visual": "Apoyo visual breve con emojis o bloques claros (máx 15 palabras) sin dar la solución final.",\n'
         f'  "botones_sugeridos": [\n'
-        f'    {{"id": "confirmar_paso", "texto": "Ya hice este paso", "icono": "✅"}},\n'
-        f'    {{"id": "pedir_pista", "texto": "Dame otra pista", "icono": "💡"}},\n'
-        f'    {{"id": "ejemplo_visual", "texto": "Ver ejemplo visual", "icono": "🎨"}},\n'
-        f'    {{"id": "ver_estrellas", "texto": "Mis estrellas", "icono": "🌟"}}\n'
+        f'{ejemplo_botones}'
         f'  ]\n'
         f'}}\n'
     )
@@ -380,6 +467,23 @@ def _respaldo_pedagogico_local(
         return {
             "mensaje_corto": "Mira este ejemplo sencillo: primero separa un solo dato importante y pregúntate qué significa. ¿Qué ves primero tú?",
             "reto_visual": "🧩 Ejemplo: [1 dato clave] ➜ 🔎 Observar ➜ 💡 Tu idea",
+            "botones_sugeridos": botones_base,
+        }
+
+    if categoria_evento == "revisar_intento":
+        pista_guia = ""
+        if isinstance(guia, dict):
+            pasos = guia.get("pasos") or []
+            if isinstance(pasos, list) and 1 <= paso_actual <= len(pasos) and isinstance(pasos[paso_actual - 1], dict):
+                pista_guia = str(pasos[paso_actual - 1].get("pista") or "").strip()
+        msg_revisar = (
+            f"¡Buen intento! Probemos otra vez con calma. Pista: {pista_guia}"
+            if pista_guia
+            else "¡Buen intento! Miremos la pregunta con calma una vez más. ¿Qué otra opción podría encajar?"
+        )
+        return {
+            "mensaje_corto": _recortar_palabras(msg_revisar),
+            "reto_visual": "💡 ¡Casi! Revisa la pista y prueba otra idea ✨",
             "botones_sugeridos": botones_base,
         }
 
@@ -574,6 +678,26 @@ class TutorPedagogico:
             paso_actual = paso_previo
             esperando_confirmacion = True
             categoria_evento = "pista_extra"
+        elif (
+            accion is None
+            and not modo_libre
+            and esperando_previo
+            and _es_saludo_o_relleno(mensaje_limpio)
+        ):
+            # Un saludo o relleno nunca regala el paso ni la estrella
+            paso_actual = paso_previo
+            esperando_confirmacion = True
+            categoria_evento = "paso_guiado"
+        elif (
+            accion is None
+            and not modo_libre
+            and esperando_previo
+            and _es_respuesta_equivocada_guia(mensaje_limpio, guia, paso_previo)
+        ):
+            # Respuesta equivocada evidente: validar con cariño y dar pista sin saltar paso
+            paso_actual = paso_previo
+            esperando_confirmacion = True
+            categoria_evento = "revisar_intento"
         elif accion == "confirmar_paso" or (
             esperando_previo and _es_confirmacion_o_intento(mensaje_limpio)
         ):
@@ -702,7 +826,8 @@ class TutorPedagogico:
             logro_sanitizado = ""
             categoria_evento = "paso_guiado"
 
-        mensaje_final = _recortar_palabras(mensaje_sanitizado, MAX_PALABRAS_MENSAJE)
+        max_palabras_turno = MAX_PALABRAS_MODO_LIBRE if modo_libre else MAX_PALABRAS_MENSAJE
+        mensaje_final = _recortar_palabras(mensaje_sanitizado, max_palabras_turno)
         reto_final = visual_sanitizado or (
             "💬 Conversación paso a paso ➜ ¡Una idea a la vez!"
             if modo_libre
@@ -712,6 +837,14 @@ class TutorPedagogico:
             botones_respaldo = BOTONES_GUIA_COMPLETADA
         elif modo_libre:
             botones_respaldo = BOTONES_CHAT_LIBRE
+            if isinstance(botones_brutos, list):
+                botones_brutos = [
+                    b
+                    for b in botones_brutos
+                    if isinstance(b, dict)
+                    and str(b.get("id") or "").strip().lower()
+                    not in ("confirmar_paso", "pedir_pista")
+                ]
         else:
             botones_respaldo = BOTONES_PASO_ESTANDAR
         botones_finales = _normalizar_botones(botones_brutos, botones_respaldo)

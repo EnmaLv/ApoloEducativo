@@ -36,8 +36,9 @@ VOZ_VOCABULARIO = os.getenv(
     "VOZ_VOCABULARIO",
     f"{NOMBRE}, matemáticas, lectura, ciencias, historia, pasos, pista, ayuda.",
 )
-VOZ_NOMBRE = os.getenv("VOZ_NOMBRE", "es-EC-LuisNeural").strip() or "es-EC-LuisNeural"
-VOZ_VELOCIDAD = os.getenv("VOZ_VELOCIDAD", "+8%").strip() or "+8%"
+APOLO_EDU_VOZ = os.getenv("APOLO_EDU_VOZ", "es-PE-CamilaNeural").strip() or "es-PE-CamilaNeural"
+VOZ_NOMBRE = APOLO_EDU_VOZ
+VOZ_VELOCIDAD = os.getenv("APOLO_EDU_VOZ_VELOCIDAD", "+22%").strip() or "+22%"
 VOZ_STT_MODELO = os.getenv("VOZ_STT_MODELO", "whisper-large-v3-turbo").strip() or "whisper-large-v3-turbo"
 
 # Límites del tutor en entorno serverless

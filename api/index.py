@@ -14,11 +14,13 @@ webhook del bot/Mini-App de Telegram:
 from __future__ import annotations
 
 import base64
+from collections import OrderedDict
 import os
 import re
 from typing import Any
 
 from fastapi import Body, Depends, FastAPI, HTTPException, Query, Request, Response
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -93,7 +95,7 @@ class SolicitudChat(BaseModel):
 
 
 class SolicitudTTS(BaseModel):
-    """Solicitud de síntesis de voz neuronal humana (es-VE-PaolaNeural)."""
+    """Solicitud de síntesis de voz neuronal humana (es-PE-CamilaNeural)."""
 
     texto: str = Field(min_length=1, max_length=500)
     ritmo: str = Field(default="normal", max_length=16)
@@ -103,9 +105,9 @@ class SolicitudTTS(BaseModel):
 class SolicitudCrearGuia(BaseModel):
     """Datos para crear una guía educativa compartible en redes."""
 
-    titulo: str = Field(min_length=3, max_length=120)
+    titulo: str = Field(min_length=2, max_length=120)
     ambito: str = Field(min_length=2, max_length=40)
-    descripcion_corta: str = Field(min_length=5, max_length=220)
+    descripcion_corta: str = Field(min_length=2, max_length=220)
     icono: str | None = Field(default=None, max_length=16)
     nivel_neuro: str | None = Field(default=None, max_length=120)
     pasos: list[Any] = Field(min_length=1, max_length=10)
@@ -152,6 +154,65 @@ def _crear_app() -> FastAPI:
 
 
 app = _crear_app()
+
+
+_ETIQUETAS_CAMPOS_VALIDACION: dict[str, str] = {
+    "titulo": "el título",
+    "descripcion_corta": "la descripción corta",
+    "ambito": "el ámbito",
+    "pasos": "los pasos",
+    "texto": "el texto",
+    "mensaje": "el mensaje",
+    "nombre": "el nombre",
+    "guia_id": "el identificador de la guía",
+    "consigna": "la consigna del paso",
+}
+
+
+def _formatear_error_validacion_espanol(errores: list[dict[str, Any]]) -> str:
+    """Convierte errores Pydantic/FastAPI en un mensaje claro en español."""
+    if not errores:
+        return "Algunos datos enviados no son válidos. Revisa el formulario e intenta de nuevo."
+    mensajes: list[str] = []
+    for err in errores[:3]:
+        loc = err.get("loc") or ()
+        partes_loc = [str(p) for p in loc if str(p) not in ("body", "query", "path")]
+        campo_clave = partes_loc[-1] if partes_loc else ""
+        etiqueta = _ETIQUETAS_CAMPOS_VALIDACION.get(campo_clave, campo_clave or "los datos enviados")
+        tipo = str(err.get("type") or "")
+        ctx = err.get("ctx") or {}
+        if tipo == "missing":
+            mensajes.append(f"Falta completar {etiqueta}.")
+        elif tipo == "string_too_short":
+            minimo = ctx.get("min_length", 2)
+            mensajes.append(f"{etiqueta.capitalize()} debe tener al menos {minimo} caracteres.")
+        elif tipo == "string_too_long":
+            maximo = ctx.get("max_length", 120)
+            mensajes.append(f"{etiqueta.capitalize()} supera el máximo de {maximo} caracteres.")
+        elif tipo == "too_short":
+            minimo = ctx.get("min_length", 1)
+            if campo_clave == "pasos":
+                mensajes.append("La guía debe incluir entre 3 y 5 micro-pasos cortos.")
+            else:
+                mensajes.append(f"{etiqueta.capitalize()} necesita al menos {minimo} elemento(s).")
+        elif tipo == "too_long":
+            maximo = ctx.get("max_length", 5)
+            mensajes.append(f"{etiqueta.capitalize()} admite como máximo {maximo} elemento(s).")
+        elif tipo == "json_invalid":
+            mensajes.append("El formato de los datos enviados no es un JSON válido.")
+        else:
+            mensajes.append(f"Revisa {etiqueta}: el valor ingresado no es válido.")
+    return " ".join(mensajes)
+
+
+@app.exception_handler(RequestValidationError)
+async def _manejar_error_validacion(_request: Request, exc: RequestValidationError) -> JSONResponse:
+    """Devuelve siempre un `detail` string limpio en español en errores HTTP 422."""
+    errores = [dict(e) for e in exc.errors()]
+    return JSONResponse(
+        status_code=422,
+        content={"detail": _formatear_error_validacion_espanol(errores)},
+    )
 
 
 @app.exception_handler(ErrorLimiteTasa)
@@ -315,12 +376,13 @@ def _procesar_turno_chat(
     memoria = _obtener_memoria_activa()
     tutor = _obtener_tutor_activo()
 
-    estado = memoria.obtener_estado_usuario(usuario.uid)
+    estado, historial = memoria.obtener_sesion_completa(usuario.uid, limite_historial=12)
+    cambios_previos: dict[str, Any] = {}
     if usuario.nombre and not estado.get("nombre"):
-        estado = memoria.guardar_estado_usuario(
-            usuario.uid,
-            {"nombre": usuario.nombre, "rol": usuario.rol},
-        )
+        estado["nombre"] = usuario.nombre
+        estado["rol"] = usuario.rol
+        cambios_previos["nombre"] = usuario.nombre
+        cambios_previos["rol"] = usuario.rol
 
     accion_norm = (accion_boton or "").strip().lower() or None
     guia_id_solicitada = (guia_id or "").strip() or None
@@ -343,16 +405,15 @@ def _procesar_turno_chat(
             guia = obtener_guia(guia_id_solicitada, memoria=memoria)
             if guia is not None:
                 total_guia = max(3, min(5, len(guia.get("pasos") or []) or 3))
-                estado = memoria.guardar_estado_usuario(
-                    usuario.uid,
-                    {
-                        "guia_activa": guia["id"],
-                        "paso_actual": 1,
-                        "total_pasos": total_guia,
-                        "esperando_confirmacion": False,
-                        "tema_actual": guia.get("titulo", ""),
-                    },
-                )
+                cambios_guia = {
+                    "guia_activa": guia["id"],
+                    "paso_actual": 1,
+                    "total_pasos": total_guia,
+                    "esperando_confirmacion": False,
+                    "tema_actual": guia.get("titulo", ""),
+                }
+                estado.update(cambios_guia)
+                cambios_previos.update(cambios_guia)
                 guia_id_efectiva = guia["id"]
         elif guia_id_efectiva:
             guia = obtener_guia(str(guia_id_efectiva), memoria=memoria)
@@ -366,8 +427,10 @@ def _procesar_turno_chat(
                 "Has enviado muchos mensajes seguidos. Espera un momento y seguimos paso a paso.",
                 retry_after_seg=retry_after,
             )
+        if cambios_previos:
+            estado = memoria.guardar_estado_usuario(usuario.uid, cambios_previos)
         respuesta_estrellas = _respuesta_estrellas_api(estado, guia_id_efectiva)
-        progreso = memoria.obtener_estado_usuario(usuario.uid)
+        progreso = dict(estado)
         progreso["nueva_medalla"] = None
         return {
             "respuesta": respuesta_estrellas.a_dict(),
@@ -378,18 +441,19 @@ def _procesar_turno_chat(
     # Botón de reinicio de guía conservando estrellas
     if accion_norm == "reiniciar_guia":
         estado = memoria.limpiar_conversacion(usuario.uid, conservar_estrellas=True)
+        historial = []
+        cambios_previos = {}
         if guia is not None:
             total_guia = max(3, min(5, len(guia.get("pasos") or []) or 3))
-            estado = memoria.guardar_estado_usuario(
-                usuario.uid,
-                {
-                    "guia_activa": guia["id"],
-                    "paso_actual": 1,
-                    "total_pasos": total_guia,
-                    "esperando_confirmacion": False,
-                    "tema_actual": guia.get("titulo", ""),
-                },
-            )
+            cambios_guia = {
+                "guia_activa": guia["id"],
+                "paso_actual": 1,
+                "total_pasos": total_guia,
+                "esperando_confirmacion": False,
+                "tema_actual": guia.get("titulo", ""),
+            }
+            estado.update(cambios_guia)
+            cambios_previos.update(cambios_guia)
 
     texto_mensaje = (mensaje or "").strip()
     if not texto_mensaje and accion_norm:
@@ -405,8 +469,6 @@ def _procesar_turno_chat(
     elif guia_id_efectiva and not estado_para_tutor.get("guia_id"):
         estado_para_tutor["guia_id"] = guia_id_efectiva
 
-    historial = memoria.obtener_historial(usuario.uid, limite=12)
-
     respuesta = tutor.responder(
         uid=usuario.uid,
         mensaje=texto_mensaje,
@@ -419,18 +481,11 @@ def _procesar_turno_chat(
     )
 
     nueva_medalla: str | None = None
-    if respuesta.gana_estrella:
-        res_estrella = memoria.sumar_estrella(usuario.uid, 1, motivo=respuesta.mensaje_logro)
-        respuesta.estrellas_totales = int(res_estrella.get("estrellas", respuesta.estrellas_totales))
-        medalla = res_estrella.get("nueva_medalla")
-        if isinstance(medalla, str) and medalla.strip():
-            nueva_medalla = medalla.strip()
-
-    # Persistir estado e historial (jamás guardar payloads bloqueados de extracción en el historial)
+    # Persistir estado, estrellas e historial en una sola operación (jamás guardar payloads bloqueados)
     if not respuesta.bloqueado_seguridad:
-        memoria.guardar_estado_usuario(
+        progreso_actualizado, medalla = memoria.registrar_turno_completo(
             usuario.uid,
-            {
+            cambios_estado={
                 "nombre": usuario.nombre or estado.get("nombre") or "Explorador",
                 "rol": usuario.rol,
                 "guia_activa": estado.get("guia_activa") if es_modo_libre else respuesta.guia_id,
@@ -443,23 +498,34 @@ def _procesar_turno_chat(
                     else ((guia or {}).get("titulo") or estado.get("tema_actual") or "")
                 ),
             },
+            sumar_estrellas=1 if respuesta.gana_estrella else 0,
+            mensajes_nuevos=[
+                {
+                    "rol": "usuario",
+                    "texto": texto_mensaje,
+                    "via": via,
+                    "meta": {"paso": respuesta.paso_actual},
+                },
+                {
+                    "rol": "asistente",
+                    "texto": respuesta.mensaje_corto,
+                    "via": via,
+                    "meta": {"paso": respuesta.paso_actual},
+                },
+            ],
         )
-        memoria.agregar_mensaje(
-            usuario.uid,
-            "usuario",
-            texto_mensaje,
-            via=via,
-            meta={"paso": respuesta.paso_actual},
-        )
-        memoria.agregar_mensaje(
-            usuario.uid,
-            "asistente",
-            respuesta.mensaje_corto,
-            via=via,
-            meta={"paso": respuesta.paso_actual},
-        )
+        if respuesta.gana_estrella:
+            respuesta.estrellas_totales = int(
+                progreso_actualizado.get("estrellas", respuesta.estrellas_totales)
+            )
+            if isinstance(medalla, str) and medalla.strip():
+                nueva_medalla = medalla.strip()
+    else:
+        if cambios_previos:
+            progreso_actualizado = memoria.guardar_estado_usuario(usuario.uid, cambios_previos)
+        else:
+            progreso_actualizado = dict(estado)
 
-    progreso_actualizado = memoria.obtener_estado_usuario(usuario.uid)
     progreso_actualizado["nueva_medalla"] = nueva_medalla
 
     return {
@@ -635,8 +701,7 @@ def obtener_progreso(
 ) -> dict[str, Any]:
     """Devuelve el perfil autenticado, sus estrellas/medallas e historial reciente."""
     memoria = _obtener_memoria_activa()
-    progreso = memoria.obtener_estado_usuario(usuario.uid)
-    historial = memoria.obtener_historial(usuario.uid, limite=20)
+    progreso, historial = memoria.obtener_sesion_completa(usuario.uid, limite_historial=20)
     return {
         "usuario": usuario.a_dict(),
         "progreso": progreso,
@@ -695,24 +760,40 @@ def chat_tutor(
     )
 
 
+_TTS_CACHE_MAX = 64
+_tts_cache: OrderedDict[tuple[str, str, str], bytes] = OrderedDict()
+
+
 async def _sintetizar_tts_mp3(
     texto: str,
     ritmo: str = "normal",
     voz: str | None = None,
 ) -> bytes:
-    """Sintetiza audio MP3 en memoria con la voz neuronal humana de Apolo (es-VE-PaolaNeural)."""
+    """Sintetiza audio MP3 en memoria con la voz neuronal humana de Apolo (es-PE-CamilaNeural)."""
     texto_limpio = para_hablar((texto or "")[:500]).strip()
     if not texto_limpio:
         raise HTTPException(status_code=400, detail="No hay texto válido para sintetizar en voz.")
 
     ritmo_norm = (ritmo or "normal").strip().lower()
-    rate_elegido = "-10%" if ritmo_norm == "lento" else config.VOZ_VELOCIDAD
+    rate_elegido = "+4%" if ritmo_norm == "lento" else config.VOZ_VELOCIDAD
 
     voces_candidatas: list[str] = []
-    for candidata in (voz, config.VOZ_NOMBRE, "es-VE-PaolaNeural", "es-MX-DaliaNeural"):
+    for candidata in (
+        voz,
+        config.VOZ_NOMBRE,
+        "es-PE-CamilaNeural",
+        "es-VE-PaolaNeural",
+        "es-MX-DaliaNeural",
+    ):
         limpia = str(candidata or "").strip()
         if limpia and re.fullmatch(r"[A-Za-z0-9-]{4,64}", limpia) and limpia not in voces_candidatas:
             voces_candidatas.append(limpia)
+
+    clave_cache = (texto_limpio, rate_elegido, voces_candidatas[0] if voces_candidatas else "")
+    cacheado = _tts_cache.get(clave_cache)
+    if cacheado is not None:
+        _tts_cache.move_to_end(clave_cache)
+        return cacheado
 
     ultimo_error = ""
     for voz_actual in voces_candidatas:
@@ -723,7 +804,11 @@ async def _sintetizar_tts_mp3(
                 if chunk.get("type") == "audio" and chunk.get("data"):
                     buffer.extend(chunk["data"])
             if len(buffer) > 0:
-                return bytes(buffer)
+                audio_final = bytes(buffer)
+                _tts_cache[clave_cache] = audio_final
+                if len(_tts_cache) > _TTS_CACHE_MAX:
+                    _tts_cache.popitem(last=False)
+                return audio_final
         except Exception as exc:
             ultimo_error = str(exc)[:140]
             registrar("tts_reintento_voz", voz=voz_actual, detalle=ultimo_error)
