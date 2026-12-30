@@ -27,9 +27,9 @@ def test_index_y_sw_sincronizan_version_del_shell():
 
     match_cache = re.search(r'CACHE_SHELL\s*=\s*"apolo-educativo-shell-v(\d+)"', sw)
     assert match_cache is not None, "sw.js debe declarar CACHE_SHELL = 'apolo-educativo-shell-vN'"
-    assert int(match_cache.group(1)) >= 11
-    assert 'CACHE_SHELL = "apolo-educativo-shell-v11"' in sw
-    assert version_css == "20261230v11"
+    assert int(match_cache.group(1)) >= 12
+    assert 'CACHE_SHELL = "apolo-educativo-shell-v12"' in sw
+    assert version_css == "20261230v12"
     assert f'"{url_css}"' in sw, f"ARCHIVOS_SHELL en sw.js debe incluir {url_css}"
     assert f'"{url_js}"' in sw, f"ARCHIVOS_SHELL en sw.js debe incluir {url_js}"
     assert 'id="profe-paso-pendiente"' in html

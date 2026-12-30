@@ -3237,18 +3237,18 @@ dialog::backdrop {
   }
 
   .chat-cabecera {
-    padding: 0.55rem 0.68rem;
+    justify-content: space-between;
+    padding: 0.5rem 0.85rem;
     gap: 0.35rem 0.45rem;
   }
 
   .chat-cabecera-marca {
-    flex: 1 1 auto;
-    gap: 0.45rem;
+    flex: 0 1 auto;
+    gap: 0.4rem;
   }
 
   .chat-cabecera-avatar {
-    inline-size: 1.75rem;
-    block-size: 1.75rem;
+    display: none;
   }
 
   .chat-titulo {
@@ -3428,6 +3428,10 @@ dialog::backdrop {
     flex-direction: column;
   }
 
+  .fila-traer-progreso .campo-codigo-mochila {
+    flex: 0 0 auto;
+  }
+
   .fila-traer-progreso .btn-tactil {
     inline-size: 100%;
   }
@@ -3438,7 +3442,12 @@ dialog::backdrop {
     font-size: 0.9rem;
   }
 
-  /* Chat burbujas */
+  /* Chat burbujas y compositor compacto */
+  .chat-input {
+    font-size: 0.92rem;
+    min-block-size: 2.15rem;
+    padding: 0.42rem 0;
+  }
   .chat-msg-contenido {
     max-inline-size: 90%;
   }
@@ -3535,6 +3544,10 @@ dialog::backdrop {
     align-items: stretch;
   }
 
+  .form-respuesta-guia .campo-respuesta-guia {
+    flex: 0 0 auto;
+  }
+
   /* Catálogo de guías */
   .guias-cabecera h2 {
     font-size: 1.25rem;
@@ -3620,6 +3633,10 @@ dialog::backdrop {
   .fila-copiar {
     flex-direction: column;
     align-items: stretch;
+  }
+
+  .fila-copiar .campo-texto {
+    flex: 0 0 auto;
   }
 
   .rejilla-compartir {
