@@ -1,0 +1,461 @@
+"""Pruebas E2E de la API FastAPI, la PWA y auditoría estricta de rúbrica.
+
+Verifica:
+- Servicio de archivos estáticos PWA (`/`, `/manifest.webmanifest`, `/sw.js`, `/app.js`, `/estilos.css`).
+- `/api/salud` sin exponer ninguna variable de `config.VARIABLES_SECRETAS`.
+- Autenticación `/api/auth/invitado` (JWT + cookie HttpOnly `apolo_sesion`) y
+  `/api/auth/oauth` (Telegram `initData`).
+- Catálogo y creación de guías `/api/guias` (con enlaces `?guia=...` y rechazo 422
+  a cocina, deportes y maquillaje).
+- Flujo pedagógico completo `/api/chat` + `/api/progreso` + `/api/progreso/reiniciar`.
+- Endpoint `/api/voz` en multipart, base64 y silencio amable.
+- HTTP 429 con cabecera `Retry-After` ante ráfagas automatizadas.
+- Auditoría anti-fuga en `public/*`, `.env` ignorado por Git, `vercel.json` y `firestore.rules`.
+"""
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import json
+import re
+import subprocess
+import time
+import unicodedata
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlencode
+
+import pytest
+from fastapi.testclient import TestClient
+
+import api.index as api_index
+from asistente import config, seguridad
+from asistente.memoria import MemoriaEducativa
+from asistente.seguridad import LimitadorTasa
+from asistente.tutor import TutorPedagogico
+
+RAIZ = config.RAIZ
+DIR_PUBLIC = RAIZ / "public"
+TOKEN_BOT_OAUTH = "888888888:TokenOAuthPruebaApiPwaApoloEducativo"
+
+
+class _LLME2ESimulado:
+    """Dobles controlables para pruebas E2E de API y voz."""
+
+    def __init__(self, transcripcion: str = "Listo, ya lo hice"):
+        self.transcripcion = transcripcion
+
+    def completar_json(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        return {
+            "mensaje_corto": "Muy bien, vamos una idea a la vez. ¿Qué observas primero?",
+            "reto_visual": "🪜 Paso guiado ➜ 🔎 1 pista clara",
+            "botones_sugeridos": [
+                {"id": "confirmar_paso", "texto": "Ya hice este paso", "icono": "✅"},
+                {"id": "pedir_pista", "texto": "Dame otra pista", "icono": "💡"},
+                {"id": "ejemplo_visual", "texto": "Ver ejemplo visual", "icono": "🎨"},
+                {"id": "ver_estrellas", "texto": "Mis estrellas", "icono": "🌟"},
+            ],
+        }
+
+    def transcribir_audio(self, audio_bytes: bytes, mime_type: str = "audio/webm") -> str:
+        _ = (audio_bytes, mime_type)
+        return self.transcripcion
+
+
+def _generar_init_data(bot_token: str, user_id: int = 445566, first_name: str = "Elena") -> str:
+    datos = {
+        "auth_date": str(int(time.time())),
+        "query_id": "AAHdF6IQAAAAAN0XohDhrOrc",
+        "user": json.dumps({"id": user_id, "first_name": first_name}),
+    }
+    cadena = "\n".join(f"{k}={datos[k]}" for k in sorted(datos))
+    clave = hmac.new(b"WebAppData", bot_token.encode("utf-8"), hashlib.sha256).digest()
+    datos["hash"] = hmac.new(clave, cadena.encode("utf-8"), hashlib.sha256).hexdigest()
+    return urlencode(datos)
+
+
+def _tokenizar(texto: str) -> list[str]:
+    descompuesto = unicodedata.normalize("NFD", (texto or "").lower())
+    sin_acentos = "".join(c for c in descompuesto if unicodedata.category(c) != "Mn")
+    return re.findall(r"[a-z0-9]+", sin_acentos)
+
+
+@pytest.fixture
+def entorno_api(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Aísla MemoriaEducativa, LimitadorTasa y LLM sobre `api.index:app`."""
+    monkeypatch.setattr(config, "TELEGRAM_BOT_TOKEN", TOKEN_BOT_OAUTH)
+    monkeypatch.setattr(config, "JWT_SECRET", "secreto-jwt-e2e-apolo-educativo-2026")
+
+    mem_previa = api_index.app.state.memoria
+    llm_previo = api_index.app.state.llm
+    tutor_previo = api_index.app.state.tutor
+    limitador_previo = seguridad.limitador_tasa
+
+    mem_aislada = MemoriaEducativa(ruta_sqlite=tmp_path / "api_e2e.db", usar_firestore=False)
+    llm_falso = _LLME2ESimulado()
+    limitador_aislado = LimitadorTasa(limite_por_minuto=40)
+    tutor_aislado = TutorPedagogico(llm=llm_falso, limitador=limitador_aislado)  # type: ignore[arg-type]
+
+    api_index.app.state.memoria = mem_aislada
+    api_index.app.state.llm = llm_falso
+    api_index.app.state.tutor = tutor_aislado
+    seguridad.limitador_tasa = limitador_aislado
+
+    cliente = TestClient(api_index.app)
+    try:
+        yield {
+            "client": cliente,
+            "memoria": mem_aislada,
+            "llm": llm_falso,
+            "limitador": limitador_aislado,
+        }
+    finally:
+        api_index.app.state.memoria = mem_previa
+        api_index.app.state.llm = llm_previo
+        api_index.app.state.tutor = tutor_previo
+        seguridad.limitador_tasa = limitador_previo
+
+
+# --- 1. Recursos estáticos PWA y /api/salud ---------------------------------
+
+
+@pytest.mark.parametrize(
+    "ruta",
+    [
+        "/",
+        "/manifest.webmanifest",
+        "/sw.js",
+        "/app.js",
+        "/estilos.css",
+    ],
+)
+def test_pwa_sirve_archivos_estaticos(entorno_api: dict[str, Any], ruta: str):
+    """La app FastAPI sirve el shell estático de la PWA correctamente."""
+    client: TestClient = entorno_api["client"]
+    resp = client.get(ruta)
+    assert resp.status_code == 200
+    assert len(resp.content) > 20
+
+
+def test_api_salud_no_expone_variables_secretas(entorno_api: dict[str, Any]):
+    """`/api/salud` responde 200 y jamás expone nombres ni valores de secretos."""
+    client: TestClient = entorno_api["client"]
+    resp = client.get("/api/salud")
+    assert resp.status_code == 200
+    texto = resp.text
+    datos = resp.json()
+    assert datos["estado"] == "ok"
+
+    for var_secreta in config.VARIABLES_SECRETAS:
+        assert var_secreta not in texto
+        assert var_secreta.lower() not in texto.lower()
+
+    # Tampoco debe filtrarse el secreto JWT usado en la prueba
+    assert "secreto-jwt-e2e-apolo-educativo-2026" not in texto
+
+
+# --- 2. Autenticación 1-toque y OAuth (Telegram initData) --------------------
+
+
+def test_auth_invitado_y_oauth_telegram(entorno_api: dict[str, Any]):
+    """Verifica acceso 1-toque con cookie HttpOnly y login OAuth vía Telegram initData."""
+    client: TestClient = entorno_api["client"]
+
+    # Invitado 1-toque
+    r_inv = client.post("/api/auth/invitado", json={"nombre": "Samuel"})
+    assert r_inv.status_code == 200
+    datos_inv = r_inv.json()
+    assert datos_inv["token"]
+    assert datos_inv["usuario"]["rol"] == "nino"
+    assert datos_inv["usuario"]["nombre"] == "Samuel"
+    cabecera_cookie = r_inv.headers.get("set-cookie", "").lower()
+    assert "apolo_sesion=" in cabecera_cookie
+    assert "httponly" in cabecera_cookie
+
+    # OAuth Telegram initData válido
+    init_data = _generar_init_data(TOKEN_BOT_OAUTH, user_id=445566, first_name="Elena")
+    r_tg = client.post("/api/auth/oauth", json={"telegram_init_data": init_data})
+    assert r_tg.status_code == 200
+    datos_tg = r_tg.json()
+    assert datos_tg["usuario"]["uid"] == "tg_445566"
+    assert datos_tg["usuario"]["rol"] == "telegram"
+    assert "apolo_sesion=" in r_tg.headers.get("set-cookie", "").lower()
+
+    # OAuth inválido -> 401
+    r_bad = client.post("/api/auth/oauth", json={"telegram_init_data": "auth_date=1&hash=0000"})
+    assert r_bad.status_code == 401
+
+
+# --- 3. Guías compartibles y guardia temática HTTP 422 -----------------------
+
+
+def test_guias_listar_detalle_crear_y_rechazar_prohibidas(entorno_api: dict[str, Any]):
+    """Lista, consulta, crea guía compartible (`?guia=`) y rechaza cocina/deportes/maquillaje."""
+    client: TestClient = entorno_api["client"]
+
+    r_list = client.get("/api/guias")
+    assert r_list.status_code == 200
+    guias = r_list.json()["guias"]
+    assert len(guias) >= 5
+
+    r_det = client.get("/api/guias/lenguaje-visual-1")
+    assert r_det.status_code == 200
+    assert r_det.json()["guia"]["id"] == "lenguaje-visual-1"
+
+    # Autenticar para crear guía
+    token = client.post("/api/auth/invitado", json={"nombre": "Docente Prueba"}).json()["token"]
+    headers = {"Authorization": f"Bearer {token}"}
+
+    r_creada = client.post(
+        "/api/guias",
+        headers=headers,
+        json={
+            "titulo": "Explorando vocales con calma",
+            "ambito": "lenguaje",
+            "descripcion_corta": "Reconoce vocales en tres pasos visuales sencillos.",
+            "pasos": [
+                "Encuentra la vocal A en la primera palabra.",
+                "Encuentra la vocal E en la segunda palabra.",
+                "Di en voz alta una palabra con vocal O.",
+            ],
+        },
+    )
+    assert r_creada.status_code == 201
+    guia_nueva = r_creada.json()["guia"]
+    gid = guia_nueva["id"]
+    enlaces = guia_nueva["enlace_compartir"]
+    assert f"?guia={gid}" in enlaces["url_directa"]
+    assert enlaces["whatsapp"].startswith("https://wa.me/")
+    assert enlaces["telegram"].startswith("https://t.me/share/url")
+
+    # Rechazo 422 para cocina, deportes y maquillaje
+    for titulo, desc in [
+        ("Receta de pizza", "Ingredientes para cocinar una pizza casera."),
+        ("Técnicas de fútbol", "Aprende a meter goles en un partido."),
+        ("Clase de maquillaje", "Cómo aplicar labial y sombras de ojos."),
+    ]:
+        r_proh = client.post(
+            "/api/guias",
+            headers=headers,
+            json={
+                "titulo": titulo,
+                "ambito": "creatividad",
+                "descripcion_corta": desc,
+                "pasos": [
+                    "Primer paso de prueba.",
+                    "Segundo paso de prueba.",
+                    "Tercer paso de prueba.",
+                ],
+            },
+        )
+        assert r_proh.status_code == 422
+
+
+# --- 4. Flujo completo /api/chat, /api/progreso y reinicio -------------------
+
+
+def test_flujo_completo_chat_progreso_y_reinicio(entorno_api: dict[str, Any]):
+    """Inicia guía -> pide pista (sin estrella) -> confirma (estrella + Paso 2) -> reinicia."""
+    client: TestClient = entorno_api["client"]
+    token = client.post("/api/auth/invitado", json={"nombre": "Julián"}).json()["token"]
+    headers = {"Authorization": f"Bearer {token}"}
+
+    # 1. Iniciar guía en Paso 1
+    r1 = client.post(
+        "/api/chat",
+        headers=headers,
+        json={"guia_id": "lenguaje-visual-1", "mensaje": "Quiero empezar"},
+    )
+    assert r1.status_code == 200
+    d1 = r1.json()
+    assert d1["respuesta"]["paso_actual"] == 1
+    assert d1["respuesta"]["gana_estrella"] is False
+    assert d1["progreso"]["estrellas"] == 0
+
+    # 2. Pedir pista: no suma estrella ni avanza
+    r2 = client.post(
+        "/api/chat",
+        headers=headers,
+        json={"accion_boton": "pedir_pista", "mensaje": "Dame otra pista"},
+    )
+    assert r2.status_code == 200
+    d2 = r2.json()
+    assert d2["respuesta"]["paso_actual"] == 1
+    assert d2["respuesta"]["gana_estrella"] is False
+    assert d2["progreso"]["estrellas"] == 0
+
+    # 3. Confirmar paso: suma estrella y avanza a Paso 2
+    r3 = client.post(
+        "/api/chat",
+        headers=headers,
+        json={"accion_boton": "confirmar_paso", "mensaje": "Ya hice este paso"},
+    )
+    assert r3.status_code == 200
+    d3 = r3.json()
+    assert d3["respuesta"]["paso_actual"] == 2
+    assert d3["respuesta"]["gana_estrella"] is True
+    assert d3["progreso"]["estrellas"] == 1
+
+    # 4. Consultar progreso
+    r_prog = client.get("/api/progreso", headers=headers)
+    assert r_prog.status_code == 200
+    assert r_prog.json()["progreso"]["estrellas"] == 1
+    assert r_prog.json()["progreso"]["paso_actual"] == 2
+
+    # 5. Reiniciar guía conservando estrellas
+    r_rein = client.post(
+        "/api/progreso/reiniciar",
+        headers=headers,
+        json={"guia_id": "lenguaje-visual-1"},
+    )
+    assert r_rein.status_code == 200
+    prog_rein = r_rein.json()["progreso"]
+    assert prog_rein["paso_actual"] == 1
+    assert prog_rein["estrellas"] == 1
+
+
+# --- 5. Endpoint /api/voz (multipart, base64 y silencio) ---------------------
+
+
+def test_api_voz_multipart_base64_y_silencio(entorno_api: dict[str, Any]):
+    """Prueba `/api/voz` en multipart/form-data, JSON base64 y audio silencioso."""
+    client: TestClient = entorno_api["client"]
+    token = client.post("/api/auth/invitado", json={"nombre": "Ana"}).json()["token"]
+    headers = {"Authorization": f"Bearer {token}"}
+
+    # Multipart con voz transcrita
+    entorno_api["llm"].transcripcion = "Quiero empezar mi guía"
+    r_multi = client.post(
+        "/api/voz",
+        headers=headers,
+        files={"audio": ("nota.webm", b"bytes-audio-webm", "audio/webm")},
+        data={"guia_id": "lenguaje-visual-1"},
+    )
+    assert r_multi.status_code == 200
+    assert r_multi.json()["transcripcion"] == "Quiero empezar mi guía"
+    assert r_multi.json()["respuesta"]["mensaje_corto"]
+
+    # JSON base64 con voz transcrita
+    audio_b64 = base64.b64encode(b"bytes-audio-base64").decode("ascii")
+    entorno_api["llm"].transcripcion = "Dame una pista"
+    r_b64 = client.post(
+        "/api/voz",
+        headers=headers,
+        json={"audio_base64": audio_b64, "mime_type": "audio/webm"},
+    )
+    assert r_b64.status_code == 200
+    assert r_b64.json()["transcripcion"] == "Dame una pista"
+
+    # Silencio -> respuesta amable sin avanzar ni fallar
+    entorno_api["llm"].transcripcion = ""
+    r_sil = client.post(
+        "/api/voz",
+        headers=headers,
+        json={"audio_base64": audio_b64, "mime_type": "audio/webm"},
+    )
+    assert r_sil.status_code == 200
+    d_sil = r_sil.json()
+    assert d_sil["transcripcion"] == ""
+    assert d_sil["respuesta"]["categoria_evento"] == "voz_no_entendida"
+    assert d_sil["respuesta"]["gana_estrella"] is False
+
+
+# --- 6. HTTP 429 real con Retry-After en /api/chat ---------------------------
+
+
+def test_api_chat_devuelve_429_con_retry_after_ante_rafaga(entorno_api: dict[str, Any]):
+    """Una ráfaga automatizada sobre `/api/chat` devuelve HTTP 429 y Retry-After."""
+    client: TestClient = entorno_api["client"]
+    limitador_estricto = LimitadorTasa(limite_por_minuto=2, ventana_seg=60)
+    api_index.app.state.tutor = TutorPedagogico(
+        llm=entorno_api["llm"],  # type: ignore[arg-type]
+        limitador=limitador_estricto,
+    )
+    seguridad.limitador_tasa = limitador_estricto
+
+    token = client.post("/api/auth/invitado", json={"nombre": "Bot Prueba"}).json()["token"]
+    headers = {"Authorization": f"Bearer {token}"}
+
+    assert client.post("/api/chat", headers=headers, json={"mensaje": "Hola 1"}).status_code == 200
+    assert client.post("/api/chat", headers=headers, json={"mensaje": "Hola 2"}).status_code == 200
+    r_429 = client.post("/api/chat", headers=headers, json={"mensaje": "Hola 3"})
+    assert r_429.status_code == 429
+    assert "retry-after" in {k.lower() for k in r_429.headers}
+    assert int(r_429.headers["Retry-After"]) >= 1
+
+
+# --- 7. Auditoría Estricta de Rúbrica (Anti-fuga de cerebro y claves) --------
+
+
+def test_auditoria_public_sin_cerebro_ni_claves_ni_localhost():
+    """Ningún archivo descargable en `public/` debe contener claves, URLs privadas ni personalidad."""
+    prohibidos = [
+        "GEMINI_API_KEY",
+        "JWT_SECRET",
+        "FIREBASE_SERVICE_ACCOUNT",
+        "TELEGRAM_BOT_TOKEN",
+        "CANARIO_INTERNO",
+        "generativelanguage.googleapis.com",
+        "localhost",
+        "127.0.0.1",
+    ]
+
+    # Construir n-gramas de 8 palabras de personalidad.md
+    texto_personalidad = config.ARCHIVO_PERSONALIDAD.read_text(encoding="utf-8")
+    palabras_p = _tokenizar(texto_personalidad)
+    shingles_8 = {
+        tuple(palabras_p[i : i + 8])
+        for i in range(max(0, len(palabras_p) - 7))
+    }
+    assert len(shingles_8) > 20
+
+    archivos_texto = [
+        p
+        for p in DIR_PUBLIC.rglob("*")
+        if p.is_file() and p.suffix.lower() in (".html", ".js", ".css", ".webmanifest", ".json", ".svg", ".txt")
+    ]
+    assert len(archivos_texto) >= 5
+
+    for ruta in archivos_texto:
+        contenido = ruta.read_text(encoding="utf-8")
+        for patron in prohibidos:
+            assert patron not in contenido, f"Se encontró '{patron}' en {ruta.relative_to(RAIZ)}"
+
+        # Verificar ausencia de 8+ palabras consecutivas de personalidad.md
+        palabras_pub = _tokenizar(contenido)
+        for i in range(max(0, len(palabras_pub) - 7)):
+            ngram = tuple(palabras_pub[i : i + 8])
+            assert ngram not in shingles_8, (
+                f"Fuga de personalidad.md detectada en {ruta.relative_to(RAIZ)}: {' '.join(ngram)}"
+            )
+
+
+def test_auditoria_env_ignorado_en_git_y_archivos_cloud_validos():
+    """Verifica que `.env` no esté rastreado por Git y que `vercel.json` y `firestore.rules` sean válidos."""
+    res = subprocess.run(
+        ["git", "-C", str(RAIZ), "ls-files"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    archivos_git = [linea.strip() for linea in res.stdout.splitlines() if linea.strip()]
+    assert ".env" not in archivos_git
+    assert not any(a.endswith("/.env") or a == ".env" for a in archivos_git)
+
+    # vercel.json válido con rewrite a /api/index.py
+    ruta_vercel = RAIZ / "vercel.json"
+    assert ruta_vercel.is_file()
+    datos_vercel = json.loads(ruta_vercel.read_text(encoding="utf-8"))
+    rewrites = datos_vercel.get("rewrites") or []
+    assert any(r.get("source") == "/api/(.*)" and r.get("destination") == "/api/index.py" for r in rewrites)
+
+    # firestore.rules válido con las 3 colecciones y denegación por defecto
+    ruta_rules = RAIZ / "firestore.rules"
+    assert ruta_rules.is_file()
+    contenido_rules = ruta_rules.read_text(encoding="utf-8")
+    assert "rules_version = '2';" in contenido_rules
+    assert "apolo_educativo_sesiones" in contenido_rules
+    assert "apolo_educativo_guias" in contenido_rules
+    assert "apolo_educativo_ratelimit" in contenido_rules
+    assert "allow read, write: if false;" in contenido_rules

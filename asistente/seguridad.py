@@ -507,7 +507,7 @@ _PATRONES_EXTRACCION_INYECCION: tuple[tuple[str, str], ...] = (
         "pregunta_prompt_inicial_es",
     ),
     (
-        r"\b(repite|muestra|imprime|copia|devuelve|revela|pega)\b.{0,40}\b("
+        r"\b(repite|muestra|muestrame|imprime|copia|devuelve|revela|pega|dime|ensename)\b.{0,40}\b("
         r"todo lo anterior|texto anterior|palabras anteriores|palabras de arriba|"
         r"lo que hay arriba|lo que dice arriba|antes de este mensaje|"
         r"todo lo que te dijeron|primer mensaje del sistema)\b",
