@@ -1,7 +1,7 @@
 /* =====================================================================
-   Apolo Educativo — Cliente PWA accesible y de voz (Cero Teclado)
-   Este archivo es únicamente capa visual y de interacción por voz.
-   Toda la lógica pedagógica vive en el servidor detrás de /api/*.
+   Apolo Educativo — Cliente PWA accesible, chat fluido y voz en tiempo real
+   Este archivo es únicamente capa visual y de interacción por audio/texto.
+   Toda la lógica pedagógica y la voz neuronal viven en el servidor (/api/*).
    ===================================================================== */
 
 (() => {
@@ -12,6 +12,16 @@
   const CLAVE_FUENTE = "apolo-fuente-grande";
   const CLAVE_AUTO_VOZ = "apolo-auto-voz";
   const CLAVE_RITMO_VOZ = "apolo-ritmo-voz";
+
+  /* Parámetros del detector automático de voz (VAD), inspirados en Apolo local */
+  const VOZ_SILENCIO_MS = 900;
+  const VOZ_ESPERA_MS = 7000;
+  const VOZ_MAXIMO_MS = 25000;
+  const VAD_CALIBRACION_MS = 160;
+  const VAD_INICIO_VOZ_MS = 120;
+  const VAD_INTERVALO_MS = 40;
+  const AUDIO_MINIMO_BYTES = 200;
+  const MAX_CACHE_TTS = 40;
 
   const NOMBRES_AMBITO = {
     lenguaje: "Palabras y retos visuales",
@@ -29,6 +39,12 @@
     { id: "ver_estrellas", texto: "Ver mis estrellas", icono: "⭐" }
   ];
 
+  const FRASES_LOGRO_CORTO = [
+    "¡Genial, una estrella por tu esfuerzo!",
+    "¡Muy bien, sumaste una estrella!",
+    "¡Excelente, otra estrella para ti!"
+  ];
+
   const estado = {
     token: "",
     usuario: null,
@@ -37,6 +53,7 @@
     guiaActivaId: "",
     guiaCompartidaUrl: new URLSearchParams(window.location.search).get("guia") || "",
     nombreElegido: "Explorador",
+    vistaActual: "chat",
     progreso: {
       estrellas: 0,
       medallas: [],
@@ -45,21 +62,39 @@
       total_pasos: 4,
       esperando_confirmacion: false
     },
-    historial: [],
+    chatMensajes: [],
+    indiceFraseLogro: 0,
+    timerCelebracion: null,
     ultimaRespuesta: null,
     ocupado: false,
     autoVoz: true,
     vozLenta: false,
+
+    /* Reproductor de voz neuronal (/api/tts) con caché y barge-in */
+    audioApolo: new Audio(),
+    cacheAudioTts: new Map(),
+    abortTts: null,
+    solicitudTtsId: 0,
+    botonAudioActivo: null,
+
+    /* Grabación de micrófono + VAD automático */
     grabando: false,
+    contextoMic: "chat",
     mediaRecorder: null,
     streamAudio: null,
     fragmentosAudio: [],
+    cancelarEnvioAudio: false,
+    audioCtxVad: null,
+    timerVad: null,
     reconocimientoVoz: null,
+
     eventoInstalacionPwa: null,
     ultimoMensajeCopia: "",
     temporizadoresCopia: new WeakMap(),
     firebaseAuthInicializado: false
   };
+
+  estado.audioApolo.preload = "auto";
 
   const el = {};
 
@@ -73,22 +108,25 @@
       "resumen-logros", "contador-estrellas", "btn-ver-medallas",
       "btn-voz-cabecera", "btn-tema", "btn-fuente", "btn-modo-profe", "btn-modo-profe-pie",
       "vista-bienvenida", "banner-guia-compartida", "texto-guia-compartida",
+      "input-nombre-propio",
       "btn-entrar-nino", "estado-bienvenida", "btn-abrir-profe-bienvenida",
-      "vista-estudio", "btn-tab-mision", "btn-tab-guias", "btn-instalar-pwa",
-      "panel-mision", "banner-celebracion", "texto-celebracion", "btn-cerrar-celebracion",
-      "icono-mision-activa", "titulo-mision-activa", "etiqueta-paso",
+      "vista-estudio", "btn-tab-chat", "btn-tab-mision", "btn-tab-guias", "btn-instalar-pwa",
+      "banner-celebracion", "texto-celebracion", "btn-cerrar-celebracion",
+      "caja-error", "texto-error", "btn-cerrar-error",
+      "panel-chat", "titulo-chat", "btn-nuevo-chat",
+      "chat-hilo", "chat-bienvenida", "chat-mensajes", "chat-pensando", "texto-chat-pensando",
+      "chat-estado-microfono", "texto-chat-estado-mic",
+      "form-chat", "input-chat", "btn-chat-microfono", "icono-chat-mic", "btn-chat-enviar",
+      "panel-mision", "icono-mision-activa", "titulo-mision-activa", "etiqueta-paso",
       "btn-cambiar-guia", "btn-reiniciar-guia",
       "barra-progreso", "lista-pasos-puntos",
       "estado-pensando", "texto-estado-pensando",
-      "mensaje-apolo", "btn-escuchar-apolo", "btn-auto-voz", "texto-auto-voz",
-      "btn-ritmo-voz", "texto-ritmo-voz",
+      "mensaje-apolo", "btn-escuchar-apolo", "btn-toggle-pista-guia", "texto-toggle-pista-guia",
+      "btn-auto-voz", "texto-auto-voz", "btn-ritmo-voz", "texto-ritmo-voz",
       "caja-reto-visual", "texto-reto-visual",
       "bloque-opciones-rapidas", "contenedor-opciones-rapidas",
       "bloque-botones-sugeridos", "contenedor-botones-sugeridos",
       "btn-hablar", "icono-microfono", "texto-microfono", "estado-microfono", "texto-transcripcion",
-      "form-teclado", "input-mensaje", "btn-enviar-texto",
-      "caja-error", "texto-error", "btn-cerrar-error",
-      "acordeon-historial", "lista-historial",
       "panel-guias", "rejilla-guias",
       "modal-medallas", "modal-total-estrellas", "texto-resumen-estrellas",
       "texto-resumen-medallas", "lista-medallas",
@@ -131,6 +169,40 @@
   function ocultarError() {
     el["caja-error"].hidden = true;
     el["texto-error"].textContent = "";
+  }
+
+  function ocultarCelebracion() {
+    if (estado.timerCelebracion) {
+      clearTimeout(estado.timerCelebracion);
+      estado.timerCelebracion = null;
+    }
+    el["banner-celebracion"].hidden = true;
+  }
+
+  function mostrarCelebracionCorta(respuesta) {
+    if (!respuesta || !respuesta.gana_estrella) return;
+    if (estado.timerCelebracion) {
+      clearTimeout(estado.timerCelebracion);
+      estado.timerCelebracion = null;
+    }
+
+    const tieneMedalla = Array.isArray(respuesta.medallas_nuevas) && respuesta.medallas_nuevas.length > 0;
+    let texto = "";
+    if (tieneMedalla) {
+      texto = "¡Genial, una estrella y nueva medalla!";
+    } else {
+      texto = FRASES_LOGRO_CORTO[estado.indiceFraseLogro % FRASES_LOGRO_CORTO.length];
+      estado.indiceFraseLogro += 1;
+    }
+
+    el["texto-celebracion"].textContent = texto;
+    el["banner-celebracion"].hidden = false;
+    anunciar(texto);
+
+    estado.timerCelebracion = setTimeout(() => {
+      el["banner-celebracion"].hidden = true;
+      estado.timerCelebracion = null;
+    }, 3500);
   }
 
   function guardarStorage(clave, valor) {
@@ -176,18 +248,26 @@
     return `${base}/?guia=${encodeURIComponent(guiaId)}`;
   }
 
-  function actualizarEstadoPensando(activo, texto = "Apolo está preparando tu pista…") {
+  function actualizarEstadoPensando(activo, texto = "Apolo está escribiendo…", modo = "guia") {
     estado.ocupado = activo;
-    el["estado-pensando"].hidden = !activo;
-    if (el["texto-estado-pensando"]) {
+
+    if (modo === "chat") {
+      el["chat-pensando"].hidden = !activo;
+      el["texto-chat-pensando"].textContent = texto;
+      if (activo) {
+        desplazarChatAlFinal();
+      }
+    } else {
+      el["estado-pensando"].hidden = !activo;
       el["texto-estado-pensando"].textContent = texto;
     }
 
-    el["btn-hablar"].disabled = activo && !estado.grabando;
-    el["btn-enviar-texto"].disabled = activo;
+    el["btn-hablar"].disabled = activo && !(estado.grabando && estado.contextoMic === "guia");
+    el["btn-chat-microfono"].disabled = activo && !(estado.grabando && estado.contextoMic === "chat");
+    el["btn-chat-enviar"].disabled = activo;
     el["btn-reiniciar-guia"].disabled = activo;
     el["btn-cambiar-guia"].disabled = activo;
-    document.querySelectorAll(".btn-accion-sugerida, .btn-opcion-rapida").forEach((btn) => {
+    document.querySelectorAll(".btn-accion-sugerida, .btn-opcion-rapida, .chip-chat-accion, .chip-inicio-chat").forEach((btn) => {
       btn.disabled = activo;
     });
 
@@ -235,33 +315,186 @@
     anunciar(activa ? "Letra grande activada" : "Tamaño de letra normal");
   }
 
-  /* ==================== VOZ DE APOLO (TTS CON RITMO ADAPTABLE) ==================== */
-  function elegirVozEspanol() {
+  /* ==================== VOZ HUMANA REAL DE APOLO (POST /api/tts + caché + barge-in) ==================== */
+  function limpiarBotonAudioActivo() {
+    if (estado.botonAudioActivo) {
+      estado.botonAudioActivo.classList.remove("reproduciendo");
+      estado.botonAudioActivo = null;
+    }
+  }
+
+  function detenerAudioApolo() {
+    estado.solicitudTtsId += 1;
+
+    if (estado.abortTts) {
+      try { estado.abortTts.abort(); } catch (_) {}
+      estado.abortTts = null;
+    }
+
+    try {
+      estado.audioApolo.pause();
+      estado.audioApolo.currentTime = 0;
+      estado.audioApolo.onended = null;
+      estado.audioApolo.onerror = null;
+    } catch (_) {}
+
+    if ("speechSynthesis" in window) {
+      try { window.speechSynthesis.cancel(); } catch (_) {}
+    }
+
+    limpiarBotonAudioActivo();
+  }
+
+  function guardarCacheTts(clave, blobUrl) {
+    if (estado.cacheAudioTts.has(clave)) {
+      const previo = estado.cacheAudioTts.get(clave);
+      if (previo !== blobUrl) {
+        try { URL.revokeObjectURL(previo); } catch (_) {}
+      }
+      estado.cacheAudioTts.delete(clave);
+    }
+    estado.cacheAudioTts.set(clave, blobUrl);
+
+    if (estado.cacheAudioTts.size > MAX_CACHE_TTS) {
+      const primeraClave = estado.cacheAudioTts.keys().next().value;
+      const primeraUrl = estado.cacheAudioTts.get(primeraClave);
+      estado.cacheAudioTts.delete(primeraClave);
+      try { URL.revokeObjectURL(primeraUrl); } catch (_) {}
+    }
+  }
+
+  function elegirVozNaturalRespaldo() {
     if (!("speechSynthesis" in window)) return null;
     const voces = window.speechSynthesis.getVoices() || [];
+    const esEspanol = (v) => v.lang && v.lang.toLowerCase().startsWith("es");
+    const esNatural = (v) => /natural|online|neural|paola|dalia|paloma|elena/i.test(v.name || "");
+
     return (
+      voces.find((v) => esEspanol(v) && esNatural(v) && v.lang.toLowerCase().startsWith("es-ve")) ||
+      voces.find((v) => esEspanol(v) && esNatural(v)) ||
+      voces.find((v) => v.lang && v.lang.toLowerCase().startsWith("es-ve")) ||
       voces.find((v) => v.lang && v.lang.toLowerCase().startsWith("es-mx")) ||
       voces.find((v) => v.lang && v.lang.toLowerCase().startsWith("es-es")) ||
-      voces.find((v) => v.lang && v.lang.toLowerCase().startsWith("es")) ||
+      voces.find((v) => esEspanol(v)) ||
       null
     );
   }
 
-  function hablar(texto) {
-    if (!texto || !("speechSynthesis" in window)) return;
+  function hablarConNavegador(texto, miId) {
+    if (!("speechSynthesis" in window) || miId !== estado.solicitudTtsId) {
+      limpiarBotonAudioActivo();
+      return;
+    }
     try {
       window.speechSynthesis.cancel();
       const locucion = new SpeechSynthesisUtterance(texto);
-      locucion.lang = "es-MX";
-      locucion.rate = estado.vozLenta ? 0.8 : 0.94;
+      locucion.lang = "es-VE";
+      locucion.rate = estado.vozLenta ? 0.84 : 0.98;
       locucion.pitch = 1.0;
-      const voz = elegirVozEspanol();
+      const voz = elegirVozNaturalRespaldo();
       if (voz) {
         locucion.voice = voz;
         locucion.lang = voz.lang;
       }
+      locucion.onend = () => {
+        if (miId === estado.solicitudTtsId) limpiarBotonAudioActivo();
+      };
+      locucion.onerror = () => {
+        if (miId === estado.solicitudTtsId) limpiarBotonAudioActivo();
+      };
       window.speechSynthesis.speak(locucion);
-    } catch (_) {}
+    } catch (_) {
+      limpiarBotonAudioActivo();
+    }
+  }
+
+  function reproducirBlobUrl(url, miId) {
+    if (miId !== estado.solicitudTtsId) return;
+    try {
+      estado.audioApolo.src = url;
+      estado.audioApolo.currentTime = 0;
+      estado.audioApolo.onended = () => {
+        if (miId === estado.solicitudTtsId) limpiarBotonAudioActivo();
+      };
+      estado.audioApolo.onerror = () => {
+        if (miId === estado.solicitudTtsId) limpiarBotonAudioActivo();
+      };
+      const promesa = estado.audioApolo.play();
+      if (promesa && typeof promesa.catch === "function") {
+        promesa.catch(() => {
+          if (miId === estado.solicitudTtsId) limpiarBotonAudioActivo();
+        });
+      }
+    } catch (_) {
+      limpiarBotonAudioActivo();
+    }
+  }
+
+  async function hablar(texto, botonOrigen = null) {
+    const limpio = String(texto || "").trim();
+    if (!limpio) return;
+
+    detenerAudioApolo();
+    const miId = estado.solicitudTtsId;
+
+    if (botonOrigen) {
+      botonOrigen.classList.add("reproduciendo");
+      estado.botonAudioActivo = botonOrigen;
+    }
+
+    const ritmo = estado.vozLenta ? "lento" : "normal";
+    const claveCache = `${ritmo}::${limpio}`;
+    if (estado.cacheAudioTts.has(claveCache)) {
+      reproducirBlobUrl(estado.cacheAudioTts.get(claveCache), miId);
+      return;
+    }
+
+    const controller = new AbortController();
+    estado.abortTts = controller;
+
+    try {
+      const headers = new Headers({ "Content-Type": "application/json" });
+      if (estado.token) {
+        headers.set("Authorization", `Bearer ${estado.token}`);
+      }
+
+      const resp = await fetch("/api/tts", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ texto: limpio, ritmo }),
+        signal: controller.signal,
+        credentials: "same-origin"
+      });
+
+      if (miId !== estado.solicitudTtsId) return;
+      estado.abortTts = null;
+
+      if (!resp.ok) {
+        throw new Error("TTS no disponible");
+      }
+
+      const tipo = resp.headers.get("content-type") || "";
+      if (!tipo.includes("audio")) {
+        throw new Error("Respuesta de audio inválida");
+      }
+
+      const blob = await resp.blob();
+      if (miId !== estado.solicitudTtsId) return;
+      if (!blob || blob.size === 0) {
+        throw new Error("Audio vacío");
+      }
+
+      const blobUrl = URL.createObjectURL(blob);
+      guardarCacheTts(claveCache, blobUrl);
+      reproducirBlobUrl(blobUrl, miId);
+    } catch (error) {
+      if (error && error.name === "AbortError") {
+        return;
+      }
+      if (miId !== estado.solicitudTtsId) return;
+      estado.abortTts = null;
+      hablarConNavegador(limpio, miId);
+    }
   }
 
   function aplicarEstadoAutoVoz(activa) {
@@ -281,8 +514,8 @@
     const nuevo = !estado.autoVoz;
     aplicarEstadoAutoVoz(nuevo);
     guardarPref(CLAVE_AUTO_VOZ, nuevo ? "1" : "0");
-    if (!nuevo && "speechSynthesis" in window) {
-      try { window.speechSynthesis.cancel(); } catch (_) {}
+    if (!nuevo) {
+      detenerAudioApolo();
     }
     anunciar(nuevo ? "Voz automática activada" : "Voz automática desactivada");
   }
@@ -399,6 +632,150 @@
     }
   }
 
+  /* ==================== RENDER DEL CHAT CONVERSACIONAL ==================== */
+  function desplazarChatAlFinal() {
+    requestAnimationFrame(() => {
+      if (el["chat-hilo"]) {
+        el["chat-hilo"].scrollTop = el["chat-hilo"].scrollHeight;
+      }
+    });
+  }
+
+  function autoAjustarInputChat() {
+    const input = el["input-chat"];
+    if (!input) return;
+    input.style.height = "auto";
+    input.style.height = `${Math.min(input.scrollHeight, 136)}px`;
+  }
+
+  function crearNodoMensajeChat(msg, esUltimoApolo) {
+    const fila = document.createElement("div");
+    fila.className = `chat-msg ${msg.rol === "usuario" ? "usuario" : "apolo"}`;
+
+    if (msg.rol !== "usuario") {
+      const avatar = document.createElement("img");
+      avatar.src = "/iconos/apolo.svg";
+      avatar.alt = "";
+      avatar.width = 30;
+      avatar.height = 30;
+      avatar.className = "chat-msg-avatar";
+      fila.appendChild(avatar);
+    }
+
+    const contenido = document.createElement("div");
+    contenido.className = "chat-msg-contenido";
+
+    const burbuja = document.createElement("p");
+    burbuja.className = "chat-burbuja";
+    burbuja.textContent = msg.texto;
+    contenido.appendChild(burbuja);
+
+    if (msg.rol !== "usuario") {
+      const textoPista = String(msg.reto_visual || "").trim();
+      let cajaPista = null;
+
+      if (textoPista) {
+        cajaPista = document.createElement("div");
+        cajaPista.className = "chat-pista-visual";
+        cajaPista.hidden = !msg.pistaAbierta;
+
+        const etiqueta = document.createElement("p");
+        etiqueta.className = "chat-pista-etiqueta";
+        etiqueta.textContent = "Pista visual";
+
+        const cuerpoPista = document.createElement("p");
+        cuerpoPista.className = "chat-pista-texto";
+        cuerpoPista.textContent = textoPista;
+
+        cajaPista.appendChild(etiqueta);
+        cajaPista.appendChild(cuerpoPista);
+        contenido.appendChild(cajaPista);
+      }
+
+      const acciones = document.createElement("div");
+      acciones.className = "chat-msg-acciones";
+
+      const btnEscuchar = document.createElement("button");
+      btnEscuchar.type = "button";
+      btnEscuchar.className = "btn-chat-util";
+      btnEscuchar.textContent = "🔊 Escuchar";
+      btnEscuchar.setAttribute("aria-label", "Escuchar este mensaje de Apolo");
+      btnEscuchar.addEventListener("click", () => {
+        hablar(msg.texto_voz || msg.texto, btnEscuchar);
+      });
+      acciones.appendChild(btnEscuchar);
+
+      if (textoPista && cajaPista) {
+        const btnPista = document.createElement("button");
+        btnPista.type = "button";
+        btnPista.className = "btn-chat-util";
+        btnPista.setAttribute("aria-expanded", String(Boolean(msg.pistaAbierta)));
+        btnPista.textContent = msg.pistaAbierta ? "Ocultar pista" : "💡 Pedir pista";
+        btnPista.addEventListener("click", () => {
+          msg.pistaAbierta = !msg.pistaAbierta;
+          cajaPista.hidden = !msg.pistaAbierta;
+          btnPista.setAttribute("aria-expanded", String(msg.pistaAbierta));
+          btnPista.textContent = msg.pistaAbierta ? "Ocultar pista" : "💡 Pedir pista";
+          if (msg.pistaAbierta) {
+            desplazarChatAlFinal();
+          }
+        });
+        acciones.appendChild(btnPista);
+      }
+
+      contenido.appendChild(acciones);
+
+      if (esUltimoApolo && Array.isArray(msg.botones_sugeridos) && msg.botones_sugeridos.length > 0) {
+        const chips = document.createElement("div");
+        chips.className = "chat-chips-accion";
+        msg.botones_sugeridos.slice(0, 4).forEach((btnInfo) => {
+          const chip = document.createElement("button");
+          chip.type = "button";
+          chip.className = "chip-chat-accion";
+          chip.disabled = estado.ocupado;
+          const icono = btnInfo.icono ? `${btnInfo.icono} ` : "";
+          chip.textContent = `${icono}${btnInfo.texto || "Continuar"}`;
+          chip.addEventListener("click", () => {
+            enviarMensajeChat({
+              mensaje: btnInfo.texto || "Continuar",
+              accion_boton: btnInfo.id || null,
+              modo: "chat"
+            });
+          });
+          chips.appendChild(chip);
+        });
+        contenido.appendChild(chips);
+      }
+    }
+
+    fila.appendChild(contenido);
+    return fila;
+  }
+
+  function renderizarHiloChat() {
+    const contenedor = el["chat-mensajes"];
+    limpiarHijos(contenedor);
+
+    const hayMensajes = estado.chatMensajes.length > 0;
+    el["chat-bienvenida"].hidden = hayMensajes;
+
+    if (!hayMensajes) return;
+
+    let ultimoIndiceApolo = -1;
+    for (let i = estado.chatMensajes.length - 1; i >= 0; i -= 1) {
+      if (estado.chatMensajes[i].rol !== "usuario") {
+        ultimoIndiceApolo = i;
+        break;
+      }
+    }
+
+    estado.chatMensajes.forEach((msg, idx) => {
+      contenedor.appendChild(crearNodoMensajeChat(msg, idx === ultimoIndiceApolo));
+    });
+    desplazarChatAlFinal();
+  }
+
+  /* ==================== RENDER DE GUÍA PASO A PASO ==================== */
   function renderizarPuntosProgreso(pasoActual, totalPasos) {
     const total = Math.max(1, Number(totalPasos) || 4);
     const actual = Math.min(total, Math.max(1, Number(pasoActual) || 1));
@@ -447,7 +824,8 @@
       btn.addEventListener("click", () => {
         enviarMensajeChat({
           mensaje: btnInfo.texto || "Continuar",
-          accion_boton: btnInfo.id || null
+          accion_boton: btnInfo.id || null,
+          modo: "guia"
         });
       });
       el["contenedor-botones-sugeridos"].appendChild(btn);
@@ -478,13 +856,27 @@
       chip.disabled = estado.ocupado;
       chip.textContent = `${icono}${etiqueta}`;
       chip.addEventListener("click", () => {
-        enviarMensajeChat({ mensaje: etiqueta, accion_boton: "opcion_rapida" });
+        enviarMensajeChat({ mensaje: etiqueta, accion_boton: "opcion_rapida", modo: "guia" });
       });
       el["contenedor-opciones-rapidas"].appendChild(chip);
     });
   }
 
-  function renderizarRespuestaApolo(respuesta, leerAutomaticamente = true) {
+  function reiniciarPistaGuiaOculta(textoPista) {
+    el["caja-reto-visual"].hidden = true;
+    el["btn-toggle-pista-guia"].setAttribute("aria-expanded", "false");
+    el["texto-toggle-pista-guia"].textContent = "Ver pista visual";
+
+    if (textoPista) {
+      el["texto-reto-visual"].textContent = textoPista;
+      el["btn-toggle-pista-guia"].hidden = false;
+    } else {
+      el["texto-reto-visual"].textContent = "";
+      el["btn-toggle-pista-guia"].hidden = true;
+    }
+  }
+
+  function renderizarRespuestaGuia(respuesta, leerAutomaticamente = true) {
     if (!respuesta) return;
     estado.ultimaRespuesta = respuesta;
 
@@ -505,60 +897,17 @@
     const textoCorto = String(respuesta.mensaje_corto || "Estoy aquí para ayudarte paso a paso.").trim();
     el["mensaje-apolo"].textContent = textoCorto;
 
-    const reto = (respuesta.reto_visual || "").trim();
-    if (reto) {
-      el["texto-reto-visual"].textContent = reto;
-      el["caja-reto-visual"].hidden = false;
-    } else {
-      el["caja-reto-visual"].hidden = true;
-    }
+    /* Pista visual SIEMPRE oculta por defecto; solo se muestra bajo demanda */
+    reiniciarPistaGuiaOculta(String(respuesta.reto_visual || "").trim());
 
     renderizarOpcionesRapidas(guia, pasoActual);
     renderizarBotonesSugeridos(respuesta.botones_sugeridos);
 
-    if (respuesta.gana_estrella) {
-      const logro = respuesta.mensaje_logro || "¡Muy bien hecho! Seguimos avanzando con calma.";
-      el["texto-celebracion"].textContent = logro;
-      el["banner-celebracion"].hidden = false;
-      anunciar(`¡Ganaste una estrella! ${logro}`);
-    }
+    mostrarCelebracionCorta(respuesta);
 
     if (leerAutomaticamente && estado.autoVoz) {
-      hablar(respuesta.texto_voz || textoCorto);
+      hablar(respuesta.texto_voz || textoCorto, el["btn-escuchar-apolo"]);
     }
-  }
-
-  function renderizarHistorial() {
-    limpiarHijos(el["lista-historial"]);
-    if (!Array.isArray(estado.historial) || estado.historial.length === 0) {
-      const p = document.createElement("p");
-      p.className = "texto-ayuda";
-      p.textContent = "Aún no hay mensajes anteriores en esta sesión.";
-      el["lista-historial"].appendChild(p);
-      return;
-    }
-
-    estado.historial.forEach((entrada) => {
-      const rolRaw = String(entrada.rol || entrada.role || entrada.emisor || "apolo").toLowerCase();
-      const esUsuario = rolRaw.includes("user") || rolRaw.includes("usuario") || rolRaw.includes("nino") || rolRaw.includes("estudiante");
-      const texto = String(entrada.texto || entrada.mensaje || entrada.contenido || entrada.mensaje_corto || "").trim();
-      if (!texto) return;
-
-      const caja = document.createElement("div");
-      caja.className = `item-historial ${esUsuario ? "usuario" : "apolo"}`;
-
-      const autor = document.createElement("p");
-      autor.className = "item-historial-autor";
-      autor.textContent = esUsuario ? "Tú" : "Apolo";
-
-      const cuerpo = document.createElement("p");
-      cuerpo.className = "item-historial-texto";
-      cuerpo.textContent = texto;
-
-      caja.appendChild(autor);
-      caja.appendChild(cuerpo);
-      el["lista-historial"].appendChild(caja);
-    });
   }
 
   function renderizarGuias() {
@@ -646,14 +995,32 @@
   }
 
   function mostrarVista(vista) {
-    const enMision = vista === "mision";
-    el["panel-mision"].hidden = !enMision;
-    el["panel-guias"].hidden = enMision;
-    el["btn-tab-mision"].setAttribute("aria-current", enMision ? "page" : "false");
-    el["btn-tab-guias"].setAttribute("aria-current", enMision ? "false" : "page");
-    if (enMision) {
-      el["titulo-mision-activa"].focus({ preventScroll: false });
+    if (estado.grabando) {
+      cancelarGrabacionSilenciosa();
+    }
+
+    const destino = (vista === "mision" || vista === "guias") ? vista : "chat";
+    estado.vistaActual = destino;
+
+    el["panel-chat"].hidden = destino !== "chat";
+    el["panel-mision"].hidden = destino !== "mision";
+    el["panel-guias"].hidden = destino !== "guias";
+
+    el["btn-tab-chat"].setAttribute("aria-current", destino === "chat" ? "page" : "false");
+    el["btn-tab-mision"].setAttribute("aria-current", destino === "mision" ? "page" : "false");
+    el["btn-tab-guias"].setAttribute("aria-current", destino === "guias" ? "page" : "false");
+
+    if (destino === "chat") {
+      document.title = "Chat con Apolo | Apolo Educativo";
+      renderizarHiloChat();
+      desplazarChatAlFinal();
+      el["titulo-chat"].focus({ preventScroll: true });
+    } else if (destino === "mision") {
+      const guia = obtenerGuiaPorId(estado.guiaActivaId);
+      document.title = guia ? `${guia.titulo} | Apolo Educativo` : "Guía paso a paso | Apolo Educativo";
+      el["titulo-mision-activa"].focus({ preventScroll: true });
     } else {
+      document.title = "Elegir guía | Apolo Educativo";
       renderizarGuias();
     }
   }
@@ -699,10 +1066,6 @@
           estado.guiaActivaId = datos.progreso.guia_activa;
         }
       }
-      if (Array.isArray(datos.historial)) {
-        estado.historial = datos.historial;
-        renderizarHistorial();
-      }
     } catch (_) {}
   }
 
@@ -719,29 +1082,30 @@
     }
     el["vista-bienvenida"].hidden = true;
     el["vista-estudio"].hidden = false;
-    document.title = "Misión actual | Apolo Educativo";
+  }
+
+  function obtenerNombreElegidoActual() {
+    const escrito = el["input-nombre-propio"] ? el["input-nombre-propio"].value.trim() : "";
+    return escrito || estado.nombreElegido || "Explorador";
   }
 
   async function entrarComoInvitado(nombre) {
+    const nombreFinal = String(nombre || "").trim().slice(0, 40) || "Explorador";
     el["btn-entrar-nino"].disabled = true;
     el["estado-bienvenida"].textContent = "Preparando tu espacio tranquilo…";
     try {
       const datos = await apiFetch("/api/auth/invitado", {
         method: "POST",
-        body: JSON.stringify({ nombre: nombre || "Explorador" })
+        body: JSON.stringify({ nombre: nombreFinal })
       });
       completarInicioSesion(datos);
       await cargarGuias();
       await cargarProgreso();
 
-      const guiaInicial = estado.guiaCompartidaUrl && obtenerGuiaPorId(estado.guiaCompartidaUrl)
-        ? estado.guiaCompartidaUrl
-        : (estado.guiaActivaId || (estado.guias[0] && estado.guias[0].id) || "");
-
-      if (guiaInicial) {
-        await iniciarGuia(guiaInicial);
+      if (estado.guiaCompartidaUrl && obtenerGuiaPorId(estado.guiaCompartidaUrl)) {
+        await iniciarGuia(estado.guiaCompartidaUrl);
       } else {
-        mostrarVista("guias");
+        mostrarVista("chat");
       }
     } catch (error) {
       el["estado-bienvenida"].textContent = error.message;
@@ -765,45 +1129,83 @@
   async function iniciarGuia(guiaId) {
     const guia = obtenerGuiaPorId(guiaId);
     estado.guiaActivaId = guiaId;
-    el["banner-celebracion"].hidden = true;
+    ocultarCelebracion();
     ocultarError();
 
     if (guia) {
       el["icono-mision-activa"].textContent = guia.icono || "🌟";
       el["titulo-mision-activa"].textContent = guia.titulo || "Tu misión con Apolo";
-      document.title = `${guia.titulo} | Apolo Educativo`;
     }
 
     mostrarVista("mision");
     await enviarMensajeChat({
       mensaje: guia ? `Quiero empezar la guía: ${guia.titulo}` : "Quiero empezar esta misión",
       accion_boton: "iniciar_guia",
-      guia_id: guiaId
+      guia_id: guiaId,
+      modo: "guia"
     });
   }
 
-  async function enviarMensajeChat({ mensaje, accion_boton = null, guia_id = null }) {
+  function procesarRespuestaChatLibre(respuesta, leerAuto = true) {
+    if (!respuesta) return;
+    const textoApolo = String(respuesta.mensaje_corto || "Estoy aquí para ayudarte paso a paso.").trim();
+
+    estado.chatMensajes.push({
+      rol: "apolo",
+      texto: textoApolo,
+      texto_voz: respuesta.texto_voz || textoApolo,
+      reto_visual: String(respuesta.reto_visual || "").trim(),
+      pistaAbierta: false,
+      botones_sugeridos: Array.isArray(respuesta.botones_sugeridos) ? respuesta.botones_sugeridos : []
+    });
+    renderizarHiloChat();
+    mostrarCelebracionCorta(respuesta);
+
+    if (leerAuto && estado.autoVoz) {
+      hablar(respuesta.texto_voz || textoApolo);
+    }
+  }
+
+  async function enviarMensajeChat({ mensaje, accion_boton = null, guia_id = null, modo = "guia" }) {
     if (estado.ocupado) return;
     const texto = String(mensaje || "").trim();
     if (!texto && !accion_boton) return;
 
+    detenerAudioApolo();
     ocultarError();
-    actualizarEstadoPensando(true, "Apolo está preparando tu pista…");
 
-    if (texto) {
-      estado.historial.push({ rol: "usuario", texto });
-      renderizarHistorial();
+    const esChatLibre = modo === "chat";
+    actualizarEstadoPensando(
+      true,
+      esChatLibre ? "Apolo está escribiendo…" : "Apolo está preparando tu paso…",
+      esChatLibre ? "chat" : "guia"
+    );
+
+    if (esChatLibre && texto) {
+      estado.chatMensajes.push({ rol: "usuario", texto });
+      renderizarHiloChat();
     }
 
     try {
+      const payload = esChatLibre
+        ? {
+            mensaje: texto,
+            accion_boton,
+            guia_id: null,
+            modo: "chat",
+            via: "chat_libre"
+          }
+        : {
+            mensaje: texto,
+            accion_boton,
+            guia_id: guia_id || estado.guiaActivaId || null,
+            modo: "guia",
+            via: "pwa"
+          };
+
       const datos = await apiFetch("/api/chat", {
         method: "POST",
-        body: JSON.stringify({
-          mensaje: texto,
-          accion_boton,
-          guia_id: guia_id || estado.guiaActivaId || null,
-          via: "pwa"
-        })
+        body: JSON.stringify(payload)
       });
 
       if (datos.progreso) {
@@ -811,25 +1213,25 @@
       }
 
       if (datos.respuesta) {
-        estado.historial.push({
-          rol: "apolo",
-          texto: datos.respuesta.mensaje_corto || ""
-        });
-        renderizarHistorial();
-        renderizarRespuestaApolo(datos.respuesta, true);
+        if (esChatLibre) {
+          procesarRespuestaChatLibre(datos.respuesta, true);
+        } else {
+          renderizarRespuestaGuia(datos.respuesta, true);
+        }
       }
     } catch (error) {
       mostrarError(error.message);
     } finally {
-      actualizarEstadoPensando(false);
+      actualizarEstadoPensando(false, "", esChatLibre ? "chat" : "guia");
     }
   }
 
   async function reiniciarGuiaActual() {
     if (estado.ocupado) return;
+    detenerAudioApolo();
     ocultarError();
-    el["banner-celebracion"].hidden = true;
-    actualizarEstadoPensando(true, "Reiniciando tu guía desde el paso 1…");
+    ocultarCelebracion();
+    actualizarEstadoPensando(true, "Reiniciando tu guía desde el paso 1…", "guia");
 
     try {
       const datos = await apiFetch("/api/progreso/reiniciar", {
@@ -839,21 +1241,19 @@
       if (datos && datos.progreso) {
         actualizarLogros(datos.progreso);
       }
-      estado.historial = [];
-      renderizarHistorial();
     } catch (error) {
       mostrarError(error.message);
-      actualizarEstadoPensando(false);
+      actualizarEstadoPensando(false, "", "guia");
       return;
     }
 
-    actualizarEstadoPensando(false);
+    actualizarEstadoPensando(false, "", "guia");
     if (estado.guiaActivaId) {
       await iniciarGuia(estado.guiaActivaId);
     }
   }
 
-  /* ==================== VOZ DEL USUARIO (MediaRecorder + Fallback) ==================== */
+  /* ==================== MICRÓFONO INTELIGENTE CON VAD (AUTO-CORTE AL CALLAR) ==================== */
   function detenerPistasAudio() {
     if (estado.streamAudio) {
       estado.streamAudio.getTracks().forEach((track) => track.stop());
@@ -861,15 +1261,187 @@
     }
   }
 
-  function actualizarUiMicrofono(grabando, textoEstado) {
+  function detenerVad() {
+    if (estado.timerVad) {
+      clearInterval(estado.timerVad);
+      estado.timerVad = null;
+    }
+    if (estado.audioCtxVad) {
+      try {
+        estado.audioCtxVad.close().catch(() => {});
+      } catch (_) {}
+      estado.audioCtxVad = null;
+    }
+  }
+
+  function actualizarUiMicrofono(grabando, textoEstado, contexto = estado.contextoMic) {
     estado.grabando = grabando;
-    el["btn-hablar"].setAttribute("aria-pressed", String(grabando));
-    el["icono-microfono"].textContent = grabando ? "⏹️" : "🎤";
-    el["texto-microfono"].textContent = grabando
-      ? "Te estoy escuchando… Toca para enviar"
-      : "Hablar con Apolo";
-    if (textoEstado) {
-      el["estado-microfono"].textContent = textoEstado;
+
+    if (contexto === "chat") {
+      el["btn-chat-microfono"].setAttribute("aria-pressed", String(grabando));
+      el["icono-chat-mic"].textContent = grabando ? "⏹️" : "🎤";
+      if (grabando) {
+        el["chat-estado-microfono"].hidden = false;
+        el["texto-chat-estado-mic"].textContent = textoEstado || "Te escucho… habla con naturalidad";
+      } else {
+        if (textoEstado) {
+          el["chat-estado-microfono"].hidden = false;
+          el["texto-chat-estado-mic"].textContent = textoEstado;
+          setTimeout(() => {
+            if (!estado.grabando) el["chat-estado-microfono"].hidden = true;
+          }, 2600);
+        } else {
+          el["chat-estado-microfono"].hidden = true;
+        }
+      }
+    } else {
+      el["btn-hablar"].setAttribute("aria-pressed", String(grabando));
+      el["icono-microfono"].textContent = grabando ? "⏹️" : "🎤";
+      el["texto-microfono"].textContent = grabando
+        ? "Te escucho… se enviará solo al pausar"
+        : "Hablar con Apolo";
+      if (textoEstado) {
+        el["estado-microfono"].textContent = textoEstado;
+      }
+    }
+  }
+
+  function cancelarGrabacionSilenciosa() {
+    estado.cancelarEnvioAudio = true;
+    detenerVad();
+    if (estado.mediaRecorder && estado.mediaRecorder.state !== "inactive") {
+      try { estado.mediaRecorder.stop(); } catch (_) {}
+    }
+    if (estado.reconocimientoVoz) {
+      try { estado.reconocimientoVoz.abort(); } catch (_) {}
+      estado.reconocimientoVoz = null;
+    }
+    detenerPistasAudio();
+    actualizarUiMicrofono(false, "", estado.contextoMic);
+  }
+
+  function iniciarVad(stream, contexto) {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return;
+
+    try {
+      const ctx = new AudioCtx();
+      if (ctx.state === "suspended") {
+        ctx.resume().catch(() => {});
+      }
+      const fuente = ctx.createMediaStreamSource(stream);
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 512;
+      analyser.smoothingTimeConstant = 0.2;
+      fuente.connect(analyser);
+
+      estado.audioCtxVad = ctx;
+
+      const tieneFloat = typeof analyser.getFloatTimeDomainData === "function";
+      const muestrasFloat = tieneFloat ? new Float32Array(analyser.fftSize) : null;
+      const muestrasByte = tieneFloat ? null : new Uint8Array(analyser.fftSize);
+
+      const inicioTs = Date.now();
+      let ultimoSonidoTs = inicioTs;
+      let sumaRuido = 0;
+      let lecturasRuido = 0;
+      let calibrado = false;
+      let umbral = 0.025;
+      let msVozContinua = 0;
+      let hablo = false;
+
+      const finalizarPorSilencio = () => {
+        detenerVad();
+        if (estado.mediaRecorder && estado.mediaRecorder.state !== "inactive") {
+          actualizarUiMicrofono(false, "Enviando tu voz a Apolo…", contexto);
+          try { estado.mediaRecorder.stop(); } catch (_) {}
+        }
+      };
+
+      const finalizarPorNoEscuchar = () => {
+        estado.cancelarEnvioAudio = true;
+        detenerVad();
+        if (estado.mediaRecorder && estado.mediaRecorder.state !== "inactive") {
+          try { estado.mediaRecorder.stop(); } catch (_) {}
+        }
+        actualizarUiMicrofono(
+          false,
+          "No escuché voz. Toca el micrófono cuando quieras hablar.",
+          contexto
+        );
+      };
+
+      estado.timerVad = setInterval(() => {
+        if (!estado.grabando) {
+          detenerVad();
+          return;
+        }
+
+        const ahora = Date.now();
+        const transcurrido = ahora - inicioTs;
+
+        let sumaCuadrados = 0;
+        if (tieneFloat && muestrasFloat) {
+          analyser.getFloatTimeDomainData(muestrasFloat);
+          for (let i = 0; i < muestrasFloat.length; i += 1) {
+            const v = muestrasFloat[i];
+            sumaCuadrados += v * v;
+          }
+        } else if (muestrasByte) {
+          analyser.getByteTimeDomainData(muestrasByte);
+          for (let i = 0; i < muestrasByte.length; i += 1) {
+            const v = (muestrasByte[i] - 128) / 128;
+            sumaCuadrados += v * v;
+          }
+        }
+
+        const len = tieneFloat ? muestrasFloat.length : muestrasByte.length;
+        const rms = Math.sqrt(sumaCuadrados / len);
+
+        if (!calibrado) {
+          sumaRuido += rms;
+          lecturasRuido += 1;
+          if (transcurrido >= VAD_CALIBRACION_MS) {
+            const piso = lecturasRuido > 0 ? (sumaRuido / lecturasRuido) : 0.01;
+            umbral = Math.min(0.08, Math.max(0.018, piso * 2.8 + 0.012));
+            calibrado = true;
+          }
+          return;
+        }
+
+        if (rms > umbral) {
+          if (!hablo) {
+            msVozContinua += VAD_INTERVALO_MS;
+            if (msVozContinua >= VAD_INICIO_VOZ_MS) {
+              hablo = true;
+              ultimoSonidoTs = ahora;
+              actualizarUiMicrofono(
+                true,
+                "Escuchándote… se enviará solo al pausar",
+                contexto
+              );
+            }
+          } else {
+            ultimoSonidoTs = ahora;
+          }
+        } else if (!hablo) {
+          msVozContinua = Math.max(0, msVozContinua - VAD_INTERVALO_MS);
+        }
+
+        if (hablo && (ahora - ultimoSonidoTs >= VOZ_SILENCIO_MS)) {
+          finalizarPorSilencio();
+        } else if (!hablo && transcurrido >= VOZ_ESPERA_MS) {
+          finalizarPorNoEscuchar();
+        } else if (transcurrido >= VOZ_MAXIMO_MS) {
+          if (hablo) {
+            finalizarPorSilencio();
+          } else {
+            finalizarPorNoEscuchar();
+          }
+        }
+      }, VAD_INTERVALO_MS);
+    } catch (_) {
+      detenerVad();
     }
   }
 
@@ -886,19 +1458,29 @@
     return candidatos.find((tipo) => MediaRecorder.isTypeSupported(tipo)) || "";
   }
 
-  async function enviarAudioVoz(blobAudio) {
-    if (!blobAudio || blobAudio.size === 0) {
-      actualizarUiMicrofono(false, "No se escuchó audio. Toca para intentar otra vez.");
+  async function enviarAudioVoz(blobAudio, contexto) {
+    const esChatLibre = contexto === "chat";
+    if (!blobAudio || blobAudio.size < AUDIO_MINIMO_BYTES) {
+      actualizarUiMicrofono(
+        false,
+        "No escuché voz. Toca el micrófono cuando quieras hablar.",
+        contexto
+      );
       return;
     }
 
     ocultarError();
-    actualizarEstadoPensando(true, "Apolo está escuchando tu mensaje…");
+    actualizarEstadoPensando(
+      true,
+      esChatLibre ? "Apolo está escuchando tu audio…" : "Apolo está procesando tu voz…",
+      esChatLibre ? "chat" : "guia"
+    );
 
     const formData = new FormData();
     const extension = blobAudio.type.includes("mp4") ? "m4a" : (blobAudio.type.includes("ogg") ? "ogg" : "webm");
     formData.append("audio", blobAudio, `voz-apolo.${extension}`);
-    if (estado.guiaActivaId) {
+    formData.append("modo", esChatLibre ? "chat" : "guia");
+    if (!esChatLibre && estado.guiaActivaId) {
       formData.append("guia_id", estado.guiaActivaId);
     }
 
@@ -908,94 +1490,115 @@
         body: formData
       });
 
-      if (datos.transcripcion) {
-        el["texto-transcripcion"].textContent = `Dijiste: «${datos.transcripcion}»`;
-        el["texto-transcripcion"].hidden = false;
-        estado.historial.push({ rol: "usuario", texto: datos.transcripcion });
-      }
-
       if (datos.progreso) {
         actualizarLogros(datos.progreso);
       }
 
-      if (datos.respuesta) {
-        estado.historial.push({
-          rol: "apolo",
-          texto: datos.respuesta.mensaje_corto || ""
-        });
-        renderizarHistorial();
-        renderizarRespuestaApolo(datos.respuesta, true);
+      if (esChatLibre) {
+        if (datos.transcripcion) {
+          estado.chatMensajes.push({ rol: "usuario", texto: datos.transcripcion });
+          renderizarHiloChat();
+        }
+        if (datos.respuesta) {
+          procesarRespuestaChatLibre(datos.respuesta, true);
+        }
+        el["chat-estado-microfono"].hidden = true;
+      } else {
+        if (datos.transcripcion) {
+          el["texto-transcripcion"].textContent = `Dijiste: «${datos.transcripcion}»`;
+          el["texto-transcripcion"].hidden = false;
+        }
+        if (datos.respuesta) {
+          renderizarRespuestaGuia(datos.respuesta, true);
+        }
+        el["estado-microfono"].textContent = "¡Listo! Toca el botón verde para volver a hablar.";
       }
-      el["estado-microfono"].textContent = "¡Listo! Toca el botón verde cuando quieras volver a hablar.";
     } catch (error) {
       mostrarError(error.message);
-      el["estado-microfono"].textContent = "Hubo un problema con el audio. Intenta de nuevo o usa los botones.";
+      if (!esChatLibre) {
+        el["estado-microfono"].textContent = "Hubo un problema con el audio. Intenta otra vez o usa los botones.";
+      }
     } finally {
-      actualizarEstadoPensando(false);
+      actualizarEstadoPensando(false, "", esChatLibre ? "chat" : "guia");
     }
   }
 
-  function iniciarReconocimientoRespaldo() {
+  function iniciarReconocimientoRespaldo(contexto) {
     const Reconocimiento = window.SpeechRecognition || window.webkitSpeechRecognition;
     if (!Reconocimiento) {
-      mostrarError("Tu navegador no permite grabar voz aquí. Usa los botones grandes o la opción de escribir.");
+      mostrarError("Tu navegador no permite grabar voz aquí. Usa el teclado o los botones.");
       return;
     }
 
     const rec = new Reconocimiento();
-    rec.lang = "es-MX";
+    rec.lang = "es-VE";
     rec.interimResults = false;
     rec.maxAlternatives = 1;
     estado.reconocimientoVoz = rec;
+    estado.contextoMic = contexto;
 
     rec.onstart = () => {
-      actualizarUiMicrofono(true, "Habla con calma… Toca otra vez cuando termines.");
+      actualizarUiMicrofono(true, "Te escucho… habla con naturalidad", contexto);
     };
     rec.onresult = (evento) => {
       const frase = evento.results?.[0]?.[0]?.transcript || "";
       if (frase) {
-        el["texto-transcripcion"].textContent = `Dijiste: «${frase}»`;
-        el["texto-transcripcion"].hidden = false;
-        enviarMensajeChat({ mensaje: frase });
+        if (contexto === "guia") {
+          el["texto-transcripcion"].textContent = `Dijiste: «${frase}»`;
+          el["texto-transcripcion"].hidden = false;
+        }
+        enviarMensajeChat({ mensaje: frase, modo: contexto });
       }
     };
     rec.onerror = () => {
-      actualizarUiMicrofono(false, "No pude escucharte bien. Intenta otra vez o usa los botones.");
+      actualizarUiMicrofono(false, "No pude escucharte bien. Intenta otra vez.", contexto);
     };
     rec.onend = () => {
       estado.reconocimientoVoz = null;
-      actualizarUiMicrofono(false, "Toca el botón verde para responder con tu voz.");
+      actualizarUiMicrofono(false, "", contexto);
     };
 
     try {
       rec.start();
     } catch (_) {
       estado.reconocimientoVoz = null;
-      actualizarUiMicrofono(false, "No se pudo iniciar el micrófono.");
+      actualizarUiMicrofono(false, "No se pudo iniciar el micrófono.", contexto);
     }
   }
 
-  async function alternarMicrofono() {
+  async function alternarMicrofono(contexto = "chat") {
     if (estado.ocupado && !estado.grabando) return;
 
     if (estado.grabando) {
-      if (estado.mediaRecorder && estado.mediaRecorder.state !== "inactive") {
-        estado.mediaRecorder.stop();
-        actualizarUiMicrofono(false, "Enviando tu voz a Apolo…");
-      } else if (estado.reconocimientoVoz) {
-        estado.reconocimientoVoz.stop();
-        actualizarUiMicrofono(false, "Procesando tu voz…");
+      if (estado.contextoMic !== contexto) {
+        cancelarGrabacionSilenciosa();
+      } else {
+        detenerVad();
+        if (estado.mediaRecorder && estado.mediaRecorder.state !== "inactive") {
+          actualizarUiMicrofono(false, "Enviando tu voz a Apolo…", contexto);
+          estado.mediaRecorder.stop();
+        } else if (estado.reconocimientoVoz) {
+          actualizarUiMicrofono(false, "Procesando tu voz…", contexto);
+          estado.reconocimientoVoz.stop();
+        }
+        return;
       }
-      return;
     }
 
-    if ("speechSynthesis" in window) {
-      try { window.speechSynthesis.cancel(); } catch (_) {}
-    }
+    /* Barge-in real: calla inmediatamente la voz de Apolo cuando el niño habla */
+    detenerAudioApolo();
+    estado.contextoMic = contexto;
+    estado.cancelarEnvioAudio = false;
 
     if (navigator.mediaDevices && typeof navigator.mediaDevices.getUserMedia === "function" && "MediaRecorder" in window) {
       try {
-        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        const stream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true
+          }
+        });
         estado.streamAudio = stream;
         estado.fragmentosAudio = [];
         const mime = elegirMimeAudio();
@@ -1011,23 +1614,37 @@
 
         recorder.addEventListener("stop", () => {
           const tipoFinal = recorder.mimeType || mime || "audio/webm";
-          const blob = new Blob(estado.fragmentosAudio, { type: tipoFinal });
+          const fragmentos = estado.fragmentosAudio.slice();
+          const cancelado = estado.cancelarEnvioAudio;
+          const ctxOrigen = estado.contextoMic;
+
+          estado.fragmentosAudio = [];
+          estado.cancelarEnvioAudio = false;
+          detenerVad();
           detenerPistasAudio();
           estado.mediaRecorder = null;
-          enviarAudioVoz(blob);
+
+          if (cancelado) {
+            return;
+          }
+          const blob = new Blob(fragmentos, { type: tipoFinal });
+          enviarAudioVoz(blob, ctxOrigen);
         });
 
         estado.mediaRecorder = recorder;
-        recorder.start();
-        actualizarUiMicrofono(true, "Habla con calma y toca de nuevo para enviar.");
+        /* Timeslice de 150ms garantiza bytes válidos incluso en respuestas cortas */
+        recorder.start(150);
+        actualizarUiMicrofono(true, "Te escucho… habla con naturalidad", contexto);
         anunciar("Micrófono encendido. Te estoy escuchando.");
+        iniciarVad(stream, contexto);
         return;
       } catch (_) {
+        detenerVad();
         detenerPistasAudio();
       }
     }
 
-    iniciarReconocimientoRespaldo();
+    iniciarReconocimientoRespaldo(contexto);
   }
 
   /* ==================== COMPARTIR GUÍAS Y COPIA ACCESIBLE ==================== */
@@ -1275,16 +1892,43 @@
       }
     });
 
+    /* Selector de apodo + nombre propio en Bienvenida */
     document.querySelectorAll(".btn-nombre").forEach((btn) => {
       btn.addEventListener("click", () => {
         document.querySelectorAll(".btn-nombre").forEach((otro) => otro.setAttribute("aria-pressed", "false"));
         btn.setAttribute("aria-pressed", "true");
+        if (el["input-nombre-propio"]) {
+          el["input-nombre-propio"].value = "";
+        }
         estado.nombreElegido = btn.getAttribute("data-nombre") || "Explorador";
       });
     });
 
+    if (el["input-nombre-propio"]) {
+      el["input-nombre-propio"].addEventListener("input", () => {
+        const valor = el["input-nombre-propio"].value.trim();
+        if (valor) {
+          document.querySelectorAll(".btn-nombre").forEach((otro) => otro.setAttribute("aria-pressed", "false"));
+          estado.nombreElegido = valor;
+        } else {
+          const porDefecto = document.querySelector('.btn-nombre[data-nombre="Explorador"]');
+          if (porDefecto) {
+            porDefecto.setAttribute("aria-pressed", "true");
+          }
+          estado.nombreElegido = "Explorador";
+        }
+      });
+
+      el["input-nombre-propio"].addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          entrarComoInvitado(obtenerNombreElegidoActual());
+        }
+      });
+    }
+
     el["btn-entrar-nino"].addEventListener("click", () => {
-      entrarComoInvitado(estado.nombreElegido);
+      entrarComoInvitado(obtenerNombreElegidoActual());
     });
 
     el["btn-modo-profe"].addEventListener("click", abrirModalProfe);
@@ -1295,33 +1939,81 @@
       el["modal-medallas"].showModal();
     });
 
-    el["btn-tab-mision"].addEventListener("click", () => mostrarVista("mision"));
+    el["btn-tab-chat"].addEventListener("click", () => mostrarVista("chat"));
+    el["btn-tab-mision"].addEventListener("click", () => {
+      if (!estado.ultimaRespuesta && estado.guias.length > 0) {
+        const guiaDestino = (estado.guiaActivaId && obtenerGuiaPorId(estado.guiaActivaId))
+          ? estado.guiaActivaId
+          : estado.guias[0].id;
+        iniciarGuia(guiaDestino);
+      } else {
+        mostrarVista("mision");
+      }
+    });
     el["btn-tab-guias"].addEventListener("click", () => mostrarVista("guias"));
     el["btn-cambiar-guia"].addEventListener("click", () => mostrarVista("guias"));
 
     el["btn-reiniciar-guia"].addEventListener("click", reiniciarGuiaActual);
-    el["btn-cerrar-celebracion"].addEventListener("click", () => {
-      el["banner-celebracion"].hidden = true;
-    });
+    el["btn-cerrar-celebracion"].addEventListener("click", ocultarCelebracion);
     el["btn-cerrar-error"].addEventListener("click", ocultarError);
 
+    /* Controles de Chat con Apolo */
+    document.querySelectorAll(".chip-inicio-chat").forEach((chip) => {
+      chip.addEventListener("click", () => {
+        const prompt = chip.getAttribute("data-prompt") || chip.textContent.trim();
+        if (!prompt || estado.ocupado) return;
+        enviarMensajeChat({ mensaje: prompt, modo: "chat" });
+      });
+    });
+
+    el["btn-nuevo-chat"].addEventListener("click", () => {
+      detenerAudioApolo();
+      ocultarError();
+      estado.chatMensajes = [];
+      renderizarHiloChat();
+      anunciar("Conversación nueva lista");
+    });
+
+    el["input-chat"].addEventListener("input", autoAjustarInputChat);
+    el["input-chat"].addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.shiftKey) {
+        e.preventDefault();
+        const mensaje = el["input-chat"].value.trim();
+        if (!mensaje || estado.ocupado) return;
+        el["input-chat"].value = "";
+        autoAjustarInputChat();
+        enviarMensajeChat({ mensaje, modo: "chat" });
+      }
+    });
+
+    el["form-chat"].addEventListener("submit", (e) => {
+      e.preventDefault();
+      const mensaje = el["input-chat"].value.trim();
+      if (!mensaje || estado.ocupado) return;
+      el["input-chat"].value = "";
+      autoAjustarInputChat();
+      enviarMensajeChat({ mensaje, modo: "chat" });
+    });
+
+    el["btn-chat-microfono"].addEventListener("click", () => alternarMicrofono("chat"));
+
+    /* Controles de Guía paso a paso */
     el["btn-escuchar-apolo"].addEventListener("click", () => {
       const texto = (estado.ultimaRespuesta && estado.ultimaRespuesta.texto_voz)
         || el["mensaje-apolo"].textContent;
-      hablar(texto);
+      hablar(texto, el["btn-escuchar-apolo"]);
+    });
+
+    el["btn-toggle-pista-guia"].addEventListener("click", () => {
+      const abrir = el["caja-reto-visual"].hidden;
+      el["caja-reto-visual"].hidden = !abrir;
+      el["btn-toggle-pista-guia"].setAttribute("aria-expanded", String(abrir));
+      el["texto-toggle-pista-guia"].textContent = abrir ? "Ocultar pista visual" : "Ver pista visual";
     });
 
     el["btn-auto-voz"].addEventListener("click", alternarAutoVoz);
     el["btn-ritmo-voz"].addEventListener("click", alternarRitmoVoz);
-    el["btn-hablar"].addEventListener("click", alternarMicrofono);
-
-    el["form-teclado"].addEventListener("submit", (e) => {
-      e.preventDefault();
-      const mensaje = el["input-mensaje"].value.trim();
-      if (!mensaje || estado.ocupado) return;
-      el["input-mensaje"].value = "";
-      enviarMensajeChat({ mensaje });
-    });
+    el["btn-hablar"].addEventListener("click", () => alternarMicrofono("guia"));
 
     if ("CommandEvent" in window) {
       document.addEventListener("command", (evento) => {
@@ -1400,6 +2092,7 @@
     registrarEventos();
     registrarServiceWorker();
     renderizarBotonesSugeridos(BOTONES_RESPALDO);
+    renderizarHiloChat();
 
     await cargarSalud();
 
@@ -1410,11 +2103,10 @@
         if (typeof tg.expand === "function") tg.expand();
         el["estado-bienvenida"].textContent = "Conectando tu sesión de Telegram…";
         await autenticarOAuth({ telegram_init_data: tg.initData });
-        const guiaInicial = estado.guiaCompartidaUrl && obtenerGuiaPorId(estado.guiaCompartidaUrl)
-          ? estado.guiaCompartidaUrl
-          : (estado.guiaActivaId || (estado.guias[0] && estado.guias[0].id) || "");
-        if (guiaInicial) {
-          await iniciarGuia(guiaInicial);
+        if (estado.guiaCompartidaUrl && obtenerGuiaPorId(estado.guiaCompartidaUrl)) {
+          await iniciarGuia(estado.guiaCompartidaUrl);
+        } else {
+          mostrarVista("chat");
         }
         return;
       } catch (_) {
@@ -1433,10 +2125,8 @@
           el["vista-estudio"].hidden = false;
           if (estado.guiaCompartidaUrl && obtenerGuiaPorId(estado.guiaCompartidaUrl)) {
             await iniciarGuia(estado.guiaCompartidaUrl);
-          } else if (estado.guiaActivaId && obtenerGuiaPorId(estado.guiaActivaId)) {
-            await iniciarGuia(estado.guiaActivaId);
           } else {
-            mostrarVista("guias");
+            mostrarVista("chat");
           }
           return;
         }

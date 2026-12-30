@@ -9,3 +9,5 @@ python-multipart>=0.0.12
 python-dotenv>=1.0
 # Cliente HTTP compatible con OpenAI usado por asistente/llm.py heredado
 openai>=1.50
+# Síntesis de voz neuronal humana (es-VE-PaolaNeural)
+edge-tts>=7.0,<8.0

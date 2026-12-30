@@ -208,7 +208,7 @@ def formatear_respuesta_telegram(
         partes.append(f"⭐ {respuesta.mensaje_logro}")
 
     if nueva_medalla:
-        partes.append(f"🏅 ¡Nueva medalla desbloqueada: {nueva_medalla}!")
+        partes.append(f"🏅 Medalla: {nueva_medalla}")
 
     if respuesta.mensaje_corto:
         partes.append(respuesta.mensaje_corto.strip())

@@ -36,6 +36,9 @@ VOZ_VOCABULARIO = os.getenv(
     "VOZ_VOCABULARIO",
     f"{NOMBRE}, matemáticas, lectura, ciencias, historia, pasos, pista, ayuda.",
 )
+VOZ_NOMBRE = os.getenv("VOZ_NOMBRE", "es-EC-LuisNeural").strip() or "es-EC-LuisNeural"
+VOZ_VELOCIDAD = os.getenv("VOZ_VELOCIDAD", "+8%").strip() or "+8%"
+VOZ_STT_MODELO = os.getenv("VOZ_STT_MODELO", "whisper-large-v3-turbo").strip() or "whisper-large-v3-turbo"
 
 # Límites del tutor en entorno serverless
 MAX_PASOS = int(os.getenv("MAX_PASOS", "6"))
@@ -90,7 +93,12 @@ def obtener_claves_gemini(entorno: dict | None = None) -> list[str]:
 
 # --- Proveedores de LLM (protocolo compatible con OpenAI) --------------------
 GEMINI_API_KEYS = obtener_claves_gemini()
-GEMINI_MODEL = os.getenv("GEMINI_MODEL") or os.getenv("GEMINI_MODELO") or "gemini-2.5-flash"
+_GEMINI_MODEL_RAW = (os.getenv("GEMINI_MODEL") or os.getenv("GEMINI_MODELO") or "").strip()
+GEMINI_MODEL = (
+    "gemini-3.1-flash-lite"
+    if (not _GEMINI_MODEL_RAW or _GEMINI_MODEL_RAW in ("gemini-3.5-flash", "gemini-2.5-flash"))
+    else _GEMINI_MODEL_RAW
+)
 
 PROVEEDORES = [
     {

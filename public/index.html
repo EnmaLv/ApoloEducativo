@@ -23,7 +23,7 @@
       }
     } catch (_) {}
   </script>
-  <meta name="description" content="Apolo Educativo: tutor visual y por voz, sin teclado y con calma, diseñado para mentes neurodivergentes.">
+  <meta name="description" content="Apolo Educativo: tutor visual y por voz, diseñado para mentes neurodivergentes.">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="default">
   <meta name="apple-mobile-web-app-title" content="Apolo">
@@ -91,7 +91,7 @@
       <img src="/iconos/apolo.svg" alt="Apolo, tu compañero de aprendizaje" width="96" height="96" class="bienvenida-avatar">
       <h1 id="titulo-bienvenida" tabindex="-1">Hola, soy Apolo</h1>
       <p class="bienvenida-texto">
-        Aprende paso a paso, con voz y botones claros. Sin prisas y sin necesidad de escribir.
+        Aprende paso a paso, conversando por voz o texto, con calma y claridad.
       </p>
 
       <div id="banner-guia-compartida" class="banner-guia-compartida" hidden>
@@ -101,7 +101,7 @@
 
       <fieldset class="selector-nombre" aria-describedby="ayuda-nombre">
         <legend class="selector-nombre-titulo">¿Cómo quieres que te llame?</legend>
-        <p id="ayuda-nombre" class="texto-ayuda">Elige un apodo con un toque.</p>
+        <p id="ayuda-nombre" class="texto-ayuda">Elige un apodo rápido o escribe tu nombre.</p>
         <div class="chips-nombre">
           <button type="button" class="btn-nombre" data-nombre="Explorador" aria-pressed="true">
             <span class="icono-apodo" aria-hidden="true">🧭</span>
@@ -120,6 +120,18 @@
             <span>Curioso</span>
           </button>
         </div>
+
+        <div class="campo-nombre-propio">
+          <label for="input-nombre-propio" class="etiqueta-nombre-propio">O escribe tu nombre</label>
+          <input
+            id="input-nombre-propio"
+            type="text"
+            class="campo-texto campo-nombre-input"
+            maxlength="40"
+            placeholder="Ejemplo: Mateo…"
+            autocomplete="given-name"
+          >
+        </div>
       </fieldset>
 
       <button type="button" id="btn-entrar-nino" class="btn-primario btn-gigante">
@@ -135,35 +147,150 @@
       </div>
     </section>
 
-    <!-- Pantalla 2: Espacio Principal de Aprendizaje (1 pantalla = 1 foco claro) -->
+    <!-- Pantalla 2: Espacio Principal de Aprendizaje (3 vistas claras) -->
     <div id="vista-estudio" class="vista-estudio" hidden>
-      <!-- Navegación simple entre Misión actual y Elegir guía -->
+      <!-- Navegación simple entre Chat con Apolo, Guía paso a paso y Elegir guía -->
       <nav aria-label="Vistas de estudio" class="barra-vistas">
-        <button type="button" id="btn-tab-mision" class="btn-tab" aria-current="page">
-          Misión actual
+        <button type="button" id="btn-tab-chat" class="btn-tab" aria-current="page">
+          <span aria-hidden="true">💬</span>
+          <span>Chat con Apolo</span>
         </button>
-        <button type="button" id="btn-tab-guias" class="btn-tab">
-          Elegir guía
+        <button type="button" id="btn-tab-mision" class="btn-tab" aria-current="false">
+          <span aria-hidden="true">🎯</span>
+          <span>Guía paso a paso</span>
+        </button>
+        <button type="button" id="btn-tab-guias" class="btn-tab" aria-current="false">
+          <span aria-hidden="true">📚</span>
+          <span>Elegir guía</span>
         </button>
         <button type="button" id="btn-instalar-pwa" class="btn-tab btn-instalar" hidden>
           Instalar app
         </button>
       </nav>
 
-      <!-- Panel A: Misión Actual -->
-      <section id="panel-mision" class="panel-mision" aria-labelledby="titulo-mision-activa">
-        <!-- Celebración suave (sin destellos) -->
-        <div id="banner-celebracion" class="banner-celebracion" hidden role="status" aria-live="polite">
-          <span class="celebracion-estrella" aria-hidden="true">⭐</span>
-          <div class="celebracion-cuerpo">
-            <p class="celebracion-titulo">¡Ganaste una estrella!</p>
-            <p id="texto-celebracion" class="celebracion-detalle"></p>
+      <!-- Toast corto y discreto de premiación (una sola línea alegre) -->
+      <div id="banner-celebracion" class="banner-celebracion" hidden role="status" aria-live="polite">
+        <span class="celebracion-estrella" aria-hidden="true">⭐</span>
+        <p id="texto-celebracion" class="celebracion-texto"></p>
+        <button type="button" id="btn-cerrar-celebracion" class="btn-icono-pequeno btn-cerrar-chip" aria-label="Cerrar aviso">
+          <span aria-hidden="true">✕</span>
+        </button>
+      </div>
+
+      <!-- Error amigable recuperable (visible en cualquiera de las vistas) -->
+      <div id="caja-error" class="caja-error" hidden role="alert">
+        <span aria-hidden="true">⚠️</span>
+        <p id="texto-error" class="texto-error"></p>
+        <button type="button" id="btn-cerrar-error" class="btn-icono-pequeno" aria-label="Cerrar aviso">
+          <span aria-hidden="true">✕</span>
+        </button>
+      </div>
+
+      <!-- Panel A (Protagonista): Chat conversacional fluido con Apolo -->
+      <section id="panel-chat" class="panel-chat" aria-labelledby="titulo-chat">
+        <div class="chat-cabecera">
+          <div class="chat-cabecera-marca">
+            <img src="/iconos/apolo.svg" alt="" width="34" height="34" class="chat-cabecera-avatar">
+            <div class="chat-cabecera-texto">
+              <h1 id="titulo-chat" class="chat-titulo" tabindex="-1">Chat con Apolo</h1>
+              <p class="chat-subtitulo">Habla o escribe con naturalidad. Te guío sin hacer la tarea por ti.</p>
+            </div>
           </div>
-          <button type="button" id="btn-cerrar-celebracion" class="btn-icono-pequeno" aria-label="Cerrar aviso de estrella">
-            <span aria-hidden="true">✕</span>
+          <button type="button" id="btn-nuevo-chat" class="btn-texto-accion">
+            Nueva charla
           </button>
         </div>
 
+        <div id="chat-hilo" class="chat-hilo" role="log" aria-live="polite" aria-relevant="additions">
+          <!-- Saludo inicial amigable con chips de inicio -->
+          <div id="chat-bienvenida" class="chat-bienvenida">
+            <img src="/iconos/apolo.svg" alt="" width="64" height="64" class="chat-bienvenida-avatar">
+            <h2 class="chat-bienvenida-titulo">¿En qué te acompaño hoy?</h2>
+            <p class="chat-bienvenida-texto">
+              Pregúntame lo que necesites o toca una idea para empezar.
+            </p>
+            <div class="chat-sugerencias-inicio">
+              <button type="button" class="chip-inicio-chat" data-prompt="Ayúdame a entender una tarea paso a paso">
+                <span aria-hidden="true">📝</span>
+                <span>Ayúdame a entender una tarea paso a paso</span>
+              </button>
+              <button type="button" class="chip-inicio-chat" data-prompt="Explícame las fracciones con un ejemplo fácil">
+                <span aria-hidden="true">🍕</span>
+                <span>Explícame las fracciones con un ejemplo fácil</span>
+              </button>
+              <button type="button" class="chip-inicio-chat" data-prompt="Hagamos una trivia de palabras">
+                <span aria-hidden="true">🔤</span>
+                <span>Hagamos una trivia de palabras</span>
+              </button>
+              <button type="button" class="chip-inicio-chat" data-prompt="Ayúdame a ordenar mis tareas de hoy">
+                <span aria-hidden="true">🗂️</span>
+                <span>Ayúdame a ordenar mis tareas de hoy</span>
+              </button>
+            </div>
+          </div>
+
+          <div id="chat-mensajes" class="chat-mensajes"></div>
+
+          <!-- Indicador en línea estilo Gemini mientras Apolo responde -->
+          <div id="chat-pensando" class="chat-pensando" hidden role="status" aria-live="polite">
+            <img src="/iconos/apolo.svg" alt="" width="30" height="30" class="chat-msg-avatar">
+            <div class="chat-pensando-burbuja">
+              <span class="puntos-calma" aria-hidden="true">
+                <span></span><span></span><span></span>
+              </span>
+              <span id="texto-chat-pensando">Apolo está escribiendo…</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- Barra inferior fija/integrada estilo ChatGPT / Gemini -->
+        <div class="chat-compositor">
+          <div id="chat-estado-microfono" class="chat-estado-mic" hidden role="status" aria-live="polite">
+            <span class="mic-pulso" aria-hidden="true"></span>
+            <span id="texto-chat-estado-mic">Te escucho… habla con naturalidad</span>
+          </div>
+
+          <form id="form-chat" class="chat-form">
+            <label for="input-chat" class="visually-hidden">Escribe o habla con Apolo</label>
+            <textarea
+              id="input-chat"
+              name="mensaje"
+              class="chat-input"
+              rows="1"
+              maxlength="600"
+              placeholder="Pregúntale a Apolo o pídele ayuda con tu tarea…"
+              enterkeyhint="send"
+            ></textarea>
+            <button
+              type="button"
+              id="btn-chat-microfono"
+              class="btn-chat-icono btn-chat-mic"
+              aria-pressed="false"
+              aria-label="Hablar con Apolo por micrófono"
+              title="Hablar con Apolo"
+            >
+              <span id="icono-chat-mic" aria-hidden="true">🎤</span>
+              <span class="ondas-voz ondas-compactas" aria-hidden="true">
+                <span></span><span></span><span></span>
+              </span>
+            </button>
+            <button
+              type="submit"
+              id="btn-chat-enviar"
+              class="btn-chat-icono btn-chat-enviar"
+              aria-label="Enviar mensaje"
+              title="Enviar mensaje"
+            >
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                <path d="M4 12L20 4L13 20L11 13L4 12Z" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round" stroke-linecap="round"/>
+              </svg>
+            </button>
+          </form>
+        </div>
+      </section>
+
+      <!-- Panel B: Guía paso a paso (tarjeta limpia, sin acordeones redundantes) -->
+      <section id="panel-mision" class="panel-mision" aria-labelledby="titulo-mision-activa" hidden>
         <article class="tarjeta-apolo">
           <!-- Cabecera de la actividad + acciones limpias -->
           <div class="mision-cabecera">
@@ -181,31 +308,35 @@
             <p id="etiqueta-paso" class="mision-paso-texto numero-tabular">Paso 1 de 4</p>
           </div>
 
-          <!-- Barra de progreso continua por segmentos (estilo Duolingo) -->
+          <!-- Barra de progreso continua por segmentos -->
           <div class="progreso-visual">
             <progress id="barra-progreso" max="4" value="1" aria-label="Avance de la misión" class="visually-hidden">Paso 1 de 4</progress>
             <ol id="lista-pasos-puntos" class="progreso-segmentos" aria-hidden="true"></ol>
           </div>
 
-          <!-- Estado de espera tranquilizador (con ID explícito, sin colisión) -->
+          <!-- Estado de espera tranquilizador -->
           <div id="estado-pensando" class="estado-pensando" hidden role="status" aria-live="polite">
             <span class="puntos-calma" aria-hidden="true">
               <span></span><span></span><span></span>
             </span>
-            <span id="texto-estado-pensando" class="texto-estado-pensando">Apolo está preparando tu pista…</span>
+            <span id="texto-estado-pensando" class="texto-estado-pensando">Apolo está preparando tu paso…</span>
           </div>
 
-          <!-- Mensaje protagonista de Apolo + controles de escucha -->
+          <!-- Mensaje protagonista de Apolo + controles de escucha y pista bajo demanda -->
           <div class="apolo-bloque">
             <div class="apolo-burbuja">
               <img src="/iconos/apolo.svg" alt="" width="52" height="52" class="apolo-avatar-burbuja">
               <p id="mensaje-apolo" class="mensaje-apolo">Hola, estoy listo para acompañarte. Toca Hablar con Apolo o elige una opción para empezar.</p>
             </div>
 
-            <div class="controles-voz-apolo" role="group" aria-label="Controles de voz de Apolo">
+            <div class="controles-voz-apolo" role="group" aria-label="Controles de voz y pista de Apolo">
               <button type="button" id="btn-escuchar-apolo" class="btn-voz-util btn-escuchar">
                 <span aria-hidden="true">🔊</span>
                 <span>Escuchar</span>
+              </button>
+              <button type="button" id="btn-toggle-pista-guia" class="btn-voz-util btn-pista-toggle" aria-expanded="false" aria-controls="caja-reto-visual" hidden>
+                <span aria-hidden="true">💡</span>
+                <span id="texto-toggle-pista-guia">Ver pista visual</span>
               </button>
               <button type="button" id="btn-auto-voz" class="btn-voz-util" aria-pressed="true">
                 <span id="texto-auto-voz">Voz automática: Sí</span>
@@ -216,7 +347,7 @@
             </div>
           </div>
 
-          <!-- Apoyo visual tipo pizarra limpia -->
+          <!-- Pista visual oculta por defecto (solo se muestra al tocar "Ver pista visual") -->
           <div id="caja-reto-visual" class="caja-reto-visual" hidden>
             <p class="reto-etiqueta">Pista visual</p>
             <p id="texto-reto-visual" class="reto-texto"></p>
@@ -228,7 +359,7 @@
             <div id="contenedor-opciones-rapidas" class="rejilla-opciones-rapidas"></div>
           </div>
 
-          <!-- Botón protagonista de voz (Cero Teclado) -->
+          <!-- Botón protagonista de voz con auto-corte al dejar de hablar -->
           <div class="zona-microfono">
             <button type="button" id="btn-hablar" class="btn-microfono" aria-pressed="false" aria-describedby="estado-microfono">
               <span id="icono-microfono" class="microfono-icono" aria-hidden="true">🎤</span>
@@ -238,7 +369,7 @@
               </span>
             </button>
             <p id="estado-microfono" class="estado-microfono" role="status" aria-live="polite">
-              Toca el botón verde para responder con tu voz.
+              Toca el botón verde. Se enviará solo cuando hagas una pausa.
             </p>
             <p id="texto-transcripcion" class="burbuja-transcripcion" hidden></p>
           </div>
@@ -249,53 +380,13 @@
             <div id="contenedor-botones-sugeridos" class="rejilla-botones-grandes"></div>
           </div>
         </article>
-
-        <!-- Error amigable recuperable -->
-        <div id="caja-error" class="caja-error" hidden role="alert">
-          <span aria-hidden="true">⚠️</span>
-          <p id="texto-error" class="texto-error"></p>
-          <button type="button" id="btn-cerrar-error" class="btn-icono-pequeno" aria-label="Cerrar aviso">
-            <span aria-hidden="true">✕</span>
-          </button>
-        </div>
-
-        <!-- Opciones secundarias discretas fuera del foco principal -->
-        <div class="zona-secundaria">
-          <details id="acordeon-teclado" class="acordeon-discreto">
-            <summary>Escribir con teclado</summary>
-            <form id="form-teclado" class="form-teclado">
-              <label for="input-mensaje" class="etiqueta-campo">Tu mensaje para Apolo</label>
-              <div class="fila-teclado">
-                <input
-                  id="input-mensaje"
-                  name="mensaje"
-                  type="text"
-                  class="campo-texto"
-                  autocomplete="off"
-                  placeholder="Escribe aquí tu respuesta"
-                  maxlength="400"
-                >
-                <button type="submit" id="btn-enviar-texto" class="btn-primario btn-enviar-texto">
-                  Enviar
-                </button>
-              </div>
-            </form>
-          </details>
-
-          <details id="acordeon-historial" class="acordeon-discreto">
-            <summary>Ver pasos anteriores</summary>
-            <div id="lista-historial" class="lista-historial">
-              <p class="texto-ayuda">Aún no hay mensajes anteriores en esta sesión.</p>
-            </div>
-          </details>
-        </div>
       </section>
 
-      <!-- Panel B: Catálogo visual de guías educativas -->
+      <!-- Panel C: Catálogo visual de guías educativas -->
       <section id="panel-guias" class="panel-guias" aria-labelledby="titulo-guias" hidden>
         <div class="guias-cabecera">
           <h2 id="titulo-guias">Elige una guía educativa</h2>
-          <p class="texto-ayuda">Cada guía tiene pasos cortos, pistas visuales y se puede compartir con un toque.</p>
+          <p class="texto-ayuda">Cada guía tiene pasos cortos y se puede compartir con un toque.</p>
         </div>
 
         <div id="rejilla-guias" class="rejilla-guias"></div>

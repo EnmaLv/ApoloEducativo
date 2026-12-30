@@ -24,6 +24,8 @@ from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+import edge_tts
+
 from asistente import config, seguridad
 from asistente.canales.telegram import (
     MAPA_BOTON_A_GUIA,
@@ -45,6 +47,7 @@ from asistente.seguridad import (
     verificar_token_firebase,
 )
 from asistente.tutor import (
+    BOTONES_CHAT_LIBRE,
     BOTONES_PASO_ESTANDAR,
     BOTONES_TEMAS_SEGUROS,
     RespuestaTutor,
@@ -86,6 +89,15 @@ class SolicitudChat(BaseModel):
     accion_boton: str | None = Field(default=None, max_length=64)
     guia_id: str | None = Field(default=None, max_length=80)
     via: str = Field(default="pwa", max_length=32)
+    modo: str = Field(default="guia", max_length=24)
+
+
+class SolicitudTTS(BaseModel):
+    """Solicitud de síntesis de voz neuronal humana (es-VE-PaolaNeural)."""
+
+    texto: str = Field(min_length=1, max_length=500)
+    ritmo: str = Field(default="normal", max_length=16)
+    voz: str | None = Field(default=None, max_length=64)
 
 
 class SolicitudCrearGuia(BaseModel):
@@ -297,6 +309,7 @@ def _procesar_turno_chat(
     via: str,
     ip: str,
     transcripcion: str | None = None,
+    modo: str = "guia",
 ) -> dict[str, Any]:
     """Ejecuta el ciclo completo de conversación pedagógica y persistencia."""
     memoria = _obtener_memoria_activa()
@@ -311,32 +324,38 @@ def _procesar_turno_chat(
 
     accion_norm = (accion_boton or "").strip().lower() or None
     guia_id_solicitada = (guia_id or "").strip() or None
+    modo_norm = (modo or "guia").strip().lower() or "guia"
+    es_modo_libre = modo_norm == "chat" or (via or "").strip().lower() == "chat_libre"
 
     # Si el usuario tocó un botón de tema seguro (ej. "guia_lenguaje"), abrir esa guía
     if accion_norm in MAPA_BOTON_A_GUIA and not guia_id_solicitada:
         guia_id_solicitada = MAPA_BOTON_A_GUIA[accion_norm]
         accion_norm = None
+        es_modo_libre = False
 
     guia: dict[str, Any] | None = None
-    guia_id_efectiva = guia_id_solicitada or estado.get("guia_activa")
+    if es_modo_libre:
+        guia_id_efectiva: str | None = None
+    else:
+        guia_id_efectiva = guia_id_solicitada or estado.get("guia_activa")
 
-    if guia_id_solicitada and guia_id_solicitada != estado.get("guia_activa"):
-        guia = obtener_guia(guia_id_solicitada, memoria=memoria)
-        if guia is not None:
-            total_guia = max(3, min(5, len(guia.get("pasos") or []) or 3))
-            estado = memoria.guardar_estado_usuario(
-                usuario.uid,
-                {
-                    "guia_activa": guia["id"],
-                    "paso_actual": 1,
-                    "total_pasos": total_guia,
-                    "esperando_confirmacion": False,
-                    "tema_actual": guia.get("titulo", ""),
-                },
-            )
-            guia_id_efectiva = guia["id"]
-    elif guia_id_efectiva:
-        guia = obtener_guia(str(guia_id_efectiva), memoria=memoria)
+        if guia_id_solicitada and guia_id_solicitada != estado.get("guia_activa"):
+            guia = obtener_guia(guia_id_solicitada, memoria=memoria)
+            if guia is not None:
+                total_guia = max(3, min(5, len(guia.get("pasos") or []) or 3))
+                estado = memoria.guardar_estado_usuario(
+                    usuario.uid,
+                    {
+                        "guia_activa": guia["id"],
+                        "paso_actual": 1,
+                        "total_pasos": total_guia,
+                        "esperando_confirmacion": False,
+                        "tema_actual": guia.get("titulo", ""),
+                    },
+                )
+                guia_id_efectiva = guia["id"]
+        elif guia_id_efectiva:
+            guia = obtener_guia(str(guia_id_efectiva), memoria=memoria)
 
     # Botón rápido de celebración de estrellas sin alterar el paso actual
     if accion_norm in ("mis_estrellas", "ver_estrellas"):
@@ -381,7 +400,9 @@ def _procesar_turno_chat(
         texto_mensaje = "Hola Apolo, quiero practicar paso a paso."
 
     estado_para_tutor = dict(estado)
-    if guia_id_efectiva and not estado_para_tutor.get("guia_id"):
+    if es_modo_libre:
+        estado_para_tutor["guia_id"] = None
+    elif guia_id_efectiva and not estado_para_tutor.get("guia_id"):
         estado_para_tutor["guia_id"] = guia_id_efectiva
 
     historial = memoria.obtener_historial(usuario.uid, limite=12)
@@ -394,6 +415,7 @@ def _procesar_turno_chat(
         estado_sesion=estado_para_tutor,
         guia=guia,
         ip=ip,
+        modo_libre=es_modo_libre,
     )
 
     nueva_medalla: str | None = None
@@ -403,9 +425,6 @@ def _procesar_turno_chat(
         medalla = res_estrella.get("nueva_medalla")
         if isinstance(medalla, str) and medalla.strip():
             nueva_medalla = medalla.strip()
-            if nueva_medalla not in respuesta.mensaje_logro:
-                respuesta.mensaje_logro = f"{respuesta.mensaje_logro} ¡Nueva medalla: {nueva_medalla}!".strip()
-                respuesta.texto_voz = para_hablar(f"{respuesta.mensaje_logro} {respuesta.mensaje_corto}")
 
     # Persistir estado e historial (jamás guardar payloads bloqueados de extracción en el historial)
     if not respuesta.bloqueado_seguridad:
@@ -414,11 +433,15 @@ def _procesar_turno_chat(
             {
                 "nombre": usuario.nombre or estado.get("nombre") or "Explorador",
                 "rol": usuario.rol,
-                "guia_activa": respuesta.guia_id,
+                "guia_activa": estado.get("guia_activa") if es_modo_libre else respuesta.guia_id,
                 "paso_actual": respuesta.paso_actual,
                 "total_pasos": respuesta.total_pasos,
                 "esperando_confirmacion": respuesta.esperando_confirmacion,
-                "tema_actual": (guia or {}).get("titulo") or estado.get("tema_actual") or "",
+                "tema_actual": (
+                    estado.get("tema_actual") or "Chat libre educativo"
+                    if es_modo_libre
+                    else ((guia or {}).get("titulo") or estado.get("tema_actual") or "")
+                ),
             },
         )
         memoria.agregar_mensaje(
@@ -668,6 +691,79 @@ def chat_tutor(
         via=(datos.via or "pwa").strip() or "pwa",
         ip=_extraer_ip(request),
         transcripcion=None,
+        modo=(datos.modo or "guia").strip() or "guia",
+    )
+
+
+async def _sintetizar_tts_mp3(
+    texto: str,
+    ritmo: str = "normal",
+    voz: str | None = None,
+) -> bytes:
+    """Sintetiza audio MP3 en memoria con la voz neuronal humana de Apolo (es-VE-PaolaNeural)."""
+    texto_limpio = para_hablar((texto or "")[:500]).strip()
+    if not texto_limpio:
+        raise HTTPException(status_code=400, detail="No hay texto válido para sintetizar en voz.")
+
+    ritmo_norm = (ritmo or "normal").strip().lower()
+    rate_elegido = "-10%" if ritmo_norm == "lento" else config.VOZ_VELOCIDAD
+
+    voces_candidatas: list[str] = []
+    for candidata in (voz, config.VOZ_NOMBRE, "es-VE-PaolaNeural", "es-MX-DaliaNeural"):
+        limpia = str(candidata or "").strip()
+        if limpia and re.fullmatch(r"[A-Za-z0-9-]{4,64}", limpia) and limpia not in voces_candidatas:
+            voces_candidatas.append(limpia)
+
+    ultimo_error = ""
+    for voz_actual in voces_candidatas:
+        try:
+            comunicador = edge_tts.Communicate(texto_limpio, voz_actual, rate=rate_elegido)
+            buffer = bytearray()
+            async for chunk in comunicador.stream():
+                if chunk.get("type") == "audio" and chunk.get("data"):
+                    buffer.extend(chunk["data"])
+            if len(buffer) > 0:
+                return bytes(buffer)
+        except Exception as exc:
+            ultimo_error = str(exc)[:140]
+            registrar("tts_reintento_voz", voz=voz_actual, detalle=ultimo_error)
+
+    registrar("tts_error", detalle=ultimo_error or "sin_audio")
+    raise HTTPException(
+        status_code=503,
+        detail="No pude generar la voz en este momento. Intenta de nuevo.",
+    )
+
+
+@app.post("/api/tts")
+async def tts_voz_post(
+    datos: SolicitudTTS,
+    usuario: IdentidadUsuario = Depends(obtener_usuario_actual),
+) -> Response:
+    """Sintetiza texto en MP3 con voz neuronal humana (POST JSON)."""
+    _ = usuario
+    mp3_bytes = await _sintetizar_tts_mp3(datos.texto, ritmo=datos.ritmo, voz=datos.voz)
+    return Response(
+        content=mp3_bytes,
+        media_type="audio/mpeg",
+        headers={"Cache-Control": "private, max-age=3600"},
+    )
+
+
+@app.get("/api/tts")
+async def tts_voz_get(
+    texto: str = Query(..., min_length=1, max_length=500),
+    ritmo: str = Query(default="normal", max_length=16),
+    voz: str | None = Query(default=None, max_length=64),
+    usuario: IdentidadUsuario = Depends(obtener_usuario_actual),
+) -> Response:
+    """Sintetiza texto en MP3 con voz neuronal humana (GET con query params)."""
+    _ = usuario
+    mp3_bytes = await _sintetizar_tts_mp3(texto, ritmo=ritmo, voz=voz)
+    return Response(
+        content=mp3_bytes,
+        media_type="audio/mpeg",
+        headers={"Cache-Control": "private, max-age=3600"},
     )
 
 
@@ -698,6 +794,7 @@ async def chat_voz(
     audio_bytes = b""
     mime_type = "audio/webm"
     guia_id: str | None = None
+    modo = "guia"
 
     if "multipart/form-data" in content_type:
         formulario = await request.form()
@@ -710,6 +807,9 @@ async def chat_voz(
         mime_type = mime_form or mime_archivo or "audio/webm"
         guia_raw = formulario.get("guia_id")
         guia_id = str(guia_raw).strip() if guia_raw else None
+        modo_raw = formulario.get("modo")
+        if modo_raw:
+            modo = str(modo_raw).strip().lower() or "guia"
     else:
         try:
             cuerpo = await request.json()
@@ -723,6 +823,9 @@ async def chat_voz(
         )
         guia_raw = cuerpo.get("guia_id")
         guia_id = str(guia_raw).strip() if guia_raw else None
+        modo_raw = cuerpo.get("modo")
+        if modo_raw:
+            modo = str(modo_raw).strip().lower() or "guia"
 
     if len(audio_bytes) > MAX_AUDIO_BYTES:
         raise HTTPException(
@@ -749,16 +852,22 @@ async def chat_voz(
         estado = memoria.obtener_estado_usuario(usuario.uid)
         paso = max(1, int(estado.get("paso_actual") or 1))
         total = max(3, min(5, int(estado.get("total_pasos") or 3)))
-        guia_activa = guia_id or estado.get("guia_activa")
+        es_modo_libre = modo == "chat"
+        guia_activa = None if es_modo_libre else (guia_id or estado.get("guia_activa"))
         mensaje_suave = (
             "No alcancé a escucharte bien. Puedes tocar el micrófono otra vez "
             "o elegir uno de los botones grandes de abajo."
+        )
+        botones_vacio = (
+            BOTONES_CHAT_LIBRE
+            if es_modo_libre
+            else (BOTONES_PASO_ESTANDAR if guia_activa else BOTONES_TEMAS_SEGUROS)
         )
         respuesta_vacia = RespuestaTutor(
             mensaje_corto=mensaje_suave,
             texto_voz=para_hablar(mensaje_suave),
             reto_visual="🎙️ Toca el micrófono y habla despacio, o elige un botón grande 👇",
-            botones_sugeridos=BOTONES_PASO_ESTANDAR if guia_activa else BOTONES_TEMAS_SEGUROS,
+            botones_sugeridos=botones_vacio,
             paso_actual=paso,
             total_pasos=total,
             esperando_confirmacion=bool(estado.get("esperando_confirmacion", True)),
@@ -783,6 +892,7 @@ async def chat_voz(
         via="voz",
         ip=_extraer_ip(request),
         transcripcion=transcripcion_limpia,
+        modo=modo,
     )
 
 

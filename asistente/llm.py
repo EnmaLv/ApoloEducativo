@@ -29,8 +29,17 @@ from .voz.texto import es_alucinacion
 REPOSO = 120        # segundos que se salta un proveedor tras fallo transitorio
 REPOSO_CUOTA = 900  # segundos (15 min) tras 401/403/429 o cuota agotada
 REPOSO_RAPIDO = 15  # segundos de reposo breve cuando vence un timeout rápido
+TIMEOUT_INTENTO_LLM = min(float(TIEMPO_LLM), 12.0)  # timeout ágil por intento para evitar cuelgues en 503
+TIMEOUT_STT_GROQ = 10.0
 
-MODELOS_RESPALDO_GEMINI: tuple[str, ...] = ("gemini-2.5-flash", "gemini-2.0-flash")
+MODELOS_RESPALDO_GEMINI: tuple[str, ...] = (
+    "gemini-3.1-flash-lite",
+    "gemini-3.5-flash-lite",
+    "gemini-flash-lite-latest",
+    "gemini-2.5-flash",
+    "gemini-2.0-flash",
+)
+CODIGOS_MODELO_REINTENTABLE: tuple[int, ...] = (404, 500, 502, 503, 504)
 
 INSTRUCCION_TRANSCRIPCION_VOZ = (
     "Transcribe exactamente lo que dice la voz en español, corrigiendo solo ruidos evidentes "
@@ -78,6 +87,26 @@ def _es_error_modelo_no_encontrado(error: Exception) -> bool:
     )
 
 
+def _es_error_modelo_reintentable(error: Exception) -> bool:
+    """True si el fallo corresponde al modelo específico (404/500/502/503/504 o sobrecarga)."""
+    codigo = getattr(error, "status_code", None)
+    if codigo in (401, 403):
+        return False
+    if codigo in CODIGOS_MODELO_REINTENTABLE:
+        return True
+    if _es_error_modelo_no_encontrado(error):
+        return True
+    if isinstance(error, (APITimeoutError, TimeoutError)):
+        return True
+    texto = str(error).lower()
+    return (
+        "high demand" in texto
+        or "overloaded" in texto
+        or "service unavailable" in texto
+        or "temporarily unavailable" in texto
+    )
+
+
 def _es_error_response_format(error: Exception) -> bool:
     """True si el proveedor rechazó el parámetro `response_format`."""
     codigo = getattr(error, "status_code", None)
@@ -89,12 +118,34 @@ def _es_error_response_format(error: Exception) -> bool:
 
 def _modelos_candidatos_slot(nombre_slot: str, modelo_base: str) -> list[str]:
     """Devuelve la lista ordenada de modelos a probar en un slot (con respaldo para Gemini)."""
-    candidatos = [modelo_base]
     if _familia_proveedor(nombre_slot) == "gemini":
+        if modelo_base in ("gemini-3.5-flash", "gemini-2.5-flash"):
+            candidatos = list(MODELOS_RESPALDO_GEMINI)
+            if modelo_base not in candidatos:
+                candidatos.append(modelo_base)
+            return candidatos
+        candidatos = [modelo_base]
         for respaldo in MODELOS_RESPALDO_GEMINI:
             if respaldo not in candidatos:
                 candidatos.append(respaldo)
-    return candidatos
+        return candidatos
+    return [modelo_base]
+
+
+def _resolver_mime_y_extension(mime_type: str) -> tuple[str, str]:
+    """Normaliza el MIME de audio y devuelve `(extension, mime_limpio)` para STT."""
+    mime_limpio = (mime_type or "audio/webm").split(";", 1)[0].strip().lower() or "audio/webm"
+    if "webm" in mime_limpio:
+        return "webm", mime_limpio
+    if "ogg" in mime_limpio or "opus" in mime_limpio:
+        return "ogg", mime_limpio
+    if "mp4" in mime_limpio or "m4a" in mime_limpio:
+        return "m4a", mime_limpio
+    if "mpeg" in mime_limpio or "mp3" in mime_limpio:
+        return "mp3", mime_limpio
+    if "wav" in mime_limpio:
+        return "wav", mime_limpio
+    return "webm", mime_limpio
 
 
 def _ocultar_claves(texto: str, claves: list[str]) -> str:
@@ -398,7 +449,7 @@ class CadenaLLM:
                 cliente = OpenAI(
                     api_key=claves[0],
                     base_url=p["base_url"],
-                    timeout=TIEMPO_LLM,
+                    timeout=TIMEOUT_INTENTO_LLM,
                     max_retries=0,
                 )
                 self.clientes.append((p["nombre"], p["modelo"], cliente))
@@ -408,7 +459,7 @@ class CadenaLLM:
                     cliente = OpenAI(
                         api_key=clave,
                         base_url=p["base_url"],
-                        timeout=TIEMPO_LLM,
+                        timeout=TIMEOUT_INTENTO_LLM,
                         max_retries=0,
                     )
                     self.clientes.append((slot_nombre, p["modelo"], cliente))
@@ -467,7 +518,7 @@ class CadenaLLM:
                     restante = fecha_limite - time.monotonic()
                     if restante <= 0.15:
                         raise ErrorLLM("Tiempo límite rápido agotado")
-                    timeout_llamada = min(TIEMPO_LLM, max(0.5, restante))
+                    timeout_llamada = min(TIMEOUT_INTENTO_LLM, max(0.5, restante))
                     if hasattr(cliente, "with_options"):
                         cliente_llamada = cliente.with_options(timeout=timeout_llamada)
                 try:
@@ -485,7 +536,15 @@ class CadenaLLM:
                     return msg
                 except (APIError, ValueError, TimeoutError) as e:
                     codigo = getattr(e, "status_code", None)
-                    if _es_error_modelo_no_encontrado(e) and idx_modelo + 1 < len(modelos_a_probar):
+                    if (
+                        codigo not in (401, 403)
+                        and (_es_error_modelo_reintentable(e) or modelo_actual == "gemini-3.5-flash")
+                        and idx_modelo + 1 < len(modelos_a_probar)
+                    ):
+                        detalle_parcial = _ocultar_claves(str(e), self._claves_activas)[:120]
+                        fallos.append(
+                            f"{nombre} ({modelo_actual}): {codigo or type(e).__name__} {detalle_parcial}"
+                        )
                         idx_modelo += 1
                         continue
                     if (
@@ -538,7 +597,7 @@ class CadenaLLM:
                     restante = fecha_limite - time.monotonic()
                     if restante <= 0.15:
                         raise ErrorLLM("Tiempo límite rápido agotado")
-                    timeout_llamada = min(TIEMPO_LLM, max(0.5, restante))
+                    timeout_llamada = min(TIMEOUT_INTENTO_LLM, max(0.5, restante))
                     if hasattr(cliente, "with_options"):
                         cliente_llamada = cliente.with_options(timeout=timeout_llamada)
                 try:
@@ -558,7 +617,15 @@ class CadenaLLM:
                     return objeto
                 except (APIError, ValueError, TimeoutError) as e:
                     codigo = getattr(e, "status_code", None)
-                    if _es_error_modelo_no_encontrado(e) and idx_modelo + 1 < len(modelos_a_probar):
+                    if (
+                        codigo not in (401, 403)
+                        and (_es_error_modelo_reintentable(e) or modelo_actual == "gemini-3.5-flash")
+                        and idx_modelo + 1 < len(modelos_a_probar)
+                    ):
+                        detalle_parcial = _ocultar_claves(str(e), self._claves_activas)[:120]
+                        fallos.append(
+                            f"{nombre} ({modelo_actual}): {codigo or type(e).__name__} {detalle_parcial}"
+                        )
                         idx_modelo += 1
                         continue
                     if usar_response_format and _es_error_response_format(e):
@@ -580,18 +647,58 @@ class CadenaLLM:
 
         raise ErrorLLM("Ningún proveedor devolvió JSON válido:\n  - " + "\n  - ".join(fallos))
 
-    def transcribir_audio(self, audio_bytes: bytes, mime_type: str = "audio/ogg") -> str:
-        """Transcribe audio infantil en español usando Gemini v1beta REST con rotación multiclave."""
+    def transcribir_audio(self, audio_bytes: bytes, mime_type: str = "audio/webm") -> str:
+        """Transcribe audio infantil en español: prioridad Groq Whisper (<300 ms) + respaldo Gemini v1beta."""
         if not audio_bytes:
             return ""
 
-        claves = list(self._claves_gemini) or obtener_claves_gemini()
-        if not claves:
-            raise ErrorLLM("No hay claves de Gemini configuradas para transcribir audio.")
+        ext, mime_limpio = _resolver_mime_y_extension(mime_type)
+        claves_groq = obtener_claves("GROQ_API_KEY")
+        claves_gemini = list(self._claves_gemini) or obtener_claves_gemini()
+        claves_ocultables = list(set(self._claves_activas + claves_groq + claves_gemini))
+        fallos: list[str] = []
 
-        claves_ocultables = list(set(self._claves_activas + claves))
+        # Prioridad 1: Groq Whisper (whisper-large-v3-turbo), igual que AsistenteApolo local
+        if claves_groq:
+            for idx_g, clave_groq in enumerate(claves_groq):
+                slot_groq = f"groq_stt#{idx_g + 1}" if len(claves_groq) > 1 else "groq_stt"
+                try:
+                    respuesta_groq = httpx.post(
+                        "https://api.groq.com/openai/v1/audio/transcriptions",
+                        headers={"Authorization": f"Bearer {clave_groq}"},
+                        files={"file": (f"voz.{ext}", audio_bytes, mime_limpio)},
+                        data={
+                            "model": config.VOZ_STT_MODELO,
+                            "language": "es",
+                            "temperature": "0",
+                            "prompt": config.VOZ_VOCABULARIO,
+                        },
+                        timeout=TIMEOUT_STT_GROQ,
+                    )
+                    if respuesta_groq.status_code == 200:
+                        datos_groq = respuesta_groq.json()
+                        texto_groq = str((datos_groq or {}).get("text") or "").strip().strip("\"'").strip()
+                        if not texto_groq or es_alucinacion(texto_groq):
+                            return ""
+                        return texto_groq
+                    detalle_g = _ocultar_claves(respuesta_groq.text[:140], claves_ocultables)
+                    fallos.append(
+                        f"{slot_groq} ({config.VOZ_STT_MODELO}): HTTP {respuesta_groq.status_code} {detalle_g}"
+                    )
+                except Exception as exc:
+                    detalle_g = _ocultar_claves(str(exc), claves_ocultables)[:140]
+                    fallos.append(f"{slot_groq} ({config.VOZ_STT_MODELO}): {type(exc).__name__} {detalle_g}")
+
+        # Prioridad 2: Gemini REST v1beta con rotación de modelos (2.5-flash -> 2.0-flash) y claves
+        if not claves_gemini:
+            if fallos:
+                raise ErrorLLM(
+                    "No fue posible transcribir el audio:\n  - "
+                    + "\n  - ".join(_ocultar_claves(f, claves_ocultables) for f in fallos)
+                )
+            raise ErrorLLM("No hay claves de Groq ni Gemini configuradas para transcribir audio.")
+
         audio_b64 = base64.b64encode(audio_bytes).decode("ascii")
-        mime_limpio = (mime_type or "audio/ogg").split(";", 1)[0].strip() or "audio/ogg"
         modelos = _modelos_candidatos_slot("gemini", self._modelo_gemini)
 
         cuerpo = {
@@ -611,20 +718,20 @@ class CadenaLLM:
             "generationConfig": {"temperature": 0.0},
         }
 
-        fallos: list[str] = []
         ahora = time.time()
         slots_gemini = [
-            (f"gemini#{idx + 1}" if len(claves) > 1 else "gemini", clave)
-            for idx, clave in enumerate(claves)
+            (f"gemini#{idx + 1}" if len(claves_gemini) > 1 else "gemini", clave)
+            for idx, clave in enumerate(claves_gemini)
         ]
         candidatos = [s for s in slots_gemini if self.en_reposo.get(s[0], 0) < ahora] or slots_gemini
 
         for nombre_slot, clave in candidatos:
-            for modelo_actual in modelos:
+            for idx_m, modelo_actual in enumerate(modelos):
                 url = (
                     f"https://generativelanguage.googleapis.com/v1beta/"
                     f"models/{modelo_actual}:generateContent"
                 )
+                hay_mas_modelos = idx_m + 1 < len(modelos)
                 try:
                     respuesta = httpx.post(
                         url,
@@ -633,14 +740,20 @@ class CadenaLLM:
                             "Content-Type": "application/json",
                         },
                         json=cuerpo,
-                        timeout=TIEMPO_LLM,
+                        timeout=TIMEOUT_INTENTO_LLM,
                     )
-                    if respuesta.status_code == 404:
-                        continue
-                    if respuesta.status_code >= 400:
+                    codigo = respuesta.status_code
+                    if codigo >= 400:
                         detalle = _ocultar_claves(respuesta.text[:160], claves_ocultables)
-                        fallos.append(f"{nombre_slot} ({modelo_actual}): HTTP {respuesta.status_code} {detalle}")
-                        reposo = REPOSO_CUOTA if respuesta.status_code in (401, 403, 429) else REPOSO
+                        fallos.append(f"{nombre_slot} ({modelo_actual}): HTTP {codigo} {detalle}")
+                        if codigo in (401, 403):
+                            self.en_reposo[nombre_slot] = time.time() + REPOSO_CUOTA
+                            break
+                        if (codigo in CODIGOS_MODELO_REINTENTABLE or modelo_actual == "gemini-3.5-flash") and hay_mas_modelos:
+                            continue
+                        if codigo == 429 and hay_mas_modelos:
+                            continue
+                        reposo = REPOSO_CUOTA if codigo == 429 else REPOSO
                         self.en_reposo[nombre_slot] = time.time() + reposo
                         break
 
@@ -660,6 +773,8 @@ class CadenaLLM:
                 except Exception as exc:
                     detalle = _ocultar_claves(str(exc), claves_ocultables)[:160]
                     fallos.append(f"{nombre_slot} ({modelo_actual}): {type(exc).__name__} {detalle}")
+                    if hay_mas_modelos:
+                        continue
                     self.en_reposo[nombre_slot] = time.time() + REPOSO
                     break
 
@@ -727,14 +842,19 @@ class CadenaLLM:
                         msg["tool_calls"] = [herramientas_acc[i] for i in sorted(herramientas_acc)]
                     self._registrar_exito(nombre, modelo_actual)
                     return msg
-                except (APIError, ValueError) as e:
+                except (APIError, ValueError, TimeoutError) as e:
                     codigo = getattr(e, "status_code", None)
                     if (
                         not emitio_texto
                         and not herramientas_acc
-                        and _es_error_modelo_no_encontrado(e)
+                        and codigo not in (401, 403)
+                        and (_es_error_modelo_reintentable(e) or modelo_actual == "gemini-3.5-flash")
                         and idx_modelo + 1 < len(modelos_a_probar)
                     ):
+                        detalle_parcial = _ocultar_claves(str(e), self._claves_activas)[:120]
+                        fallos.append(
+                            f"{nombre} ({modelo_actual}): {codigo or type(e).__name__} {detalle_parcial}"
+                        )
                         idx_modelo += 1
                         continue
                     if (

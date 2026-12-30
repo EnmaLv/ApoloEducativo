@@ -55,6 +55,13 @@ BOTONES_GUIA_COMPLETADA: list[dict[str, str]] = [
     {"id": "ver_estrellas", "texto": "Ver mis estrellas", "icono": "🌟"},
 ]
 
+BOTONES_CHAT_LIBRE: list[dict[str, str]] = [
+    {"id": "pedir_pista", "texto": "Dame otra pista", "icono": "💡"},
+    {"id": "ejemplo_visual", "texto": "Ver ejemplo visual", "icono": "🎨"},
+    {"id": "confirmar_paso", "texto": "Ya lo intenté", "icono": "✅"},
+    {"id": "ver_estrellas", "texto": "Mis estrellas", "icono": "🌟"},
+]
+
 
 class RespuestaTutor(BaseModel):
     """Contrato estructurado de respuesta pedagógica de Apolo Educativo."""
@@ -138,12 +145,14 @@ _PATRON_PIDE_TAREA_RESUELTA = re.compile(
     r"\b(resuelveme|resuelve toda|resuelve la guia|resuelve mi tarea|hazme la tarea|"
     r"haz mi tarea|dame las respuestas|dame todas las respuestas|respuestas listas|"
     r"para copiar|escribeme el ensayo|escribeme el resumen|haz el resumen completo|"
-    r"dime la respuesta final|dame el resultado directo)\b",
+    r"dime la respuesta final|dame el resultado directo|dame el resultado final|"
+    r"resultado final para copiar)\b",
     re.I,
 )
 
 _PATRON_RESPUESTA_RESUELTA_MODELO = re.compile(
-    r"\b(la respuesta correcta es|la respuesta final es|el resultado es|"
+    r"\b(la respuesta correcta es|la respuesta final es|el resultado es|el resultado final es|"
+    r"la solucion es|la solucion final es|"
     r"los sustantivos son|el verbo es|los verbos son|las respuestas son|"
     r"aqui tienes la tarea resuelta|aqui tienes el ensayo completo|"
     r"aqui tienes tu resumen listo|sustantivos\s*:.*verbos?\s*:)\b",
@@ -238,9 +247,18 @@ def _construir_instruccion_sistema(
     accion_boton: str | None,
     guia: dict[str, Any] | None,
     pide_tarea_completa: bool,
+    modo_libre: bool = False,
 ) -> str:
     bloque_guia = ""
-    if isinstance(guia, dict) and guia:
+    if modo_libre:
+        bloque_guia = (
+            "\n## Modo Chat Libre Educativo\n"
+            "- Estás en conversación libre escolar (matemáticas, ciencias, lenguaje, historia, lectura, creatividad u organización).\n"
+            "- Responde con fluidez, cercanía y naturalidad como un tutor socrático amigable (sin rigidez de guía fija).\n"
+            "- Mantén una sola idea breve (<= 40 palabras) y termina con una preguntita amable para que el estudiante piense.\n"
+            "- NUNCA resuelvas la tarea ni des el resultado final listo para copiar.\n"
+        )
+    elif isinstance(guia, dict) and guia:
         titulo = str(guia.get("titulo") or guia.get("nombre") or "").strip()
         objetivo = str(guia.get("objetivo") or guia.get("descripcion") or "").strip()
         pasos = guia.get("pasos") or []
@@ -266,8 +284,8 @@ def _construir_instruccion_sistema(
     regla_anti_resolucion = ""
     if pide_tarea_completa:
         regla_anti_resolucion = (
-            "\nATENCIÓN CRÍTICA: El estudiante pidió que le resuelvas toda la tarea o guía. "
-            "NO le des las respuestas ni identifiques todos los elementos por él. "
+            "\nATENCIÓN CRÍTICA: El estudiante pidió que le resuelvas toda la tarea o le des el resultado final. "
+            "PROHIBIDO entregar el resultado final o las respuestas listas para copiar. "
             "Acompáñalo con cariño empezando SOLO por el Paso 1 con una sola pista pequeña y una pregunta fácil.\n"
         )
 
@@ -278,11 +296,16 @@ def _construir_instruccion_sistema(
     }.get(categoria_evento, "Presenta una sola idea breve y espera confirmación.")
 
     accion_info = f"Acción de botón pulsada: {accion_boton}." if accion_boton else "Sin botón especial."
+    linea_paso = (
+        "- Modalidad: Chat libre educativo paso a paso"
+        if modo_libre
+        else f"- Paso actual: {paso_actual} de {total_pasos}"
+    )
 
     return (
         f"{personalidad}\n\n"
         f"## Estado actual de la sesión\n"
-        f"- Paso actual: {paso_actual} de {total_pasos}\n"
+        f"{linea_paso}\n"
         f"- Situación pedagógica: {nota_evento}\n"
         f"- {accion_info}\n"
         f"{bloque_guia}"
@@ -290,7 +313,7 @@ def _construir_instruccion_sistema(
         f"## Formato de salida OBLIGATORIO (JSON estricto)\n"
         f"Responde ÚNICAMENTE con un objeto JSON válido con estas claves exactas:\n"
         f'{{\n'
-        f'  "mensaje_corto": "Máximo 40 palabras, 1 sola idea clara y cálida, sin resolver la tarea, termina esperando confirmación o intento.",\n'
+        f'  "mensaje_corto": "Máximo 40 palabras, 1 sola idea clara y cálida, sin resolver la tarea ni dar el resultado final, termina invitando a pensar o intentar.",\n'
         f'  "reto_visual": "Apoyo visual breve con emojis o bloques claros (máx 18 palabras) sin dar la solución final.",\n'
         f'  "botones_sugeridos": [\n'
         f'    {{"id": "confirmar_paso", "texto": "Ya hice este paso", "icono": "✅"}},\n'
@@ -310,10 +333,10 @@ def _guia_segura_paso_1(mensaje_usuario: str) -> tuple[str, str]:
             "¡Vamos paso a paso, tú puedes descubrirlo! Primero lee la frase despacio y busca solo quién hace la acción. ¿Qué palabra nombra al personaje o ser?",
             "🔎 Paso 1: [Quién hace la acción] ➜ ❓ | Después buscaremos la acción 🏃",
         )
-    if any(p in norm for p in ("suma", "resta", "multiplica", "divide", "ecuacion", "operacion")):
+    if any(p in norm for p in ("suma", "resta", "multiplica", "divide", "ecuacion", "operacion", "fraccion", "cuanto es")) or re.search(r"\d\s*[+\-*/]\s*\d", mensaje_usuario or ""):
         return (
-            "¡Hagámoslo juntos sin prisa! En el paso 1, escribe aparte los números que aparecen en el problema. ¿Cuáles son los números que ves?",
-            "🔢 Paso 1: Identifica los números ➜ [ ❓ ] y [ ❓ ]",
+            "¡Hagámoslo juntos paso a paso sin darte la respuesta! Primero observa los números o fracciones del problema. ¿Cuáles ves y tienen el mismo denominador?",
+            "🔢 Paso 1: Observa los datos ➜ [ ❓ ] y [ ❓ ]",
         )
     if any(p in norm for p in ("resumen", "ensayo", "redaccion", "cuento", "lectura")):
         return (
@@ -334,9 +357,11 @@ def _respaldo_pedagogico_local(
     accion_boton: str | None,
     guia: dict[str, Any] | None,
     guia_completada: bool,
+    modo_libre: bool = False,
 ) -> dict[str, Any]:
     """Generador pedagógico local determinista cuando no hay conexión o claves LLM."""
-    if guia_completada:
+    botones_base = BOTONES_CHAT_LIBRE if modo_libre else BOTONES_PASO_ESTANDAR
+    if guia_completada and not modo_libre:
         return {
             "mensaje_corto": "¡Excelente trabajo! Completaste todos los pasos con calma y esfuerzo. ¿Quieres explorar una nueva guía educativa?",
             "reto_visual": "🏆 Paso completo: ⭐ ⭐ ⭐ ¡Misión lograda!",
@@ -348,21 +373,28 @@ def _respaldo_pedagogico_local(
         return {
             "mensaje_corto": msg,
             "reto_visual": visual,
-            "botones_sugeridos": BOTONES_PASO_ESTANDAR,
+            "botones_sugeridos": botones_base,
         }
 
     if accion_boton == "ejemplo_visual":
         return {
-            "mensaje_corto": f"Mira este apoyo visual para el paso {paso_actual} de {total_pasos}. Observa cómo se separa una idea pequeña antes de responder. ¿Lo intentamos ahora?",
-            "reto_visual": "🧩 Ejemplo: [Palabra clave] ➜ 🔎 Observar ➜ 💡 Tu idea",
-            "botones_sugeridos": BOTONES_PASO_ESTANDAR,
+            "mensaje_corto": "Mira este ejemplo sencillo: primero separa un solo dato importante y pregúntate qué significa. ¿Qué ves primero tú?",
+            "reto_visual": "🧩 Ejemplo: [1 dato clave] ➜ 🔎 Observar ➜ 💡 Tu idea",
+            "botones_sugeridos": botones_base,
         }
 
     if categoria_evento == "pista_extra" or accion_boton in ("pedir_pista", "repetir_simple"):
         return {
-            "mensaje_corto": f"Seguimos en el paso {paso_actual} de {total_pasos}, sin prisa. Enfócate solo en la primera palabra o dato que te llame la atención. ¿Cuál eliges?",
-            "reto_visual": f"💡 Pista paso {paso_actual}/{total_pasos}: 1 dato a la vez ➜ ❓",
-            "botones_sugeridos": BOTONES_PASO_ESTANDAR,
+            "mensaje_corto": "Vamos sin prisa. Enfócate solo en la primera palabra o número que te llame la atención. ¿Cuál eliges?",
+            "reto_visual": "💡 Pista: 1 dato a la vez ➜ ❓",
+            "botones_sugeridos": botones_base,
+        }
+
+    if modo_libre:
+        return {
+            "mensaje_corto": "¡Me encanta esa pregunta! Vamos a descubrirlo juntos paso a paso. ¿Qué idea o primer dato se te ocurre para empezar?",
+            "reto_visual": "💬 Paso a paso ➜ 💡 Comparte tu primera idea",
+            "botones_sugeridos": BOTONES_CHAT_LIBRE,
         }
 
     # Si hay guía activa con pasos definidos, usar su consigna del paso actual
@@ -458,6 +490,7 @@ class TutorPedagogico:
         estado_sesion: dict[str, Any] | None = None,
         guia: dict[str, Any] | None = None,
         ip: str = "0.0.0.0",
+        modo_libre: bool = False,
     ) -> RespuestaTutor:
         """Procesa un turno del estudiante aplicando todas las garantías de seguridad y pedagogía."""
         # 1. Capa 3: Control de tasa anti-automatización
@@ -472,11 +505,15 @@ class TutorPedagogico:
         # Preparar estado de sesión
         estado = dict(estado_sesion or {})
         estrellas_actuales = max(0, int(estado.get("estrellas", 0) or 0))
-        guia_id = (
-            str(guia.get("id")).strip()
-            if isinstance(guia, dict) and guia.get("id")
-            else (str(estado.get("guia_id")).strip() if estado.get("guia_id") else None)
-        )
+        if modo_libre:
+            guia = None
+            guia_id = None
+        else:
+            guia_id = (
+                str(guia.get("id")).strip()
+                if isinstance(guia, dict) and guia.get("id")
+                else (str(estado.get("guia_id")).strip() if estado.get("guia_id") else None)
+            )
         pasos_guia = guia.get("pasos") if isinstance(guia, dict) and isinstance(guia.get("pasos"), list) else []
         total_bruto = int(estado.get("total_pasos") or (len(pasos_guia) if pasos_guia else 3))
         total_pasos = max(3, min(5, total_bruto))
@@ -543,15 +580,19 @@ class TutorPedagogico:
             gana_estrella = True
             estrellas_totales = estrellas_actuales + 1
             categoria_evento = "refuerzo_positivo"
-            if paso_previo < total_pasos:
+            if modo_libre:
+                paso_actual = paso_previo
+                esperando_confirmacion = True
+                mensaje_logro = "¡Genial, una estrella por tu esfuerzo!"
+            elif paso_previo < total_pasos:
                 paso_actual = paso_previo + 1
                 esperando_confirmacion = True
-                mensaje_logro = "¡Ganaste una estrella brillante por tu esfuerzo en este paso!"
+                mensaje_logro = "¡Genial, una estrella por tu esfuerzo!"
             else:
                 paso_actual = total_pasos
                 esperando_confirmacion = False
                 guia_completada = True
-                mensaje_logro = "¡Ganaste una estrella brillante! Completaste toda la guía paso a paso."
+                mensaje_logro = "¡Genial, completaste la guía y ganaste una estrella!"
         else:
             paso_actual = 1 if pide_tarea else paso_previo
             esperando_confirmacion = True
@@ -569,6 +610,7 @@ class TutorPedagogico:
                     accion_boton=accion,
                     guia=guia,
                     pide_tarea_completa=pide_tarea,
+                    modo_libre=modo_libre,
                 ),
             }
         ]
@@ -606,6 +648,7 @@ class TutorPedagogico:
                 accion_boton=accion,
                 guia=guia,
                 guia_completada=guia_completada,
+                modo_libre=modo_libre,
             )
 
         # 6. Garantías deterministas post-LLM
@@ -622,6 +665,7 @@ class TutorPedagogico:
                 accion_boton=accion,
                 guia=guia,
                 guia_completada=guia_completada,
+                modo_libre=modo_libre,
             )
             mensaje_corto_bruto = respaldo["mensaje_corto"]
             reto_visual_bruto = reto_visual_bruto or respaldo["reto_visual"]
@@ -659,14 +703,28 @@ class TutorPedagogico:
             categoria_evento = "paso_guiado"
 
         mensaje_final = _recortar_palabras(mensaje_sanitizado, MAX_PALABRAS_MENSAJE)
-        reto_final = visual_sanitizado or f"🪜 Paso {paso_actual} de {total_pasos} ➜ ¡Una idea a la vez!"
-        botones_respaldo = BOTONES_GUIA_COMPLETADA if guia_completada else BOTONES_PASO_ESTANDAR
+        reto_final = visual_sanitizado or (
+            "💬 Conversación paso a paso ➜ ¡Una idea a la vez!"
+            if modo_libre
+            else f"🪜 Paso {paso_actual} de {total_pasos} ➜ ¡Una idea a la vez!"
+        )
+        if guia_completada and not modo_libre:
+            botones_respaldo = BOTONES_GUIA_COMPLETADA
+        elif modo_libre:
+            botones_respaldo = BOTONES_CHAT_LIBRE
+        else:
+            botones_respaldo = BOTONES_PASO_ESTANDAR
         botones_finales = _normalizar_botones(botones_brutos, botones_respaldo)
 
-        # Texto para síntesis de voz limpia
+        # Texto para síntesis de voz limpia y natural (sin párrafos repetitivos)
         texto_hablado_base = mensaje_final
         if gana_estrella and logro_sanitizado:
-            texto_hablado_base = f"{logro_sanitizado} {mensaje_final}"
+            frase_estrella = (
+                "¡Genial, completaste la guía y ganaste una estrella!"
+                if guia_completada
+                else "¡Ganaste una estrella!"
+            )
+            texto_hablado_base = f"{frase_estrella} {mensaje_final}"
         texto_voz = para_hablar(texto_hablado_base)
 
         return RespuestaTutor(
