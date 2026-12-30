@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-labelledby="titulo-apolo">
+  <title id="titulo-apolo">Apolo Educativo</title>
+  <rect width="512" height="512" rx="112" fill="#1E3A5F"/>
+  <!-- Halo sereno -->
+  <circle cx="256" cy="256" r="184" fill="#2A9D8F" fill-opacity="0.2"/>
+  <circle cx="256" cy="256" r="152" fill="#F6F8F5"/>
+  <!-- Hoja / orejitas amables de búho/compañero -->
+  <path d="M168 176c0-28 24-44 48-28l40 26 40-26c24-16 48 0 48 28v104c0 54-40 94-88 94s-88-40-88-94V176z" fill="#1E3A5F"/>
+  <!-- Frente calmada -->
+  <path d="M188 212c0-20 18-32 36-32h64c18 0 36 12 36 32v48c0 38-30 68-68 68s-68-30-68-68v-48z" fill="#2A9D8F"/>
+  <!-- Ojos serenos y amigables -->
+  <circle cx="222" cy="238" r="24" fill="#F6F8F5"/>
+  <circle cx="290" cy="238" r="24" fill="#F6F8F5"/>
+  <circle cx="224" cy="238" r="11" fill="#1E3A5F"/>
+  <circle cx="292" cy="238" r="11" fill="#1E3A5F"/>
+  <circle cx="228" cy="233" r="4" fill="#FFFFFF"/>
+  <circle cx="296" cy="233" r="4" fill="#FFFFFF"/>
+  <!-- Sonrisa / pico suave -->
+  <path d="M242 266c6 8 22 8 28 0" fill="none" stroke="#F4A261" stroke-width="10" stroke-linecap="round"/>
+  <!-- Estrella cálida guía -->
+  <path d="M256 96l10 22 24 3-18 16 5 24-21-12-21 12 5-24-18-16 24-3 10-22z" fill="#F4A261"/>
+  <!-- Libro abierto base -->
+  <path d="M168 358c28-14 62-12 88 8 26-20 60-22 88-8v26c-28-12-60-10-88 10-28-20-60-22-88-10v-26z" fill="#F4A261"/>
+</svg>

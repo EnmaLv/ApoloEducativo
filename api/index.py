@@ -1,0 +1,819 @@
+"""API FastAPI Serverless para Apolo Educativo (Vercel + ejecución local).
+
+Expone `app` con todos los endpoints requeridos por la PWA neuro-amigable y el
+webhook del bot/Mini-App de Telegram:
+- `GET /api/salud` (solo configuración pública no sensible)
+- `POST /api/auth/invitado` (acceso 1-toque modo niño con JWT + cookie HttpOnly)
+- `POST /api/auth/oauth` (verificación Firebase OAuth 2.0 o Telegram initData)
+- `GET /api/guias`, `GET /api/guias/{guia_id}`, `POST /api/guias`
+- `GET /api/progreso`, `POST /api/progreso/reiniciar`
+- `POST /api/chat` (flujo paso a paso con escudo, estrellas y persistencia)
+- `POST /api/voz` (audio multipart o base64 -> Gemini STT -> tutor paso a paso)
+- `POST /api/telegram/webhook` (webhook verificado con secreto en tiempo constante)
+"""
+from __future__ import annotations
+
+import base64
+import os
+import re
+from typing import Any
+
+from fastapi import Body, Depends, FastAPI, HTTPException, Query, Request, Response
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from asistente import config, seguridad
+from asistente.canales.telegram import (
+    MAPA_BOTON_A_GUIA,
+    TEXTO_AMIGABLE_POR_ACCION,
+    procesar_update_telegram,
+)
+from asistente.guias import crear_guia_compartible, listar_guias, obtener_guia
+from asistente.llm import CadenaLLM, ErrorLLM
+from asistente.memoria import MemoriaEducativa, obtener_memoria
+from asistente.registro import registrar
+from asistente.seguridad import (
+    ErrorAutenticacion,
+    ErrorLimiteTasa,
+    IdentidadUsuario,
+    autenticar_credencial,
+    emitir_jwt_sesion,
+    verificar_secreto_webhook_telegram,
+    verificar_telegram_init_data,
+    verificar_token_firebase,
+)
+from asistente.tutor import (
+    BOTONES_PASO_ESTANDAR,
+    BOTONES_TEMAS_SEGUROS,
+    RespuestaTutor,
+    TutorPedagogico,
+)
+from asistente.voz.texto import para_hablar
+
+NOMBRE_COOKIE_SESION = "apolo_sesion"
+MAX_AUDIO_BYTES = 6 * 1024 * 1024  # 6 MB límite razonable para notas de voz
+
+# --- Modelos Pydantic de entrada ---------------------------------------------
+
+
+class SolicitudInvitado(BaseModel):
+    """Petición opcional para acceso 1-toque en Modo Niño."""
+
+    nombre: str = Field(default="Explorador", max_length=80)
+    uid_previo: str | None = Field(default=None, max_length=80)
+
+
+class SolicitudOAuth(BaseModel):
+    """Intercambio de credenciales Firebase OAuth 2.0 o Telegram Mini App initData."""
+
+    id_token: str | None = None
+    telegram_init_data: str | None = None
+    nombre: str | None = Field(default=None, max_length=80)
+
+
+class SolicitudReiniciarProgreso(BaseModel):
+    """Petición opcional para reiniciar progreso conservando estrellas."""
+
+    guia_id: str | None = None
+
+
+class SolicitudChat(BaseModel):
+    """Mensaje o toque de botón enviado desde la PWA o cliente web."""
+
+    mensaje: str = Field(default="", max_length=2000)
+    accion_boton: str | None = Field(default=None, max_length=64)
+    guia_id: str | None = Field(default=None, max_length=80)
+    via: str = Field(default="pwa", max_length=32)
+
+
+class SolicitudCrearGuia(BaseModel):
+    """Datos para crear una guía educativa compartible en redes."""
+
+    titulo: str = Field(min_length=3, max_length=120)
+    ambito: str = Field(min_length=2, max_length=40)
+    descripcion_corta: str = Field(min_length=5, max_length=220)
+    icono: str | None = Field(default=None, max_length=16)
+    nivel_neuro: str | None = Field(default=None, max_length=120)
+    pasos: list[Any] = Field(min_length=1, max_length=10)
+
+
+# --- Inicialización de aplicación y servicios compartidos --------------------
+
+
+def _crear_app() -> FastAPI:
+    aplicacion = FastAPI(
+        title="Apolo Educativo API",
+        description="API serverless neuro-amigable para acompañamiento educativo paso a paso.",
+        version="1.0.0",
+    )
+
+    origenes_cors = [
+        "http://localhost:8000",
+        "http://127.0.0.1:8000",
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
+    ]
+    if config.PUBLIC_APP_URL and config.PUBLIC_APP_URL not in origenes_cors:
+        origenes_cors.append(config.PUBLIC_APP_URL)
+
+    aplicacion.add_middleware(
+        CORSMiddleware,
+        allow_origins=origenes_cors,
+        allow_origin_regex=r"https://.*\.vercel\.app",
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    # Conectar almacén de rate-limit al iniciar la app
+    memoria_inicial = obtener_memoria()
+    seguridad.limitador_tasa.configurar_almacen(memoria_inicial)
+
+    aplicacion.state.memoria = memoria_inicial
+    aplicacion.state.llm = None
+    aplicacion.state.tutor = None
+    aplicacion.state.telegram_http_client = None
+    aplicacion.state.telegram_transport = None
+    return aplicacion
+
+
+app = _crear_app()
+
+
+@app.exception_handler(ErrorLimiteTasa)
+async def _manejar_error_limite_tasa(_request: Request, exc: ErrorLimiteTasa) -> JSONResponse:
+    """Convierte cualquier ErrorLimiteTasa en HTTP 429 con Retry-After estándar."""
+    return JSONResponse(
+        status_code=429,
+        headers={"Retry-After": str(exc.retry_after_seg)},
+        content={
+            "detail": exc.mensaje,
+            "retry_after_seg": exc.retry_after_seg,
+        },
+    )
+
+
+def _obtener_memoria_activa() -> MemoriaEducativa:
+    mem = getattr(app.state, "memoria", None)
+    if mem is None:
+        mem = obtener_memoria()
+        app.state.memoria = mem
+        seguridad.limitador_tasa.configurar_almacen(mem)
+    return mem
+
+
+def _obtener_llm_activo() -> CadenaLLM:
+    llm = getattr(app.state, "llm", None)
+    if llm is None:
+        llm = CadenaLLM()
+        app.state.llm = llm
+    return llm
+
+
+def _obtener_tutor_activo() -> TutorPedagogico:
+    tutor = getattr(app.state, "tutor", None)
+    if tutor is None:
+        tutor = TutorPedagogico(
+            llm=_obtener_llm_activo(),
+            limitador=seguridad.limitador_tasa,
+        )
+        app.state.tutor = tutor
+    return tutor
+
+
+# --- Utilidades de HTTP, cookies e identidad ---------------------------------
+
+
+def _extraer_ip(request: Request) -> str:
+    reenviada = request.headers.get("x-forwarded-for", "")
+    if reenviada:
+        primera = reenviada.split(",", 1)[0].strip()
+        if primera:
+            return primera
+    real_ip = request.headers.get("x-real-ip", "").strip()
+    if real_ip:
+        return real_ip
+    if request.client and request.client.host:
+        return str(request.client.host)
+    return "0.0.0.0"
+
+
+def _es_peticion_https(request: Request) -> bool:
+    if config.ES_VERCEL:
+        return True
+    proto = (request.headers.get("x-forwarded-proto") or "").strip().lower()
+    if proto == "https":
+        return True
+    return str(request.url.scheme).lower() == "https"
+
+
+def _establecer_cookie_sesion(response: Response, request: Request, token: str) -> None:
+    response.set_cookie(
+        key=NOMBRE_COOKIE_SESION,
+        value=token,
+        httponly=True,
+        samesite="lax",
+        secure=_es_peticion_https(request),
+        max_age=max(3600, int(config.JWT_EXP_HORAS * 3600)),
+        path="/",
+    )
+
+
+def _sanitizar_uid_invitado_previo(uid_previo: str | None) -> str | None:
+    """Permite reusar únicamente UIDs de invitado (`nino_<alfanum>`) para evitar suplantación."""
+    if not uid_previo:
+        return None
+    candidato = str(uid_previo).strip()
+    if re.fullmatch(r"nino_[a-zA-Z0-9_-]{6,40}", candidato):
+        return candidato
+    return None
+
+
+def obtener_usuario_actual(request: Request) -> IdentidadUsuario:
+    """Dependencia unificada de autenticación (Bearer JWT, cookie HttpOnly o Telegram initData)."""
+    auth_header = request.headers.get("authorization")
+    cookie_token = request.cookies.get(NOMBRE_COOKIE_SESION)
+    telegram_init_data = request.headers.get("x-telegram-init-data")
+    try:
+        return autenticar_credencial(
+            bearer_token=auth_header,
+            cookie_token=cookie_token,
+            telegram_init_data=telegram_init_data,
+        )
+    except ErrorAutenticacion as exc:
+        raise HTTPException(status_code=exc.codigo_http, detail=exc.mensaje) from exc
+
+
+# --- Flujo pedagógico compartido (/api/chat y /api/voz) ----------------------
+
+
+def _respuesta_estrellas_api(
+    estado: dict[str, Any],
+    guia_id: str | None,
+) -> RespuestaTutor:
+    estrellas = max(0, int(estado.get("estrellas") or 0))
+    medallas = list(estado.get("medallas") or [])
+    paso = max(1, int(estado.get("paso_actual") or 1))
+    total = max(3, min(5, int(estado.get("total_pasos") or 3)))
+
+    if estrellas == 0:
+        mensaje = (
+            "Todavía tienes 0 estrellas, ¡pero estás a un solo paso de ganar la primera! "
+            "Cuando termines un paso, toca «Ya hice este paso»."
+        )
+        visual = "✨ 0 estrellas • Tu primera chispa te espera 🌟"
+    elif estrellas == 1:
+        mensaje = "¡Llevas 1 estrella brillante! Lo estás haciendo con mucha calma y valentía. ¿Seguimos?"
+        visual = f"⭐ x1 | Medallas: {', '.join(medallas) if medallas else '¡Muy pronto!'}"
+    else:
+        mensaje = f"¡Increíble esfuerzo! Ya reuniste {estrellas} estrellas avanzando paso a paso."
+        visual = f"🌟 x{estrellas} | Medallas: {', '.join(medallas) if medallas else 'En camino'}"
+
+    return RespuestaTutor(
+        mensaje_corto=mensaje,
+        texto_voz=para_hablar(mensaje),
+        reto_visual=visual,
+        botones_sugeridos=BOTONES_PASO_ESTANDAR if guia_id else BOTONES_TEMAS_SEGUROS,
+        paso_actual=paso,
+        total_pasos=total,
+        esperando_confirmacion=bool(estado.get("esperando_confirmacion", True)),
+        gana_estrella=False,
+        estrellas_totales=estrellas,
+        mensaje_logro="",
+        guia_id=guia_id,
+        bloqueado_seguridad=False,
+        categoria_evento="estrellas",
+    )
+
+
+def _procesar_turno_chat(
+    *,
+    usuario: IdentidadUsuario,
+    mensaje: str,
+    accion_boton: str | None,
+    guia_id: str | None,
+    via: str,
+    ip: str,
+    transcripcion: str | None = None,
+) -> dict[str, Any]:
+    """Ejecuta el ciclo completo de conversación pedagógica y persistencia."""
+    memoria = _obtener_memoria_activa()
+    tutor = _obtener_tutor_activo()
+
+    estado = memoria.obtener_estado_usuario(usuario.uid)
+    if usuario.nombre and not estado.get("nombre"):
+        estado = memoria.guardar_estado_usuario(
+            usuario.uid,
+            {"nombre": usuario.nombre, "rol": usuario.rol},
+        )
+
+    accion_norm = (accion_boton or "").strip().lower() or None
+    guia_id_solicitada = (guia_id or "").strip() or None
+
+    # Si el usuario tocó un botón de tema seguro (ej. "guia_lenguaje"), abrir esa guía
+    if accion_norm in MAPA_BOTON_A_GUIA and not guia_id_solicitada:
+        guia_id_solicitada = MAPA_BOTON_A_GUIA[accion_norm]
+        accion_norm = None
+
+    guia: dict[str, Any] | None = None
+    guia_id_efectiva = guia_id_solicitada or estado.get("guia_activa")
+
+    if guia_id_solicitada and guia_id_solicitada != estado.get("guia_activa"):
+        guia = obtener_guia(guia_id_solicitada, memoria=memoria)
+        if guia is not None:
+            total_guia = max(3, min(5, len(guia.get("pasos") or []) or 3))
+            estado = memoria.guardar_estado_usuario(
+                usuario.uid,
+                {
+                    "guia_activa": guia["id"],
+                    "paso_actual": 1,
+                    "total_pasos": total_guia,
+                    "esperando_confirmacion": False,
+                    "tema_actual": guia.get("titulo", ""),
+                },
+            )
+            guia_id_efectiva = guia["id"]
+    elif guia_id_efectiva:
+        guia = obtener_guia(str(guia_id_efectiva), memoria=memoria)
+
+    # Botón rápido de celebración de estrellas sin alterar el paso actual
+    if accion_norm in ("mis_estrellas", "ver_estrellas"):
+        permitido, retry_after, motivo_tasa = tutor.limitador.verificar(usuario.uid, ip=ip)
+        if not permitido:
+            registrar("tasa_excedida", uid=usuario.uid, motivo=motivo_tasa, retry_after=retry_after)
+            raise ErrorLimiteTasa(
+                "Has enviado muchos mensajes seguidos. Espera un momento y seguimos paso a paso.",
+                retry_after_seg=retry_after,
+            )
+        respuesta_estrellas = _respuesta_estrellas_api(estado, guia_id_efectiva)
+        progreso = memoria.obtener_estado_usuario(usuario.uid)
+        progreso["nueva_medalla"] = None
+        return {
+            "respuesta": respuesta_estrellas.a_dict(),
+            "progreso": progreso,
+            "transcripcion": transcripcion,
+        }
+
+    # Botón de reinicio de guía conservando estrellas
+    if accion_norm == "reiniciar_guia":
+        estado = memoria.limpiar_conversacion(usuario.uid, conservar_estrellas=True)
+        if guia is not None:
+            total_guia = max(3, min(5, len(guia.get("pasos") or []) or 3))
+            estado = memoria.guardar_estado_usuario(
+                usuario.uid,
+                {
+                    "guia_activa": guia["id"],
+                    "paso_actual": 1,
+                    "total_pasos": total_guia,
+                    "esperando_confirmacion": False,
+                    "tema_actual": guia.get("titulo", ""),
+                },
+            )
+
+    texto_mensaje = (mensaje or "").strip()
+    if not texto_mensaje and accion_norm:
+        texto_mensaje = TEXTO_AMIGABLE_POR_ACCION.get(accion_norm, "Quiero continuar paso a paso.")
+    elif not texto_mensaje and guia is not None:
+        texto_mensaje = f"Quiero empezar la guía {guia.get('titulo', '')} paso a paso."
+    elif not texto_mensaje:
+        texto_mensaje = "Hola Apolo, quiero practicar paso a paso."
+
+    estado_para_tutor = dict(estado)
+    if guia_id_efectiva and not estado_para_tutor.get("guia_id"):
+        estado_para_tutor["guia_id"] = guia_id_efectiva
+
+    historial = memoria.obtener_historial(usuario.uid, limite=12)
+
+    respuesta = tutor.responder(
+        uid=usuario.uid,
+        mensaje=texto_mensaje,
+        accion_boton=accion_norm,
+        historial=historial,
+        estado_sesion=estado_para_tutor,
+        guia=guia,
+        ip=ip,
+    )
+
+    nueva_medalla: str | None = None
+    if respuesta.gana_estrella:
+        res_estrella = memoria.sumar_estrella(usuario.uid, 1, motivo=respuesta.mensaje_logro)
+        respuesta.estrellas_totales = int(res_estrella.get("estrellas", respuesta.estrellas_totales))
+        medalla = res_estrella.get("nueva_medalla")
+        if isinstance(medalla, str) and medalla.strip():
+            nueva_medalla = medalla.strip()
+            if nueva_medalla not in respuesta.mensaje_logro:
+                respuesta.mensaje_logro = f"{respuesta.mensaje_logro} ¡Nueva medalla: {nueva_medalla}!".strip()
+                respuesta.texto_voz = para_hablar(f"{respuesta.mensaje_logro} {respuesta.mensaje_corto}")
+
+    # Persistir estado e historial (jamás guardar payloads bloqueados de extracción en el historial)
+    if not respuesta.bloqueado_seguridad:
+        memoria.guardar_estado_usuario(
+            usuario.uid,
+            {
+                "nombre": usuario.nombre or estado.get("nombre") or "Explorador",
+                "rol": usuario.rol,
+                "guia_activa": respuesta.guia_id,
+                "paso_actual": respuesta.paso_actual,
+                "total_pasos": respuesta.total_pasos,
+                "esperando_confirmacion": respuesta.esperando_confirmacion,
+                "tema_actual": (guia or {}).get("titulo") or estado.get("tema_actual") or "",
+            },
+        )
+        memoria.agregar_mensaje(
+            usuario.uid,
+            "usuario",
+            texto_mensaje,
+            via=via,
+            meta={"paso": respuesta.paso_actual},
+        )
+        memoria.agregar_mensaje(
+            usuario.uid,
+            "asistente",
+            respuesta.mensaje_corto,
+            via=via,
+            meta={"paso": respuesta.paso_actual},
+        )
+
+    progreso_actualizado = memoria.obtener_estado_usuario(usuario.uid)
+    progreso_actualizado["nueva_medalla"] = nueva_medalla
+
+    return {
+        "respuesta": respuesta.a_dict(),
+        "progreso": progreso_actualizado,
+        "transcripcion": transcripcion,
+    }
+
+
+# --- Endpoints públicos y de autenticación -----------------------------------
+
+
+@app.get("/api/salud")
+def salud() -> dict[str, Any]:
+    """Devuelve estado del servicio y únicamente configuración pública no sensible."""
+    project_id = (config.FIREBASE_PROJECT_ID or os.getenv("FIREBASE_PROJECT_ID", "")).strip()
+    api_key = (config.FIREBASE_WEB_API_KEY or os.getenv("FIREBASE_WEB_API_KEY", "")).strip()
+    auth_domain = (config.FIREBASE_AUTH_DOMAIN or os.getenv("FIREBASE_AUTH_DOMAIN", "")).strip()
+    if project_id and not auth_domain:
+        auth_domain = f"{project_id}.firebaseapp.com"
+
+    firebase_habilitado = bool(project_id and api_key)
+    telegram_habilitado = bool(
+        (config.TELEGRAM_BOT_TOKEN or os.getenv("TELEGRAM_BOT_TOKEN", "")).strip()
+    )
+    public_app_url = (config.PUBLIC_APP_URL or os.getenv("PUBLIC_APP_URL", "")).strip().rstrip("/")
+
+    return {
+        "estado": "ok",
+        "servicio": "Apolo Educativo",
+        "modo_tutor": config.MODO_TUTOR or "paso_a_paso",
+        "firebase_publico": {
+            "habilitado": firebase_habilitado,
+            "projectId": project_id if firebase_habilitado else "",
+            "apiKey": api_key if firebase_habilitado else "",
+            "authDomain": auth_domain if firebase_habilitado else "",
+        },
+        "telegram_habilitado": telegram_habilitado,
+        "public_app_url": public_app_url,
+    }
+
+
+@app.post("/api/auth/invitado")
+def auth_invitado(
+    request: Request,
+    response: Response,
+    datos: SolicitudInvitado | None = Body(default=None),
+) -> dict[str, Any]:
+    """Acceso 1-toque para Modo Niño: emite JWT HS256 y cookie HttpOnly."""
+    nombre = ((datos.nombre if datos else "") or "Explorador").strip()[:80] or "Explorador"
+    uid_seguro = _sanitizar_uid_invitado_previo(datos.uid_previo if datos else None)
+
+    token = emitir_jwt_sesion(
+        uid=uid_seguro,
+        rol="nino",
+        nombre=nombre,
+        metodo_origen="invitado_1toque",
+    )
+    identidad = seguridad.verificar_jwt_propio(token)
+
+    memoria = _obtener_memoria_activa()
+    progreso = memoria.guardar_estado_usuario(
+        identidad.uid,
+        {"nombre": identidad.nombre, "rol": identidad.rol},
+    )
+
+    _establecer_cookie_sesion(response, request, token)
+    return {
+        "token": token,
+        "usuario": identidad.a_dict(),
+        "progreso": progreso,
+    }
+
+
+@app.post("/api/auth/oauth")
+def auth_oauth(
+    request: Request,
+    response: Response,
+    datos: SolicitudOAuth,
+) -> dict[str, Any]:
+    """Verifica Firebase OAuth 2.0 o Telegram Mini App initData y emite sesión JWT."""
+    try:
+        if datos.telegram_init_data and datos.telegram_init_data.strip():
+            identidad = verificar_telegram_init_data(datos.telegram_init_data)
+        elif datos.id_token and datos.id_token.strip():
+            identidad = verificar_token_firebase(datos.id_token)
+        else:
+            raise HTTPException(
+                status_code=400,
+                detail="Debes proporcionar id_token de Firebase o telegram_init_data de Telegram.",
+            )
+    except ErrorAutenticacion as exc:
+        raise HTTPException(status_code=exc.codigo_http, detail=exc.mensaje) from exc
+
+    if datos.nombre and datos.nombre.strip() and identidad.nombre == "Explorador":
+        identidad = IdentidadUsuario(
+            uid=identidad.uid,
+            rol=identidad.rol,
+            metodo_auth=identidad.metodo_auth,
+            nombre=datos.nombre.strip()[:80],
+            email=identidad.email,
+        )
+
+    token = emitir_jwt_sesion(
+        uid=identidad.uid,
+        rol=identidad.rol,
+        nombre=identidad.nombre,
+        metodo_origen=identidad.metodo_auth,
+        email=identidad.email,
+    )
+
+    memoria = _obtener_memoria_activa()
+    progreso = memoria.guardar_estado_usuario(
+        identidad.uid,
+        {"nombre": identidad.nombre, "rol": identidad.rol},
+    )
+
+    _establecer_cookie_sesion(response, request, token)
+    return {
+        "token": token,
+        "usuario": identidad.a_dict(),
+        "progreso": progreso,
+    }
+
+
+# --- Endpoints de guías educativas compartibles ------------------------------
+
+
+@app.get("/api/guias")
+def obtener_catalogo_guias(
+    ambito: str | None = Query(default=None, max_length=40),
+) -> dict[str, Any]:
+    """Lista las guías integradas y compartibles (público para enlaces `?guia=...`)."""
+    memoria = _obtener_memoria_activa()
+    return {"guias": listar_guias(memoria=memoria, ambito=ambito)}
+
+
+@app.get("/api/guias/{guia_id}")
+def obtener_detalle_guia(guia_id: str) -> dict[str, Any]:
+    """Devuelve el detalle de una guía por ID o HTTP 404 si no existe."""
+    memoria = _obtener_memoria_activa()
+    guia = obtener_guia(guia_id, memoria=memoria)
+    if guia is None:
+        raise HTTPException(status_code=404, detail="No encontramos la guía educativa solicitada.")
+    return {"guia": guia}
+
+
+@app.post("/api/guias", status_code=201)
+def crear_nueva_guia(
+    datos: SolicitudCrearGuia,
+    usuario: IdentidadUsuario = Depends(obtener_usuario_actual),
+) -> dict[str, Any]:
+    """Crea y valida una nueva guía educativa compartible en redes sociales."""
+    memoria = _obtener_memoria_activa()
+    carga = datos.model_dump(exclude_none=True)
+    try:
+        guia_creada = crear_guia_compartible(
+            carga,
+            creador_uid=usuario.uid,
+            memoria=memoria,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return {"guia": guia_creada}
+
+
+# --- Endpoints de progreso del estudiante ------------------------------------
+
+
+@app.get("/api/progreso")
+def obtener_progreso(
+    usuario: IdentidadUsuario = Depends(obtener_usuario_actual),
+) -> dict[str, Any]:
+    """Devuelve el perfil autenticado, sus estrellas/medallas e historial reciente."""
+    memoria = _obtener_memoria_activa()
+    progreso = memoria.obtener_estado_usuario(usuario.uid)
+    historial = memoria.obtener_historial(usuario.uid, limite=20)
+    return {
+        "usuario": usuario.a_dict(),
+        "progreso": progreso,
+        "historial": historial,
+    }
+
+
+@app.post("/api/progreso/reiniciar")
+def reiniciar_progreso(
+    datos: SolicitudReiniciarProgreso | None = Body(default=None),
+    usuario: IdentidadUsuario = Depends(obtener_usuario_actual),
+) -> dict[str, Any]:
+    """Limpia la conversación conservando estrellas y opcionalmente activa una guía en Paso 1."""
+    memoria = _obtener_memoria_activa()
+    progreso = memoria.limpiar_conversacion(usuario.uid, conservar_estrellas=True)
+
+    guia_id = (datos.guia_id or "").strip() if datos and datos.guia_id else ""
+    if guia_id:
+        guia = obtener_guia(guia_id, memoria=memoria)
+        if guia is None:
+            raise HTTPException(status_code=404, detail="La guía indicada para reiniciar no existe.")
+        total_guia = max(3, min(5, len(guia.get("pasos") or []) or 3))
+        progreso = memoria.guardar_estado_usuario(
+            usuario.uid,
+            {
+                "guia_activa": guia["id"],
+                "paso_actual": 1,
+                "total_pasos": total_guia,
+                "esperando_confirmacion": False,
+                "tema_actual": guia.get("titulo", ""),
+            },
+        )
+
+    return {"usuario": usuario.a_dict(), "progreso": progreso}
+
+
+# --- Endpoints del tutor paso a paso (Texto, Botones y Voz) ------------------
+
+
+@app.post("/api/chat")
+def chat_tutor(
+    request: Request,
+    datos: SolicitudChat,
+    usuario: IdentidadUsuario = Depends(obtener_usuario_actual),
+) -> dict[str, Any]:
+    """Procesa un turno educativo de texto o botón y devuelve respuesta estructurada."""
+    return _procesar_turno_chat(
+        usuario=usuario,
+        mensaje=datos.mensaje,
+        accion_boton=datos.accion_boton,
+        guia_id=datos.guia_id,
+        via=(datos.via or "pwa").strip() or "pwa",
+        ip=_extraer_ip(request),
+        transcripcion=None,
+    )
+
+
+def _decodificar_audio_base64(valor: str, mime_defecto: str) -> tuple[bytes, str]:
+    bruto = str(valor or "").strip()
+    mime = (mime_defecto or "audio/webm").strip() or "audio/webm"
+    if bruto.startswith("data:"):
+        cabecera, _, resto = bruto.partition(",")
+        match_mime = re.match(r"data:([^;]+)", cabecera, re.I)
+        if match_mime:
+            mime = match_mime.group(1).strip()
+        bruto = resto.strip()
+    if not bruto:
+        return b"", mime
+    try:
+        return base64.b64decode(bruto, validate=False), mime
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="El audio en base64 está malformado.") from exc
+
+
+@app.post("/api/voz")
+async def chat_voz(
+    request: Request,
+    usuario: IdentidadUsuario = Depends(obtener_usuario_actual),
+) -> dict[str, Any]:
+    """Recibe audio (multipart/form-data o JSON base64), lo transcribe y responde paso a paso."""
+    content_type = (request.headers.get("content-type") or "").lower()
+    audio_bytes = b""
+    mime_type = "audio/webm"
+    guia_id: str | None = None
+
+    if "multipart/form-data" in content_type:
+        formulario = await request.form()
+        archivo = formulario.get("audio")
+        if archivo is None or not hasattr(archivo, "read"):
+            raise HTTPException(status_code=400, detail="Debes adjuntar el archivo de audio en el campo 'audio'.")
+        audio_bytes = await archivo.read()
+        mime_form = str(formulario.get("mime_type") or "").strip()
+        mime_archivo = str(getattr(archivo, "content_type", "") or "").strip()
+        mime_type = mime_form or mime_archivo or "audio/webm"
+        guia_raw = formulario.get("guia_id")
+        guia_id = str(guia_raw).strip() if guia_raw else None
+    else:
+        try:
+            cuerpo = await request.json()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail="Envía audio por multipart/form-data o JSON base64.") from exc
+        if not isinstance(cuerpo, dict) or "audio_base64" not in cuerpo:
+            raise HTTPException(status_code=400, detail="Falta el campo 'audio_base64' en la petición.")
+        audio_bytes, mime_type = _decodificar_audio_base64(
+            str(cuerpo.get("audio_base64") or ""),
+            str(cuerpo.get("mime_type") or "audio/webm"),
+        )
+        guia_raw = cuerpo.get("guia_id")
+        guia_id = str(guia_raw).strip() if guia_raw else None
+
+    if len(audio_bytes) > MAX_AUDIO_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail="El audio es demasiado grande. Intenta una grabación más corta (máximo 6 MB).",
+        )
+
+    memoria = _obtener_memoria_activa()
+    llm = _obtener_llm_activo()
+
+    transcripcion = ""
+    if audio_bytes:
+        try:
+            transcripcion = llm.transcribir_audio(audio_bytes, mime_type=mime_type)
+        except ErrorLLM as exc:
+            registrar("voz_error_llm", uid=usuario.uid, detalle=str(exc)[:120])
+            raise HTTPException(
+                status_code=503,
+                detail="No pude procesar tu audio en este momento. Intenta hablar de nuevo o usa los botones.",
+            ) from exc
+
+    transcripcion_limpia = (transcripcion or "").strip()
+    if not transcripcion_limpia:
+        estado = memoria.obtener_estado_usuario(usuario.uid)
+        paso = max(1, int(estado.get("paso_actual") or 1))
+        total = max(3, min(5, int(estado.get("total_pasos") or 3)))
+        guia_activa = guia_id or estado.get("guia_activa")
+        mensaje_suave = (
+            "No alcancé a escucharte bien. Puedes tocar el micrófono otra vez "
+            "o elegir uno de los botones grandes de abajo."
+        )
+        respuesta_vacia = RespuestaTutor(
+            mensaje_corto=mensaje_suave,
+            texto_voz=para_hablar(mensaje_suave),
+            reto_visual="🎙️ Toca el micrófono y habla despacio, o elige un botón grande 👇",
+            botones_sugeridos=BOTONES_PASO_ESTANDAR if guia_activa else BOTONES_TEMAS_SEGUROS,
+            paso_actual=paso,
+            total_pasos=total,
+            esperando_confirmacion=bool(estado.get("esperando_confirmacion", True)),
+            gana_estrella=False,
+            estrellas_totales=max(0, int(estado.get("estrellas") or 0)),
+            mensaje_logro="",
+            guia_id=guia_activa,
+            bloqueado_seguridad=False,
+            categoria_evento="voz_no_entendida",
+        )
+        return {
+            "respuesta": respuesta_vacia.a_dict(),
+            "progreso": estado,
+            "transcripcion": "",
+        }
+
+    return _procesar_turno_chat(
+        usuario=usuario,
+        mensaje=transcripcion_limpia,
+        accion_boton=None,
+        guia_id=guia_id,
+        via="voz",
+        ip=_extraer_ip(request),
+        transcripcion=transcripcion_limpia,
+    )
+
+
+# --- Webhook del Bot de Telegram ---------------------------------------------
+
+
+@app.post("/api/telegram/webhook")
+async def webhook_telegram(request: Request) -> dict[str, Any]:
+    """Recibe updates del Bot de Telegram verificando el secreto en tiempo constante."""
+    cabecera_secreto = request.headers.get("x-telegram-bot-api-secret-token")
+    if not verificar_secreto_webhook_telegram(cabecera_secreto):
+        raise HTTPException(status_code=403, detail="Secreto de webhook de Telegram inválido.")
+
+    try:
+        payload = await request.json()
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="Payload JSON de Telegram inválido.") from exc
+
+    procesar_update_telegram(
+        payload,
+        tutor=_obtener_tutor_activo(),
+        memoria=_obtener_memoria_activa(),
+        llm=_obtener_llm_activo(),
+        cliente_http=getattr(app.state, "telegram_http_client", None),
+        transport=getattr(app.state, "telegram_transport", None),
+    )
+    return {"ok": True}
+
+
+# --- Montaje de PWA estática para desarrollo local / pruebas -----------------
+
+_DIR_PUBLIC = config.RAIZ / "public"
+if _DIR_PUBLIC.is_dir() and (_DIR_PUBLIC / "index.html").is_file():
+    app.mount("/", StaticFiles(directory=str(_DIR_PUBLIC), html=True), name="pwa")
