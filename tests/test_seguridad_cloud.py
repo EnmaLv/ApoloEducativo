@@ -158,6 +158,7 @@ def test_firebase_rs256_google_y_anonimo_y_rechazos(monkeypatch: pytest.MonkeyPa
         "iat": ahora - 10,
         "exp": ahora + 3600,
         "email": "profe@escuela.edu",
+        "email_verified": True,
         "name": "Profesora Laura",
         "firebase": {"sign_in_provider": "google.com"},
     }

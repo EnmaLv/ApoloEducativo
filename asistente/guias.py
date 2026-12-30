@@ -453,6 +453,10 @@ def listar_guias(
         gid = str(guia.get("id") or "").strip()
         if not gid or gid in combinadas:
             continue
+        try:
+            _validar_sin_inyeccion(guia)
+        except ValueError:
+            continue
         combinadas[gid] = _enriquecer_guia(guia)
 
     resultado = list(combinadas.values())
@@ -482,6 +486,10 @@ def obtener_guia(
     except Exception:
         personalizada = None
     if isinstance(personalizada, dict):
+        try:
+            _validar_sin_inyeccion(personalizada)
+        except ValueError:
+            return None
         return _enriquecer_guia(personalizada)
     return None
 

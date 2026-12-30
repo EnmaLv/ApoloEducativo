@@ -11,9 +11,12 @@ configurados, envía un aviso breve con botones interactivos al chat del creador
 from __future__ import annotations
 
 from email.message import EmailMessage
+import hashlib
+import hmac
 import html
 import os
 import smtplib
+import time
 from typing import Any
 from urllib.parse import quote
 
@@ -48,6 +51,13 @@ def _leer_puerto_smtp() -> int:
         return 465
 
 
+def _limpiar_linea_header(valor: str, max_len: int = 200) -> str:
+    """Elimina CR/LF y caracteres de control para prevenir CRLF Email Header Injection."""
+    texto = str(valor or "").replace("\r", " ").replace("\n", " ")
+    texto = "".join(ch for ch in texto if (ch >= " " and ch != "\x7f") or ch == "\t")
+    return " ".join(texto.split()).strip()[:max_len]
+
+
 def _construir_correo_aprobacion(
     *,
     uid: str,
@@ -58,12 +68,15 @@ def _construir_correo_aprobacion(
     url_rechazar: str,
 ) -> tuple[str, str, str]:
     """Construye asunto, cuerpo HTML editorial y respaldo de texto plano."""
-    nombre_limpio = (nombre or "Docente").strip()[:80] or "Docente"
-    email_limpio = (email or "Sin correo registrado").strip()[:160]
-    uid_limpio = (uid or "").strip()[:120]
-    nota_limpia = (nota or "").strip()[:300]
+    nombre_limpio = _limpiar_linea_header(nombre, 80) or "Docente"
+    email_limpio = _limpiar_linea_header(email, 160) or "Sin correo registrado"
+    uid_limpio = _limpiar_linea_header(uid, 120)
+    nota_limpia = _limpiar_linea_header(nota, 300)
 
-    asunto = f"[Apolo Educativo] Solicitud de acceso docente: {nombre_limpio}"
+    asunto = _limpiar_linea_header(
+        f"[Apolo Educativo] Solicitud de acceso docente: {nombre_limpio}",
+        200,
+    )
 
     nombre_esc = html.escape(nombre_limpio)
     email_esc = html.escape(email_limpio)
@@ -202,15 +215,19 @@ def _enviar_via_resend(
     cuerpo_texto: str,
     http_client: httpx.Client | None = None,
 ) -> bool:
+    from_limpio = _limpiar_linea_header(from_email, 200)
+    destinatario_limpio = _limpiar_linea_header(destinatario, 160)
+    asunto_limpio = _limpiar_linea_header(asunto, 200)
+    reply_to_limpio = _limpiar_linea_header(reply_to, 160)
     carga: dict[str, Any] = {
-        "from": from_email,
-        "to": [destinatario],
-        "subject": asunto,
+        "from": from_limpio,
+        "to": [destinatario_limpio],
+        "subject": asunto_limpio,
         "html": cuerpo_html,
         "text": cuerpo_texto,
     }
-    if reply_to and "@" in reply_to:
-        carga["reply_to"] = reply_to
+    if reply_to_limpio and "@" in reply_to_limpio:
+        carga["reply_to"] = reply_to_limpio
 
     resp = _post_json(
         URL_RESEND_EMAILS,
@@ -239,12 +256,16 @@ def _enviar_via_smtp(
     cuerpo_html: str,
     cuerpo_texto: str,
 ) -> bool:
+    asunto_limpio = _limpiar_linea_header(asunto, 200)
+    user_limpio = _limpiar_linea_header(user, 160)
+    destinatario_limpio = _limpiar_linea_header(destinatario, 160)
+    reply_to_limpio = _limpiar_linea_header(reply_to, 160)
     mensaje = EmailMessage()
-    mensaje["Subject"] = asunto
-    mensaje["From"] = f"Apolo Educativo <{user}>"
-    mensaje["To"] = destinatario
-    if reply_to and "@" in reply_to:
-        mensaje["Reply-To"] = reply_to
+    mensaje["Subject"] = asunto_limpio
+    mensaje["From"] = f"Apolo Educativo <{user_limpio}>"
+    mensaje["To"] = destinatario_limpio
+    if reply_to_limpio and "@" in reply_to_limpio:
+        mensaje["Reply-To"] = reply_to_limpio
     mensaje.set_content(cuerpo_texto)
     mensaje.add_alternative(cuerpo_html, subtype="html")
 
@@ -266,20 +287,48 @@ def _enviar_via_webhook(
     *,
     webhook_url: str,
     webhook_secret: str,
-    destinatario: str,
-    reply_to: str,
+    uid: str,
+    email: str,
+    nombre: str,
+    nota: str,
+    token_aprobar: str,
+    token_rechazar: str,
     asunto: str,
-    cuerpo_html: str,
-    cuerpo_texto: str,
+    reply_to: str,
     http_client: httpx.Client | None = None,
 ) -> bool:
+    uid_limpio = _limpiar_linea_header(uid, 120)
+    email_limpio = _limpiar_linea_header(email, 160)
+    nombre_limpio = _limpiar_linea_header(nombre, 80) or "Docente"
+    nota_limpia = _limpiar_linea_header(nota, 300)
+    tok_aprobar = _limpiar_linea_header(token_aprobar, 4096)
+    tok_rechazar = _limpiar_linea_header(token_rechazar, 4096)
+    asunto_limpio = _limpiar_linea_header(asunto, 200)
+    reply_to_limpio = _limpiar_linea_header(reply_to, 160)
+
+    ts = str(int(time.time()))
+    secreto_limpio = str(webhook_secret or "").strip()
+    if secreto_limpio:
+        mensaje_hmac = f"{ts}.{uid_limpio}.{email_limpio}.{tok_aprobar}.{tok_rechazar}"
+        firma = hmac.new(
+            secreto_limpio.encode("utf-8"),
+            mensaje_hmac.encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()
+    else:
+        firma = ""
+
     carga = {
-        "secret": webhook_secret,
-        "to": destinatario,
-        "subject": asunto,
-        "html": cuerpo_html,
-        "text": cuerpo_texto,
-        "reply_to": reply_to,
+        "timestamp": ts,
+        "signature": firma,
+        "uid": uid_limpio,
+        "email": email_limpio,
+        "nombre": nombre_limpio,
+        "nota": nota_limpia,
+        "token_aprobar": tok_aprobar,
+        "token_rechazar": tok_rechazar,
+        "subject": asunto_limpio,
+        "reply_to": reply_to_limpio,
     }
     resp = _post_json(
         webhook_url,
@@ -345,10 +394,10 @@ def enviar_solicitud_aprobacion_docente(
     http_client: httpx.Client | None = None,
 ) -> dict[str, Any]:
     """Envía al creador una notificación con enlaces firmados para aceptar o rechazar al docente."""
-    uid_limpio = str(uid or "").strip()
-    email_limpio = str(email or "").strip().lower()[:160]
-    nombre_limpio = (str(nombre or "Docente").strip()[:80] or "Docente")
-    nota_limpia = str(nota or "").strip()[:300]
+    uid_limpio = _limpiar_linea_header(uid, 120)
+    email_limpio = _limpiar_linea_header(email, 160).lower()
+    nombre_limpio = _limpiar_linea_header(nombre, 80) or "Docente"
+    nota_limpia = _limpiar_linea_header(nota, 300)
 
     base = (
         (base_url or "").strip()
@@ -428,7 +477,7 @@ def enviar_solicitud_aprobacion_docente(
         except Exception as exc:
             registrar("docente_notificacion_error", canal="smtp", detalle=exc.__class__.__name__)
 
-    # 3) Webhook de correo (ej. Google Apps Script)
+    # 3) Webhook de correo (ej. Google Apps Script) con firma HMAC-SHA256
     webhook_url = _leer_opcion("APOLO_MAIL_WEBHOOK_URL", "")
     if not enviado and webhook_url:
         webhook_secret = _leer_opcion("APOLO_MAIL_WEBHOOK_SECRET", "")
@@ -436,11 +485,14 @@ def enviar_solicitud_aprobacion_docente(
             if _enviar_via_webhook(
                 webhook_url=webhook_url,
                 webhook_secret=webhook_secret,
-                destinatario=destinatario,
-                reply_to=email_limpio,
+                uid=uid_limpio,
+                email=email_limpio,
+                nombre=nombre_limpio,
+                nota=nota_limpia,
+                token_aprobar=tok_aprobar,
+                token_rechazar=tok_rechazar,
                 asunto=asunto,
-                cuerpo_html=cuerpo_html,
-                cuerpo_texto=cuerpo_texto,
+                reply_to=email_limpio,
                 http_client=http_client,
             ):
                 enviado = True

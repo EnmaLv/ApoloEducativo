@@ -4,8 +4,9 @@ rules_version = '2';
 // Assumed Data Model — Apolo Educativo
 // ===============================================================
 //
-// This security rules file enforces strict access control and schema
-// validation for the Apolo Educativo cloud platform (PWA + Serverless API).
+// This security rules file enforces strict access control, RBAC, PII
+// protection, and schema validation for the Apolo Educativo cloud platform
+// (PWA + Serverless API).
 //
 // 1. Collection: apolo_educativo_sesiones
 //    Document ID: {uid} (matches Firebase Auth request.auth.uid)
@@ -14,7 +15,7 @@ rules_version = '2';
 //      - uid: string (required, immutable, must equal {uid} and request.auth.uid)
 //      - nombre: string (required, 0..80 chars) - child/teacher display alias
 //      - rol: string (required, enum: ['nino', 'docente', 'telegram'])
-//             'docente' requires Google OAuth 2.0 sign-in provider ('google.com')
+//             'docente' requires verified teacher approval (isApprovedDocente())
 //      - estrellas: int (required, 0..10000; on update, max +1 per write)
 //      - medallas: list (optional, max 100 items) - earned achievement badges
 //      - guia_activa: string | map | null (optional, <= 120 chars or <= 15 keys)
@@ -31,7 +32,7 @@ rules_version = '2';
 //        with creada_por == request.auth.uid
 //      - update: Strictly approved Google OAuth 2.0 teachers owning the guide
 //        (isApprovedDocente() && resource.data.creada_por == request.auth.uid;
-//        id and creada_por are immutable on update)
+//        id, creada_por, and creada_en are immutable on update)
 //      - delete: Original approved teacher owner or platform admin creator
 //        ((isApprovedDocente() && resource.data.creada_por == request.auth.uid) || isAdminCreator())
 //    Allowed Fields (strict hasOnly):
@@ -46,41 +47,50 @@ rules_version = '2';
 //               map with keys from ['numero', 'consigna', 'pista', 'reto_visual',
 //               'opciones_rapidas'] and required consigna 1..600 chars)
 //      - creada_por: string (required, immutable, must equal request.auth.uid on create)
-//      - creada_en: timestamp | string | number (optional, string <= 64 chars)
+//      - creada_en: timestamp | string | number (optional, immutable if set, string <= 64 chars)
 //      - enlace_compartir: map | null (optional, keys from ['url_directa',
 //               'whatsapp', 'telegram', 'texto_invitacion'])
 //
 // 3. Collection: apolo_educativo_docentes
 //    Document ID: {docUid} (teacher Firebase Auth UID, 2..128 chars)
-//    Access:
-//      - get: Lookup by exact {docUid} (2..128 chars) for status/certificate verification
+//    Access (PII-protected & privilege-escalation hardened):
+//      - get: Strictly document owner (isOwner(docUid)) or platform admin creator
+//        (isAdminCreator()) to protect teacher email PII from external lookup
 //      - list: Strictly platform admin creator (isAdminCreator(), medina.enma1234@gmail.com)
-//        to block enumeration of teacher emails
-//      - create, update: Authenticated users when payload passes isValidDocenteSolicitud
+//      - create:
+//          a) Verified Google OAuth 2.0 applicant registering their OWN {docUid}
+//             with email == request.auth.token.email and estado == 'pendiente'
+//          b) Platform admin creator (isAdminCreator())
+//      - update:
+//          a) Platform admin creator (isAdminCreator()) approving/rejecting
+//             (uid immutable)
+//          b) Verified Google OAuth 2.0 applicant updating their own pending
+//             application while keeping estado == 'pendiente', uid, and email unchanged
 //      - delete: Strictly platform admin creator (isAdminCreator())
 //    Allowed Fields (strict hasOnly):
-//      - uid: string (required, must equal {docUid}, 2..128 chars)
-//      - email: string (required, 3..160 chars)
+//      - uid: string (required, immutable, must equal {docUid}, 2..128 chars)
+//      - email: string (required, immutable for applicants, 3..160 chars)
 //      - nombre: string (required, 1..100 chars)
 //      - estado: string (required, enum: ['pendiente', 'aprobado', 'rechazado'])
 //      - certificado_servidor: string (required, 40..4096 chars) - server-signed certificate
 //      - nota: string (optional, 0..400 chars)
-//      - decidido_por: string (optional, 0..160 chars)
+//      - decidido_por: string (optional, 0..160 chars; empty/absent for applicant self-writes)
 //      - solicitado_en: timestamp | string | number (optional, string <= 64 chars)
 //      - actualizado_en: timestamp | string | number (optional, string <= 64 chars)
 //
 // 4. Collection: apolo_educativo_mochilas
 //    Document ID: {codigo} (short code matching ^AP-[A-Z2-9]{4,8}$)
 //    Access:
-//      - get: Allowed only when {codigo} matches ^AP-[A-Z2-9]{4,8}$ (for cross-device restore)
+//      - get: Allowed only when {codigo} matches ^AP-[A-Z2-9]{4,8}$ (for cross-device restore;
+//        contains signed non-PII game progress JWT)
 //      - list: Forbidden (false) to prevent enumeration of student short codes
-//      - create, update: Authenticated users when {codigo} matches ^AP-[A-Z2-9]{4,8}$
-//        and payload passes isValidMochila
-//      - delete: Forbidden (false)
+//      - create: Authenticated users when {codigo} matches ^AP-[A-Z2-9]{4,8}$
+//        and payload passes isValidMochila (write-once; prevents overwriting existing codes)
+//      - update, delete: Forbidden (false) - short codes are strictly immutable once created
 //    Allowed Fields (strict hasOnly):
-//      - codigo: string (required, must equal {codigo}, matches ^AP-[A-Z2-9]{4,8}$)
-//      - pase: string (required, 20..4096 chars) - server-signed HS256 JWT token
-//      - creado_en: timestamp | string | number (optional, string <= 64 chars)
+//      - codigo: string (required, immutable, must equal {codigo}, matches ^AP-[A-Z2-9]{4,8}$)
+//      - pase: string (required, immutable, 20..4096 chars) - server-signed HS256 JWT token
+//      - creado_en: timestamp | string | number (optional, immutable, string <= 64 chars)
 //
 // 5. Collection: apolo_educativo_ratelimit
 //    Document ID: {bucketId}
@@ -205,12 +215,12 @@ service cloud.firestore {
              data.uid is string &&
              data.uid == uid &&
              data.uid == request.auth.uid &&
-             // Alias & role validation (prevent non-Google users from claiming 'docente')
+             // Alias & role validation (require approved teacher status for 'docente')
              data.nombre is string &&
              data.nombre.size() <= 80 &&
              data.rol is string &&
              data.rol in ['nino', 'docente', 'telegram'] &&
-             (data.rol != 'docente' || isGoogleAuth()) &&
+             (data.rol != 'docente' || isApprovedDocente()) &&
              // Stars bounds
              data.estrellas is int &&
              data.estrellas >= 0 &&
@@ -241,9 +251,10 @@ service cloud.firestore {
              (('estrellas' in oldData && newData.estrellas <= oldData.estrellas + 1) ||
               (!('estrellas' in oldData) && newData.estrellas <= 1)) &&
              // Prevent privilege escalation on role transition
+             (newData.rol != 'docente' || isApprovedDocente()) &&
              (newData.rol == oldData.rol ||
               newData.rol == 'nino' ||
-              (newData.rol == 'docente' && isGoogleAuth()));
+              newData.rol == 'docente');
     }
 
     function isValidGuia(data, guiaId) {
@@ -393,28 +404,48 @@ service cloud.firestore {
                        resource.data.creada_por == request.auth.uid &&
                        request.resource.data.creada_por == resource.data.creada_por &&
                        request.resource.data.id == resource.data.id &&
+                       (!('creada_en' in resource.data) || request.resource.data.creada_en == resource.data.creada_en) &&
                        isValidGuia(request.resource.data, guiaId);
       allow delete: if (isApprovedDocente() && resource.data.creada_por == request.auth.uid) ||
                        isAdminCreator();
     }
 
-    // 3. Teacher Approval Registry (server-certified requests & admin decisions)
+    // 3. Teacher Approval Registry (PII-protected; prevents client self-approval & overwrites)
     match /apolo_educativo_docentes/{docUid} {
-      allow get: if docUid.size() >= 2 && docUid.size() <= 128;
+      allow get: if isOwner(docUid) || isAdminCreator();
       allow list: if isAdminCreator();
-      allow create, update: if isAuthenticated() &&
-                               isValidDocenteSolicitud(request.resource.data, docUid);
+      allow create: if (isAdminCreator() ||
+                        (isGoogleAuth() &&
+                         isOwner(docUid) &&
+                         'email' in request.auth.token &&
+                         'email_verified' in request.auth.token &&
+                         request.auth.token.email_verified == true &&
+                         request.resource.data.email == request.auth.token.email &&
+                         request.resource.data.estado == 'pendiente' &&
+                         (!('decidido_por' in request.resource.data) || request.resource.data.decidido_por == ''))) &&
+                       isValidDocenteSolicitud(request.resource.data, docUid);
+      allow update: if (isAdminCreator() ||
+                        (isGoogleAuth() &&
+                         isOwner(docUid) &&
+                         'email_verified' in request.auth.token &&
+                         request.auth.token.email_verified == true &&
+                         resource.data.estado == 'pendiente' &&
+                         request.resource.data.estado == 'pendiente' &&
+                         request.resource.data.email == resource.data.email &&
+                         (!('decidido_por' in request.resource.data) || request.resource.data.decidido_por == ''))) &&
+                       request.resource.data.uid == resource.data.uid &&
+                       isValidDocenteSolicitud(request.resource.data, docUid);
       allow delete: if isAdminCreator();
     }
 
-    // 4. Cross-Device Student Backpack Short Codes (AP-XXXX -> HS256 JWT pase)
+    // 4. Cross-Device Student Backpack Short Codes (write-once immutable AP-XXXX -> HS256 JWT pase)
     match /apolo_educativo_mochilas/{codigo} {
       allow get: if codigo.matches("^AP-[A-Z2-9]{4,8}$");
       allow list: if false;
-      allow create, update: if isAuthenticated() &&
-                               codigo.matches("^AP-[A-Z2-9]{4,8}$") &&
-                               isValidMochila(request.resource.data, codigo);
-      allow delete: if false;
+      allow create: if isAuthenticated() &&
+                       codigo.matches("^AP-[A-Z2-9]{4,8}$") &&
+                       isValidMochila(request.resource.data, codigo);
+      allow update, delete: if false;
     }
 
     // 5. Server-Managed Rate-Limit Buckets (Admin / Service Account only)

@@ -34,6 +34,7 @@ PROJECT_ID = "apolo-educativo"
 WEB_API_KEY = "AIzaFake"
 UID_DOCENTE_FB = "fb_uid_profe_99"
 TOKEN_DOCENTE_FB = "fb-id-token-docente-rs256-mock"
+TOKEN_ADMIN_FB = "fb-id-token-admin-rs256-mock"
 TOKEN_ANONIMO_FB = "fb-id-token-anonimo-mock"
 
 
@@ -102,10 +103,10 @@ def _crear_nube_mock() -> tuple[httpx.MockTransport, dict[str, dict[str, Any]], 
                 if coleccion == "apolo_educativo_mochilas" and auth != f"Bearer {TOKEN_ANONIMO_FB}":
                     return httpx.Response(403, json={"error": {"message": "Missing anon Bearer"}})
                 if coleccion == "apolo_educativo_docentes" and auth not in (
-                    f"Bearer {TOKEN_ANONIMO_FB}",
                     f"Bearer {TOKEN_DOCENTE_FB}",
+                    f"Bearer {TOKEN_ADMIN_FB}",
                 ):
-                    return httpx.Response(403, json={"error": {"message": "Missing docente/anon Bearer"}})
+                    return httpx.Response(403, json={"error": {"message": "Missing docente/admin Bearer"}})
                 fields = (cuerpo_json or {}).get("fields", {})
                 doc_fs = {
                     "name": f"projects/{PROJECT_ID}/databases/(default)/documents/{coleccion}/{doc_id}",
@@ -116,9 +117,16 @@ def _crear_nube_mock() -> tuple[httpx.MockTransport, dict[str, dict[str, Any]], 
 
             # Lectura individual: GET /{coleccion}/{doc_id}
             if request.method == "GET" and len(partes) == 2:
+                coleccion, doc_id = partes
+                auth = headers.get("authorization", "")
+                if coleccion == "apolo_educativo_docentes" and auth not in (
+                    f"Bearer {TOKEN_DOCENTE_FB}",
+                    f"Bearer {TOKEN_ADMIN_FB}",
+                ):
+                    return httpx.Response(403, json={"error": {"message": "Missing docente/admin Bearer"}})
                 if qs.get("key", [""])[0] != WEB_API_KEY:
                     return httpx.Response(403, json={"error": {"message": "Missing API key"}})
-                clave = f"{partes[0]}/{partes[1]}"
+                clave = f"{coleccion}/{doc_id}"
                 doc_fs = nube.get(clave)
                 if doc_fs is None:
                     return httpx.Response(404, json={"error": {"code": 404, "message": "Not found"}})
@@ -126,7 +134,11 @@ def _crear_nube_mock() -> tuple[httpx.MockTransport, dict[str, dict[str, Any]], 
 
             # Listado de colección: GET /{coleccion}
             if request.method == "GET" and len(partes) == 1:
-                col_prefix = f"{partes[0]}/"
+                coleccion = partes[0]
+                auth = headers.get("authorization", "")
+                if coleccion == "apolo_educativo_docentes" and auth != f"Bearer {TOKEN_ADMIN_FB}":
+                    return httpx.Response(403, json={"error": {"message": "Missing admin Bearer"}})
+                col_prefix = f"{coleccion}/"
                 if qs.get("key", [""])[0] != WEB_API_KEY:
                     return httpx.Response(403, json={"error": {"message": "Missing API key"}})
                 docs = [v for k, v in nube.items() if k.startswith(col_prefix)]
@@ -177,6 +189,15 @@ def entorno_serverless(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
                 metodo_auth="firebase_oauth2",
                 nombre="Profe Marta",
                 email="marta@escuela.edu",
+            )
+        if token == TOKEN_ADMIN_FB:
+            return IdentidadUsuario(
+                uid="fb_uid_admin_creador",
+                rol="docente",
+                metodo_auth="firebase_oauth2",
+                nombre="Enmanuel Admin",
+                email="medina.enma1234@gmail.com",
+                es_admin=True,
             )
         raise seguridad.ErrorAutenticacion("Token Firebase inválido", codigo_http=401)
 
@@ -261,19 +282,40 @@ def test_guias_docentes_persisten_en_firestore_entre_instancias_serverless(
     )
     assert r_forb.status_code == 403
 
-    # Aprobar a Marta en Instancia A (escribe certificado_servidor firmado en apolo_educativo_docentes)
+    # Verificar regla 5/5 en apolo_educativo_docentes: prohibido acceso sin Bearer o con TOKEN_ANONIMO_FB
+    url_doc_docente = (
+        f"https://firestore.googleapis.com/v1/projects/{PROJECT_ID}"
+        f"/databases/(default)/documents/apolo_educativo_docentes/{UID_DOCENTE_FB}?key={WEB_API_KEY}"
+    )
+    assert mem_a.firestore._http.get(url_doc_docente).status_code == 403
+    assert mem_a.firestore._http.get(
+        url_doc_docente,
+        headers={"Authorization": f"Bearer {TOKEN_ANONIMO_FB}"},
+    ).status_code == 403
+    assert mem_a.firestore._http.patch(url_doc_docente, json={"fields": {}}).status_code == 403
+    assert mem_a.firestore._http.patch(
+        url_doc_docente,
+        headers={"Authorization": f"Bearer {TOKEN_ANONIMO_FB}"},
+        json={"fields": {}},
+    ).status_code == 403
+
+    # Aprobar a Marta en Instancia A (escribe certificado_servidor firmado en apolo_educativo_docentes con TOKEN_ADMIN_FB)
     mem_a.guardar_solicitud_docente(
         uid=UID_DOCENTE_FB,
         email="marta@escuela.edu",
         nombre="Profe Marta",
         estado="aprobado",
         decidido_por="medina.enma1234@gmail.com",
+        id_token=TOKEN_ADMIN_FB,
     )
     clave_docente = f"apolo_educativo_docentes/{UID_DOCENTE_FB}"
     assert clave_docente in nube
     doc_docente = ClienteFirestoreREST.documento_a_dict(nube[clave_docente])
     assert doc_docente["estado"] == "aprobado"
     assert doc_docente.get("certificado_servidor")
+
+    reg_marta = mem_a.obtener_solicitud_docente(UID_DOCENTE_FB, id_token=TOKEN_DOCENTE_FB)
+    assert reg_marta is not None and reg_marta["estado"] == "aprobado"
 
     # Ahora sí, Marta publica guía con `X-Firebase-Id-Token` en Instancia A
     r_crear = client_a.post(

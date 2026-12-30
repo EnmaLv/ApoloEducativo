@@ -16,6 +16,7 @@ from __future__ import annotations
 import base64
 from collections import OrderedDict
 import html
+import json
 import os
 import re
 import threading
@@ -376,7 +377,24 @@ def obtener_usuario_actual(request: Request) -> IdentidadUsuario:
         raise HTTPException(status_code=exc.codigo_http, detail=exc.mensaje) from exc
 
 
+def _verificar_limite_tasa_endpoint(
+    clave_uid: str,
+    *,
+    ip: str,
+    mensaje: str = "Demasiadas peticiones seguidas. Espera unos segundos antes de volver a intentarlo.",
+) -> None:
+    """Aplica control de tasa deslizante por UID/IP y lanza ErrorLimiteTasa (HTTP 429)."""
+    permitido, retry_after, motivo_tasa = _obtener_tutor_activo().limitador.verificar(
+        clave_uid,
+        ip=ip,
+    )
+    if not permitido:
+        registrar("tasa_excedida", uid=clave_uid, motivo=motivo_tasa, retry_after=retry_after)
+        raise ErrorLimiteTasa(mensaje, retry_after_seg=retry_after)
+
+
 def obtener_docente_autenticado(
+    request: Request,
     usuario: IdentidadUsuario = Depends(obtener_usuario_actual),
 ) -> IdentidadUsuario:
     """Restringe la creación y estructuración de guías a docentes aprobados con Google OAuth 2.0."""
@@ -395,6 +413,25 @@ def obtener_docente_autenticado(
             status_code=403,
             detail="Solo los docentes autenticados con Google (OAuth 2.0) pueden crear guías educativas.",
         )
+
+    if usuario.estado_docente == "sin_verificar_registro":
+        raw_bearer = (
+            seguridad._limpiar_bearer(request.headers.get("authorization"))
+            or seguridad._limpiar_bearer(request.cookies.get(NOMBRE_COOKIE_SESION))
+            or None
+        )
+        if not (
+            es_correo_admin_docente(usuario.email)
+            or _obtener_memoria_activa().docente_esta_aprobado(
+                usuario.uid,
+                usuario.email,
+                id_token=raw_bearer,
+            )
+        ):
+            raise HTTPException(
+                status_code=403,
+                detail="Tu cuenta docente aún no ha sido aprobada por el administrador.",
+            )
     return usuario
 
 
@@ -402,7 +439,9 @@ def obtener_admin_docente(
     usuario: IdentidadUsuario = Depends(obtener_usuario_actual),
 ) -> IdentidadUsuario:
     """Restringe el panel de aprobación docente exclusivamente al creador autorizado."""
-    if not (usuario.es_admin or es_correo_admin_docente(usuario.email)):
+    if usuario.metodo_auth != "firebase_oauth2" or not (
+        usuario.es_admin or es_correo_admin_docente(usuario.email)
+    ):
         raise HTTPException(
             status_code=403,
             detail="Solo el administrador autorizado puede gestionar solicitudes de acceso docente.",
@@ -709,6 +748,12 @@ def auth_oauth(
     datos: SolicitudOAuth,
 ) -> dict[str, Any]:
     """Verifica Firebase OAuth 2.0 o Telegram Mini App initData y emite sesión JWT."""
+    ip = _extraer_ip(request)
+    _verificar_limite_tasa_endpoint(
+        f"oauth_{ip}",
+        ip=ip,
+        mensaje="Demasiados intentos de inicio de sesión. Espera unos segundos antes de volver a intentarlo.",
+    )
     try:
         if datos.telegram_init_data and datos.telegram_init_data.strip():
             identidad = verificar_telegram_init_data(datos.telegram_init_data)
@@ -751,7 +796,10 @@ def auth_oauth(
             id_token=datos.id_token,
         )
     else:
-        registro = memoria.obtener_solicitud_docente(identidad.uid)
+        registro = memoria.obtener_solicitud_docente(
+            identidad.uid,
+            id_token=datos.id_token,
+        )
         if registro and registro.get("estado") == "aprobado":
             rol_final = "docente"
             estado_docente = "aprobado"
@@ -819,6 +867,30 @@ def auth_oauth(
 # --- Endpoints de aprobación y gestión docente -------------------------------
 
 
+_HEADERS_HTML_DECISION_DOCENTE: dict[str, str] = {
+    "Cache-Control": "no-store",
+    "Referrer-Policy": "no-referrer",
+    "X-Frame-Options": "DENY",
+    "X-Content-Type-Options": "nosniff",
+}
+
+
+def _config_firebase_publico() -> dict[str, Any]:
+    """Lee la configuración pública de Firebase Auth (sin secretos) para vistas HTML."""
+    project_id = (config.FIREBASE_PROJECT_ID or os.getenv("FIREBASE_PROJECT_ID", "")).strip()
+    api_key = (config.FIREBASE_WEB_API_KEY or os.getenv("FIREBASE_WEB_API_KEY", "")).strip()
+    auth_domain = (config.FIREBASE_AUTH_DOMAIN or os.getenv("FIREBASE_AUTH_DOMAIN", "")).strip()
+    if project_id and not auth_domain:
+        auth_domain = f"{project_id}.firebaseapp.com"
+    habilitado = bool(project_id and api_key)
+    return {
+        "habilitado": habilitado,
+        "projectId": project_id if habilitado else "",
+        "apiKey": api_key if habilitado else "",
+        "authDomain": auth_domain if habilitado else "",
+    }
+
+
 def _url_app_publica() -> str:
     return (
         config.PUBLIC_APP_URL
@@ -870,9 +942,24 @@ def solicitar_acceso_docente(
 
     memoria = _obtener_memoria_activa()
     fb_token = (request.headers.get("X-Firebase-Id-Token") or "").strip() or None
-    nota = (datos.nota if datos else "").strip()[:300]
+    nota_raw = datos.nota if datos else ""
+    nota = "".join(
+        ch
+        for ch in str(nota_raw or "")
+        if (ch >= " " and ch != "\x7f") or ch == "\t"
+    )
+    nota = " ".join(nota.split()).strip()[:300]
+    if re.search(r"https?://", nota, re.IGNORECASE):
+        raise HTTPException(
+            status_code=422,
+            detail="La nota breve no debe incluir enlaces web; escribe únicamente tu escuela, grado o materia.",
+        )
 
-    if es_correo_admin_docente(usuario.email) or memoria.docente_esta_aprobado(usuario.uid, usuario.email):
+    if es_correo_admin_docente(usuario.email) or memoria.docente_esta_aprobado(
+        usuario.uid,
+        usuario.email,
+        id_token=fb_token,
+    ):
         es_admin = es_correo_admin_docente(usuario.email)
         nuevo_token = emitir_jwt_sesion(
             uid=usuario.uid,
@@ -966,13 +1053,14 @@ def consultar_estado_docente(
 ) -> dict[str, Any]:
     """Re-consulta en vivo si el administrador ya aprobó al usuario y sincroniza su sesión JWT."""
     memoria = _obtener_memoria_activa()
+    fb_token = (request.headers.get("X-Firebase-Id-Token") or "").strip() or None
 
     if es_correo_admin_docente(usuario.email):
         estado_actual = "aprobado"
         rol_actual = "docente"
         es_admin = True
     else:
-        registro = memoria.obtener_solicitud_docente(usuario.uid)
+        registro = memoria.obtener_solicitud_docente(usuario.uid, id_token=fb_token)
         estado_actual = (
             str(registro.get("estado") or "no_solicitado").strip().lower()
             if registro
@@ -1026,7 +1114,11 @@ def confirmar_decision_docente_vista(
                 f'<a href="{url_app}" style="display:inline-block;background:#1C1917;color:#FFFFFF;text-decoration:none;font-weight:700;padding:12px 20px;border-radius:10px;">Volver a Apolo Educativo</a>'
             ),
         )
-        return HTMLResponse(content=pagina_err, status_code=401, headers={"Cache-Control": "no-store"})
+        return HTMLResponse(
+            content=pagina_err,
+            status_code=401,
+            headers=_HEADERS_HTML_DECISION_DOCENTE,
+        )
 
     nombre_esc = html.escape(str(claims.get("nombre") or "Docente"))
     email_esc = html.escape(str(claims.get("email") or "Sin correo registrado"))
@@ -1055,6 +1147,114 @@ def confirmar_decision_docente_vista(
         texto_secundario = "✅ Prefiero aprobar como Docente"
         valor_secundario = "aprobado"
 
+    fb_cfg = _config_firebase_publico()
+    campo_fb_token = ""
+    bloque_script_fb = ""
+    if fb_cfg["habilitado"]:
+        campo_fb_token = (
+            '\n      <input type="hidden" name="firebase_id_token" id="fb-id-token" value="">'
+            '\n      <input type="hidden" id="accion-override-js" value="">'
+        )
+        fb_config_json = json.dumps(
+            {
+                "apiKey": fb_cfg["apiKey"],
+                "authDomain": fb_cfg["authDomain"],
+                "projectId": fb_cfg["projectId"],
+            }
+        ).replace("</", "<\\/")
+        admin_email_json = json.dumps(obtener_correo_admin_docente()).replace("</", "<\\/")
+        decision_json = json.dumps(decision).replace("</", "<\\/")
+        bloque_script_fb = f"""
+    <p id="fb-auth-estado" style="display:none;margin:14px 0 0 0;font-size:13px;line-height:1.5;color:#44403C;"></p>
+    <script src="https://www.gstatic.com/firebasejs/10.12.5/firebase-app-compat.js"></script>
+    <script src="https://www.gstatic.com/firebasejs/10.12.5/firebase-auth-compat.js"></script>
+    <script>
+      (function () {{
+        var fbConfig = {fb_config_json};
+        var adminEmail = {admin_email_json};
+        var defaultDecision = {decision_json};
+        var form = document.getElementById("form-decidir-docente");
+        var tokenInput = document.getElementById("fb-id-token");
+        var accionHidden = document.getElementById("accion-override-js");
+        var estadoEl = document.getElementById("fb-auth-estado");
+        if (!form || !tokenInput) return;
+
+        function inicializarFirebase() {{
+          if (typeof firebase === "undefined") {{
+            throw new Error("No se pudo cargar Firebase Auth. Recarga la página e intenta de nuevo.");
+          }}
+          if (!firebase.apps || !firebase.apps.length) {{
+            firebase.initializeApp(fbConfig);
+          }}
+          return firebase.auth();
+        }}
+
+        function cargarScript(src) {{
+          return new Promise(function (resolve, reject) {{
+            var s = document.createElement("script");
+            s.src = src;
+            s.onload = resolve;
+            s.onerror = function () {{ reject(new Error("No se pudo cargar la librería de Google Auth.")); }};
+            document.head.appendChild(s);
+          }});
+        }}
+
+        async function asegurarFirebase() {{
+          if (typeof firebase === "undefined") {{
+            await cargarScript("https://www.gstatic.com/firebasejs/10.12.5/firebase-app-compat.js");
+            await cargarScript("https://www.gstatic.com/firebasejs/10.12.5/firebase-auth-compat.js");
+          }}
+          return inicializarFirebase();
+        }}
+
+        try {{
+          if (typeof firebase !== "undefined") {{
+            inicializarFirebase();
+          }}
+        }} catch (_e) {{}}
+
+        form.addEventListener("submit", async function (ev) {{
+          if (tokenInput.value) return;
+          ev.preventDefault();
+          var accionElegida = (ev.submitter && ev.submitter.value) ? ev.submitter.value : defaultDecision;
+          var botones = form.querySelectorAll("button[type='submit']");
+          botones.forEach(function (b) {{ b.disabled = true; }});
+          if (estadoEl) {{
+            estadoEl.style.display = "block";
+            estadoEl.style.color = "#44403C";
+            estadoEl.textContent = "Verificando tu cuenta de administrador con Google...";
+          }}
+          try {{
+            var auth = await asegurarFirebase();
+            var user = auth.currentUser;
+            if (!user || !user.email || user.email.toLowerCase() !== adminEmail) {{
+              var provider = new firebase.auth.GoogleAuthProvider();
+              provider.setCustomParameters({{ prompt: "select_account", login_hint: adminEmail }});
+              var cred = await auth.signInWithPopup(provider);
+              user = cred && cred.user ? cred.user : auth.currentUser;
+            }}
+            if (!user || !user.email || user.email.toLowerCase() !== adminEmail) {{
+              throw new Error("Debes confirmar usando la cuenta de administrador autorizada (" + adminEmail + ").");
+            }}
+            var idToken = await user.getIdToken(true);
+            tokenInput.value = idToken;
+            if (accionHidden) {{
+              accionHidden.name = "accion_override";
+              accionHidden.value = accionElegida;
+            }}
+            form.submit();
+          }} catch (err) {{
+            botones.forEach(function (b) {{ b.disabled = false; }});
+            if (estadoEl) {{
+              estadoEl.style.display = "block";
+              estadoEl.style.color = "#DC2626";
+              estadoEl.textContent = (err && err.message) ? err.message : "No se pudo verificar la cuenta de administrador.";
+            }}
+          }}
+        }});
+      }})();
+    </script>"""
+
     cuerpo = f"""
     <h1 style="margin:0 0 10px 0;font-size:22px;line-height:1.3;">{html.escape(titulo)}</h1>
     <p style="margin:0 0 18px 0;font-size:15px;line-height:1.6;color:#44403C;">
@@ -1065,15 +1265,15 @@ def confirmar_decision_docente_vista(
       <p style="margin:8px 0 0 0;padding-top:8px;border-top:1px solid #ECEAE3;font-size:14px;color:#57534E;"><strong style="color:#1C1917;">Correo:</strong> {email_esc}</p>
       {bloque_nota}
     </section>
-    <form method="post" action="/api/docentes/decidir" style="display:flex;flex-direction:column;gap:12px;">
-      <input type="hidden" name="token" value="{token_esc}">
+    <form id="form-decidir-docente" method="post" action="/api/docentes/decidir" style="display:flex;flex-direction:column;gap:12px;">
+      <input type="hidden" name="token" value="{token_esc}">{campo_fb_token}
       <button type="submit" name="accion_override" value="{decision}" style="width:100%;cursor:pointer;border:none;background:{color_primario};color:#FFFFFF;font-weight:700;font-size:16px;padding:14px 20px;border-radius:12px;">
         {texto_boton}
       </button>
       <button type="submit" name="accion_override" value="{valor_secundario}" style="width:100%;cursor:pointer;border:1px solid #D6D3CB;background:#FFFFFF;color:#44403C;font-weight:600;font-size:14px;padding:11px 16px;border-radius:10px;">
         {texto_secundario}
       </button>
-    </form>
+    </form>{bloque_script_fb}
     """
     pagina = _renderizar_html_docente(
         titulo=titulo,
@@ -1081,13 +1281,19 @@ def confirmar_decision_docente_vista(
         color_badge=color_primario,
         cuerpo_interno=cuerpo,
     )
-    return HTMLResponse(content=pagina, status_code=200, headers={"Cache-Control": "no-store"})
+    return HTMLResponse(
+        content=pagina,
+        status_code=200,
+        headers=_HEADERS_HTML_DECISION_DOCENTE,
+    )
 
 
 @app.post("/api/docentes/decidir", response_class=HTMLResponse)
 def aplicar_decision_docente_vista(
+    request: Request,
     token: str = Form(...),
     accion_override: str | None = Form(default=None),
+    firebase_id_token: str | None = Form(default=None),
 ) -> HTMLResponse:
     """Aplica la decisión firmada (aprobado o rechazado) y muestra página HTML de confirmación."""
     url_app = html.escape(_url_app_publica(), quote=True)
@@ -1104,7 +1310,11 @@ def aplicar_decision_docente_vista(
                 f'<a href="{url_app}" style="display:inline-block;background:#1C1917;color:#FFFFFF;text-decoration:none;font-weight:700;padding:12px 20px;border-radius:10px;">Volver a Apolo Educativo</a>'
             ),
         )
-        return HTMLResponse(content=pagina_err, status_code=401, headers={"Cache-Control": "no-store"})
+        return HTMLResponse(
+            content=pagina_err,
+            status_code=401,
+            headers=_HEADERS_HTML_DECISION_DOCENTE,
+        )
 
     override_limpio = (accion_override or "").strip().lower()
     nuevo_estado = (
@@ -1115,6 +1325,76 @@ def aplicar_decision_docente_vista(
 
     memoria = _obtener_memoria_activa()
     admin_email = obtener_correo_admin_docente()
+    fb_token = (
+        firebase_id_token
+        or request.headers.get("X-Firebase-Id-Token")
+        or ""
+    ).strip() or None
+
+    project_id_activo = (config.FIREBASE_PROJECT_ID or os.getenv("FIREBASE_PROJECT_ID", "")).strip()
+    cliente_fs = getattr(memoria, "firestore", None)
+    tiene_sa = bool(getattr(cliente_fs, "tiene_cuenta_servicio", False))
+    requiere_admin_firebase = bool(
+        project_id_activo
+        and getattr(memoria, "usar_firestore_publico", False)
+        and not tiene_sa
+    )
+
+    id_token_guardar: str | None = None
+    if requiere_admin_firebase or fb_token:
+        if not fb_token:
+            pagina_403 = _renderizar_html_docente(
+                titulo="Confirmación de administrador requerida",
+                badge="Apolo Educativo · Acceso restringido",
+                color_badge="#DC2626",
+                cuerpo_interno=(
+                    '<h1 style="margin:0 0 12px 0;font-size:22px;line-height:1.3;">Se requiere verificación de administrador</h1>'
+                    f'<p style="margin:0 0 22px 0;font-size:15px;line-height:1.6;color:#44403C;">Para guardar esta decisión en la nube, abre el enlace desde tu navegador e inicia sesión con la cuenta de Google administradora (<strong>{html.escape(admin_email)}</strong>).</p>'
+                    f'<a href="{url_app}" style="display:inline-block;background:#1C1917;color:#FFFFFF;text-decoration:none;font-weight:700;padding:12px 20px;border-radius:10px;">Volver a Apolo Educativo</a>'
+                ),
+            )
+            return HTMLResponse(
+                content=pagina_403,
+                status_code=403,
+                headers=_HEADERS_HTML_DECISION_DOCENTE,
+            )
+        try:
+            id_admin = verificar_token_firebase(fb_token)
+        except ErrorAutenticacion:
+            pagina_403 = _renderizar_html_docente(
+                titulo="Sesión de administrador inválida",
+                badge="Apolo Educativo · Acceso restringido",
+                color_badge="#DC2626",
+                cuerpo_interno=(
+                    '<h1 style="margin:0 0 12px 0;font-size:22px;line-height:1.3;">No pudimos verificar tu cuenta Google</h1>'
+                    f'<p style="margin:0 0 22px 0;font-size:15px;line-height:1.6;color:#44403C;">Tu sesión de Google expiró o es inválida. Vuelve a abrir el enlace e inicia sesión con <strong>{html.escape(admin_email)}</strong>.</p>'
+                    f'<a href="{url_app}" style="display:inline-block;background:#1C1917;color:#FFFFFF;text-decoration:none;font-weight:700;padding:12px 20px;border-radius:10px;">Volver a Apolo Educativo</a>'
+                ),
+            )
+            return HTMLResponse(
+                content=pagina_403,
+                status_code=403,
+                headers=_HEADERS_HTML_DECISION_DOCENTE,
+            )
+        if not es_correo_admin_docente(id_admin.email):
+            pagina_403 = _renderizar_html_docente(
+                titulo="Cuenta no autorizada",
+                badge="Apolo Educativo · Acceso denegado",
+                color_badge="#DC2626",
+                cuerpo_interno=(
+                    '<h1 style="margin:0 0 12px 0;font-size:22px;line-height:1.3;">Cuenta Google no autorizada</h1>'
+                    f'<p style="margin:0 0 22px 0;font-size:15px;line-height:1.6;color:#44403C;">Solo la cuenta administradora autorizada (<strong>{html.escape(admin_email)}</strong>) puede aprobar o rechazar solicitudes docentes.</p>'
+                    f'<a href="{url_app}" style="display:inline-block;background:#1C1917;color:#FFFFFF;text-decoration:none;font-weight:700;padding:12px 20px;border-radius:10px;">Volver a Apolo Educativo</a>'
+                ),
+            )
+            return HTMLResponse(
+                content=pagina_403,
+                status_code=403,
+                headers=_HEADERS_HTML_DECISION_DOCENTE,
+            )
+        id_token_guardar = fb_token
+        admin_email = id_admin.email or admin_email
+
     memoria.guardar_solicitud_docente(
         uid=str(claims["sub"]),
         email=str(claims.get("email") or ""),
@@ -1122,6 +1402,7 @@ def aplicar_decision_docente_vista(
         estado=nuevo_estado,
         nota=str(claims.get("nota") or ""),
         decidido_por=admin_email,
+        id_token=id_token_guardar,
     )
     registrar("docente_decision_aplicada", uid=str(claims["sub"]), estado=nuevo_estado, via="correo")
 
@@ -1156,7 +1437,11 @@ def aplicar_decision_docente_vista(
         color_badge=color,
         cuerpo_interno=cuerpo,
     )
-    return HTMLResponse(content=pagina, status_code=200, headers={"Cache-Control": "no-store"})
+    return HTMLResponse(
+        content=pagina,
+        status_code=200,
+        headers=_HEADERS_HTML_DECISION_DOCENTE,
+    )
 
 
 @app.get("/api/docentes/solicitudes")
@@ -1189,7 +1474,7 @@ def decidir_solicitud_docente_admin(
 
     fb_token = (request.headers.get("X-Firebase-Id-Token") or "").strip() or None
     memoria = _obtener_memoria_activa()
-    previo = memoria.obtener_solicitud_docente(datos.uid) or {}
+    previo = memoria.obtener_solicitud_docente(datos.uid, id_token=fb_token) or {}
 
     email_final = (datos.email or str(previo.get("email") or "")).strip().lower()
     nombre_final = (datos.nombre or str(previo.get("nombre") or "Docente")).strip()[:80] or "Docente"
@@ -1237,11 +1522,16 @@ def obtener_detalle_guia(guia_id: str) -> dict[str, Any]:
 
 @app.post("/api/guias/estructurar")
 def estructurar_borrador_guia(
+    request: Request,
     datos: SolicitudEstructurarGuia,
     usuario: IdentidadUsuario = Depends(obtener_docente_autenticado),
 ) -> dict[str, Any]:
     """Genera una vista previa estructurada y pulida por IA sin guardarla todavía."""
-    _ = usuario
+    _verificar_limite_tasa_endpoint(
+        usuario.uid,
+        ip=_extraer_ip(request),
+        mensaje="Has estructurado muchas guías seguidas. Espera unos segundos antes de volver a intentarlo.",
+    )
     llm = _obtener_llm_activo()
     carga = datos.model_dump(exclude_none=True)
     try:
@@ -1258,6 +1548,11 @@ def crear_nueva_guia(
     usuario: IdentidadUsuario = Depends(obtener_docente_autenticado),
 ) -> dict[str, Any]:
     """Crea y valida una nueva guía educativa compartible (con pulido automático IA si aplica)."""
+    _verificar_limite_tasa_endpoint(
+        usuario.uid,
+        ip=_extraer_ip(request),
+        mensaje="Has publicado muchas guías seguidas. Espera unos segundos antes de volver a intentarlo.",
+    )
     memoria = _obtener_memoria_activa()
     carga = datos.model_dump(exclude_none=True)
     carga.pop("firebase_id_token", None)
@@ -1280,7 +1575,11 @@ def crear_nueva_guia(
                 status_code=403,
                 detail="Solo los docentes autenticados con Google (OAuth 2.0) pueden publicar guías educativas.",
             )
-        if not memoria.docente_esta_aprobado(identidad_fb.uid, identidad_fb.email):
+        if not memoria.docente_esta_aprobado(
+            identidad_fb.uid,
+            identidad_fb.email,
+            id_token=fb_token,
+        ):
             raise HTTPException(
                 status_code=403,
                 detail="Tu cuenta docente aún no ha sido aprobada por el administrador para publicar guías educativas.",

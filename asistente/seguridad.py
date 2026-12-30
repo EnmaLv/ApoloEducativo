@@ -607,12 +607,22 @@ def verificar_token_firebase(
     proveedor = str(bloque_firebase.get("sign_in_provider") or "").strip().lower()
     rol = "docente" if proveedor == "google.com" else "nino"
 
+    email_verificado = bool(claims.get("email_verified") is True)
     email = claims.get("email")
-    email_str = str(email).strip() if isinstance(email, str) and email.strip() else None
+    email_str = (
+        str(email).strip()
+        if email_verificado and isinstance(email, str) and email.strip()
+        else None
+    )
     nombre_bruto = str(claims.get("name") or "").strip()
     if not nombre_bruto and email_str:
         nombre_bruto = email_str.split("@", 1)[0]
     nombre = nombre_bruto[:80] or "Explorador"
+    es_admin = bool(
+        proveedor == "google.com"
+        and email_verificado
+        and es_correo_admin_docente(email_str)
+    )
 
     return IdentidadUsuario(
         uid=sub,
@@ -620,6 +630,8 @@ def verificar_token_firebase(
         metodo_auth="firebase_oauth2",
         nombre=nombre,
         email=email_str,
+        estado_docente="sin_verificar_registro",
+        es_admin=es_admin,
     )
 
 

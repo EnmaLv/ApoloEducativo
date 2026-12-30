@@ -2884,8 +2884,21 @@
     }
 
     try {
+      let fbToken = await obtenerFirebaseIdTokenDocente({ silencioso: true });
+      const cfg = estado.salud && estado.salud.firebase_publico;
+      const firebaseHabilitado = Boolean(cfg && cfg.habilitado);
+      if (
+        !fbToken
+        && !silencioso
+        && firebaseHabilitado
+        && estado.usuario
+        && estado.usuario.metodo_auth === "firebase_oauth2"
+      ) {
+        fbToken = await obtenerFirebaseIdTokenDocente({ silencioso: false });
+      }
       const datos = await apiFetch("/api/docentes/estado", {
-        method: "POST"
+        method: "POST",
+        headers: fbToken ? { "X-Firebase-Id-Token": fbToken } : {}
       });
       const aprobado = aplicarRespuestaEstadoDocente(datos);
 
@@ -2949,8 +2962,10 @@
     mostrarEstadoSuave(el["profe-estado-pendiente"], "Enviando tu solicitud al creador de Apolo Educativo…");
 
     try {
+      const fbToken = await obtenerFirebaseIdTokenDocente({ silencioso: true });
       const datos = await apiFetch("/api/docentes/solicitar", {
         method: "POST",
+        headers: fbToken ? { "X-Firebase-Id-Token": fbToken } : {},
         body: JSON.stringify({ nota })
       });
       const aprobado = aplicarRespuestaEstadoDocente(datos);
@@ -3125,8 +3140,8 @@
     );
 
     try {
-      const firebaseIdToken = await obtenerFirebaseIdTokenDocente({ silencioso: true });
-      const headers = firebaseIdToken ? { "X-Firebase-Id-Token": firebaseIdToken } : {};
+      const fbToken = await obtenerFirebaseIdTokenDocente({ silencioso: false });
+      const headers = fbToken ? { "X-Firebase-Id-Token": fbToken } : {};
       await apiFetch("/api/docentes/admin/decidir", {
         method: "POST",
         headers,

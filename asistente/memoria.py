@@ -299,18 +299,12 @@ class ClienteFirestoreREST:
         """Evita viajes HTTP redundantes cuando faltan credenciales para la colección."""
         if self._tiene_auth_efectiva(id_token):
             return
-        if coleccion.endswith("_sesiones") or coleccion.endswith("_ratelimit"):
+        if (
+            coleccion.endswith("_sesiones")
+            or coleccion.endswith("_ratelimit")
+            or coleccion.endswith("_docentes")
+        ):
             raise ErrorFirestore("Firestore requiere credencial autenticada para esta operación.")
-        if coleccion.endswith("_docentes"):
-            if escritura or listado:
-                raise ErrorFirestore(
-                    "Firestore requiere credencial autenticada para listar o escribir en esta colección."
-                )
-            if self._web_api_key:
-                return
-            raise ErrorFirestore(
-                "Falta FIREBASE_WEB_API_KEY o credencial autenticada para leer esta colección."
-            )
         if coleccion.endswith("_guias") or coleccion.endswith("_mochilas"):
             if escritura:
                 raise ErrorFirestore(
@@ -573,7 +567,7 @@ class ClienteFirestoreREST:
             coleccion,
             id_token=id_token,
             escritura=False,
-            listado=True,
+            listado=False,
         )
         cabeceras, params = self._preparar_auth(id_token=id_token)
         try:
@@ -648,7 +642,7 @@ class ClienteFirestoreREST:
             coleccion,
             id_token=id_token,
             escritura=False,
-            listado=True,
+            listado=False,
         )
         cabeceras, params = self._preparar_auth(id_token=id_token)
         params["pageSize"] = str(max(1, min(100, int(limite))))
@@ -1474,13 +1468,34 @@ class MemoriaEducativa:
         copia["estado"] = estado_cert
         return copia
 
-    def obtener_solicitud_docente(self, uid: str) -> dict[str, Any] | None:
+    def _tiene_auth_docentes(self, id_token: str | None = None) -> bool:
+        """True si existe cuenta de servicio o `id_token` autenticado para operar en `_docentes`."""
+        if hasattr(self.firestore, "_tiene_auth_efectiva"):
+            return bool(self.firestore._tiene_auth_efectiva(id_token))
+        return bool(
+            getattr(self.firestore, "tiene_cuenta_servicio", False)
+            or (id_token or getattr(self.firestore, "_id_token_defecto", "") or "").strip()
+        )
+
+    def obtener_solicitud_docente(
+        self,
+        uid: str,
+        *,
+        id_token: str | None = None,
+    ) -> dict[str, Any] | None:
         """Consulta el estado verificado de una solicitud docente (Firestore primero, luego local)."""
         clave = _sanitizar_id_doc(uid)
+        token_limpio = (id_token or "").strip() or None
         with self._lock:
-            if self.usar_firestore or self.usar_firestore_publico:
+            if (self.usar_firestore or self.usar_firestore_publico) and self._tiene_auth_docentes(
+                token_limpio
+            ):
                 try:
-                    remoto = self.firestore.obtener_documento(self._col_docentes, clave)
+                    remoto = self.firestore.obtener_documento(
+                        self._col_docentes,
+                        clave,
+                        id_token=token_limpio,
+                    )
                     if remoto is not None:
                         valido = self._validar_registro_docente(remoto, uid_esperado=clave)
                         if valido is not None:
@@ -1509,16 +1524,25 @@ class MemoriaEducativa:
         if estado_limpio not in ("pendiente", "aprobado", "rechazado"):
             raise ValueError(f"Estado de solicitud docente inválido: {estado_limpio!r}")
 
-        email_limpio = str(email or "").strip().lower()[:160]
+        email_limpio = str(email or "").replace("\r", "").replace("\n", "").strip()[:160]
         nombre_limpio = (str(nombre or "Docente").strip()[:80] or "Docente")
         nota_limpia = str(nota or "").strip()[:300]
         decidido_por_limpio = str(decidido_por or "").strip().lower()[:160]
+        token_escritura = (id_token or "").strip() or None
 
         with self._lock:
             previo = self._local.leer_docente(clave)
-            if previo is None and (self.usar_firestore or self.usar_firestore_publico):
+            if (
+                previo is None
+                and (self.usar_firestore or self.usar_firestore_publico)
+                and self._tiene_auth_docentes(token_escritura)
+            ):
                 try:
-                    previo_remoto = self.firestore.obtener_documento(self._col_docentes, clave)
+                    previo_remoto = self.firestore.obtener_documento(
+                        self._col_docentes,
+                        clave,
+                        id_token=token_escritura,
+                    )
                     if isinstance(previo_remoto, dict):
                         previo = previo_remoto
                 except ErrorFirestore:
@@ -1553,11 +1577,10 @@ class MemoriaEducativa:
 
             self._local.guardar_docente(clave, doc)
 
-            if self.usar_firestore or self.usar_firestore_publico:
+            if (self.usar_firestore or self.usar_firestore_publico) and self._tiene_auth_docentes(
+                token_escritura
+            ):
                 try:
-                    token_escritura = (id_token or "").strip() or None
-                    if not token_escritura and not self.firestore.tiene_credencial_autenticada:
-                        token_escritura = self.firestore.obtener_id_token_anonimo()
                     self.firestore.guardar_documento(
                         self._col_docentes,
                         clave,
@@ -1569,11 +1592,17 @@ class MemoriaEducativa:
 
             return copy.deepcopy(doc)
 
-    def docente_esta_aprobado(self, uid: str, email: str | None = None) -> bool:
+    def docente_esta_aprobado(
+        self,
+        uid: str,
+        email: str | None = None,
+        *,
+        id_token: str | None = None,
+    ) -> bool:
         """Devuelve True si el usuario es el creador administrador o tiene aprobación docente válida."""
         if seguridad.es_correo_admin_docente(email):
             return True
-        reg = self.obtener_solicitud_docente(uid)
+        reg = self.obtener_solicitud_docente(uid, id_token=id_token)
         return bool(reg and reg.get("estado") == "aprobado")
 
     def listar_solicitudes_docentes(
