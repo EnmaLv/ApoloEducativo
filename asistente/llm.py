@@ -1,22 +1,42 @@
-"""Cliente del modelo de lenguaje con cadena de respaldo.
+"""Cliente del modelo de lenguaje con rotación multiclave Gemini, JSON estructurado y voz.
 
-Si un proveedor falla (cuota agotada, modelo retirado, clave mala, sin red),
-se pasa al siguiente. Un proveedor que falla queda "en reposo" unos minutos
-para no perder tiempo reintentándolo en cada mensaje.
+Características principales:
+- Rotación automática multiclave para Gemini usando `config.obtener_claves_gemini()`
+  (`GEMINI_API_KEYS`, `GEMINI_API_KEY`, `GEMINI_API_KEY_1..N`) y respaldo secundario
+  con Groq / OpenRouter si están configurados.
+- Fallback automático de modelo en Gemini ante errores 404/model_not_found
+  (`gemini-2.5-flash`, `gemini-2.0-flash`) antes de poner la clave en reposo.
+- Salida JSON estructurada (`completar_json`) con extracción tolerante de bloques JSON.
+- Transcripción de notas de voz (`transcribir_audio`) vía API REST v1beta de Gemini
+  pasando la clave únicamente en cabecera HTTP (`x-goog-api-key`) y filtrando ruido.
 """
-import base64
-import os
-import time
-from typing import Callable
+from __future__ import annotations
 
+import base64
+import json
+import re
+import time
+from typing import Any, Callable
+
+import httpx
 from openai import APIError, APITimeoutError, OpenAI
 
-from .config import PROVEEDORES, TIEMPO_LLM, obtener_claves
+from . import config
+from .config import PROVEEDORES, TIEMPO_LLM, obtener_claves, obtener_claves_gemini
 from .registro import registrar
+from .voz.texto import es_alucinacion
 
 REPOSO = 120        # segundos que se salta un proveedor tras fallo transitorio
 REPOSO_CUOTA = 900  # segundos (15 min) tras 401/403/429 o cuota agotada
 REPOSO_RAPIDO = 15  # segundos de reposo breve cuando vence un timeout rápido
+
+MODELOS_RESPALDO_GEMINI: tuple[str, ...] = ("gemini-2.5-flash", "gemini-2.0-flash")
+
+INSTRUCCION_TRANSCRIPCION_VOZ = (
+    "Transcribe exactamente lo que dice la voz en español, corrigiendo solo ruidos evidentes "
+    "y siendo comprensivo con pronunciación infantil o pausada. Devuelve únicamente el texto dicho, "
+    "sin comillas ni explicaciones. Si solo hay silencio o ruido ininteligible, devuelve cadena vacía."
+)
 
 _MARCADORES_CUOTA = (
     "quota",
@@ -44,6 +64,39 @@ def _calcular_reposo(error: Exception) -> int:
     return REPOSO
 
 
+def _es_error_modelo_no_encontrado(error: Exception) -> bool:
+    """True si el error indica que el nombre de modelo no existe (404 / model_not_found)."""
+    codigo = getattr(error, "status_code", None)
+    if codigo == 404:
+        return True
+    texto = str(error).lower()
+    return (
+        "model_not_found" in texto
+        or "is not found" in texto
+        or "not found for api version" in texto
+        or "does not exist" in texto
+    )
+
+
+def _es_error_response_format(error: Exception) -> bool:
+    """True si el proveedor rechazó el parámetro `response_format`."""
+    codigo = getattr(error, "status_code", None)
+    if codigo not in (400, 422):
+        return False
+    texto = str(error).lower()
+    return "response_format" in texto or "json_object" in texto or "unsupported" in texto
+
+
+def _modelos_candidatos_slot(nombre_slot: str, modelo_base: str) -> list[str]:
+    """Devuelve la lista ordenada de modelos a probar en un slot (con respaldo para Gemini)."""
+    candidatos = [modelo_base]
+    if _familia_proveedor(nombre_slot) == "gemini":
+        for respaldo in MODELOS_RESPALDO_GEMINI:
+            if respaldo not in candidatos:
+                candidatos.append(respaldo)
+    return candidatos
+
+
 def _ocultar_claves(texto: str, claves: list[str]) -> str:
     """Enmascara cualquier clave configurada para impedir fugas en logs o excepciones."""
     if not texto or not claves:
@@ -55,7 +108,7 @@ def _ocultar_claves(texto: str, claves: list[str]) -> str:
     return resultado
 
 
-def _extraer_texto_contenido(contenido) -> str:
+def _extraer_texto_contenido(contenido: Any) -> str:
     """Extrae texto plano de `content` (str o lista multimodal estilo OpenAI)."""
     if isinstance(contenido, str):
         return contenido
@@ -70,6 +123,59 @@ def _extraer_texto_contenido(contenido) -> str:
     return ""
 
 
+def _extraer_objeto_json(texto: str) -> dict[str, Any]:
+    """Extrae y parsea el primer objeto JSON `{...}` válido desde la salida del modelo."""
+    bruto = (texto or "").strip()
+    if not bruto:
+        raise ValueError("Respuesta JSON vacía del modelo.")
+
+    # Quitar cercas de bloque markdown ```json ... ```
+    bloque = re.search(r"```(?:json)?\s*(\{.*\})\s*```", bruto, flags=re.S | re.I)
+    if bloque:
+        bruto = bloque.group(1).strip()
+
+    try:
+        datos = json.loads(bruto)
+        if isinstance(datos, dict):
+            return datos
+    except json.JSONDecodeError:
+        pass
+
+    # Búsqueda tolerante del primer objeto JSON balanceado `{...}`
+    inicio = bruto.find("{")
+    while inicio != -1:
+        profundidad = 0
+        en_cadena = False
+        escapado = False
+        for idx in range(inicio, len(bruto)):
+            c = bruto[idx]
+            if en_cadena:
+                if escapado:
+                    escapado = False
+                elif c == "\\":
+                    escapado = True
+                elif c == '"':
+                    en_cadena = False
+                continue
+            if c == '"':
+                en_cadena = True
+            elif c == "{":
+                profundidad += 1
+            elif c == "}":
+                profundidad -= 1
+                if profundidad == 0:
+                    fragmento = bruto[inicio : idx + 1]
+                    try:
+                        datos = json.loads(fragmento)
+                        if isinstance(datos, dict):
+                            return datos
+                    except json.JSONDecodeError:
+                        break
+        inicio = bruto.find("{", inicio + 1)
+
+    raise ValueError("No se encontró un objeto JSON válido en la respuesta del modelo.")
+
+
 def resumir_contexto_reciente(
     mensajes: list[dict],
     max_mensajes: int = 12,
@@ -78,7 +184,7 @@ def resumir_contexto_reciente(
     """Formatea los últimos turnos de usuario/asistente como bloque de contexto en texto plano.
 
     Acepta tanto el formato OpenAI (`{"role": "user"|"assistant", "content": ...}`)
-    como el de `Historial.pagina` (`{"rol": "usuario"|"asistente", "texto": ...}`).
+    como el de historial (`{"rol": "usuario"|"asistente", "texto": ...}`).
     """
     if not mensajes or max_mensajes <= 0 or max_chars <= 0:
         return ""
@@ -132,7 +238,7 @@ def resumir_contexto_reciente(
 
 
 class ErrorLLM(Exception):
-    pass
+    """Error cuando ningún proveedor/clave de LLM logra responder."""
 
 
 def mensaje_imagen_usuario(jpeg_bytes: bytes, nota: str = "Captura actual de la pantalla.") -> dict:
@@ -183,7 +289,11 @@ def _quitar_imagenes(mensajes: list[dict]) -> list[dict]:
             continue
 
         if all(isinstance(item, dict) and item.get("type") == "text" for item in restantes):
-            texto = "\n".join(str(item.get("text", "")).strip() for item in restantes if str(item.get("text", "")).strip())
+            texto = "\n".join(
+                str(item.get("text", "")).strip()
+                for item in restantes
+                if str(item.get("text", "")).strip()
+            )
             copia = dict(m)
             copia["content"] = texto
             salida.append(copia)
@@ -195,26 +305,23 @@ def _quitar_imagenes(mensajes: list[dict]) -> list[dict]:
 
 
 def _limpiar(mensajes: list[dict], proveedor: str) -> list[dict]:
-    """Prepara el historial para un proveedor concreto.
-
-    Cada respuesta del modelo se guarda tal cual llegó, con campos propios del
-    proveedor (Gemini adjunta firmas de razonamiento a sus llamadas a
-    herramientas). Esos extras solo se reenvían a quien los generó; a los demás
-    se les manda el mensaje en formato estándar para que no lo rechacen.
-    Los bloques multimodales (`content` como lista en mensajes de usuario) se
-    preservan intactos.
-    """
+    """Prepara el historial eliminando metadatos internos antes de enviarlo al proveedor."""
     salida = []
     for m in mensajes:
         origen = m.get("_proveedor")
         m = {k: v for k, v in m.items() if not k.startswith("_")}
         if m.get("role") == "assistant" and _familia_proveedor(str(origen or "")) != _familia_proveedor(proveedor):
-            limpio = {"role": "assistant", "content": m.get("content") or ""}
+            limpio: dict[str, Any] = {"role": "assistant", "content": m.get("content") or ""}
             if m.get("tool_calls"):
                 limpio["tool_calls"] = [
-                    {"id": tc["id"], "type": "function",
-                     "function": {"name": tc["function"]["name"],
-                                  "arguments": tc["function"]["arguments"]}}
+                    {
+                        "id": tc["id"],
+                        "type": "function",
+                        "function": {
+                            "name": tc["function"]["name"],
+                            "arguments": tc["function"]["arguments"],
+                        },
+                    }
                     for tc in m["tool_calls"]
                 ]
             m = limpio
@@ -222,7 +329,7 @@ def _limpiar(mensajes: list[dict], proveedor: str) -> list[dict]:
     return salida
 
 
-def _acumular_tool_call(acumulador: dict[int, dict], tc) -> None:
+def _acumular_tool_call(acumulador: dict[int, dict], tc: Any) -> None:
     """Reensambla un fragmento de `tool_call` en streaming dentro de `acumulador`."""
     idx = getattr(tc, "index", None)
     if idx is None:
@@ -268,52 +375,93 @@ def _acumular_tool_call(acumulador: dict[int, dict], tc) -> None:
 
 
 class CadenaLLM:
+    """Cadena de proveedores LLM con rotación multiclave Gemini y fallback automático."""
+
     def __init__(self):
-        self.clientes = []
+        self.clientes: list[tuple[str, str, OpenAI]] = []
         self._claves_activas: list[str] = []
+        self._claves_gemini: list[str] = []
+        self._modelo_gemini: str = config.GEMINI_MODEL
+        self._modelos_resueltos: dict[str, str] = {}
+
         for p in PROVEEDORES:
-            claves = obtener_claves(p["clave"])
+            if p["nombre"] == "gemini":
+                claves = obtener_claves_gemini()
+                self._claves_gemini = list(claves)
+                self._modelo_gemini = p["modelo"]
+            else:
+                claves = obtener_claves(p["clave"])
             if not claves:
                 continue
             self._claves_activas.extend(claves)
             if len(claves) == 1:
-                cliente = OpenAI(api_key=claves[0], base_url=p["base_url"],
-                                 timeout=TIEMPO_LLM, max_retries=0)
+                cliente = OpenAI(
+                    api_key=claves[0],
+                    base_url=p["base_url"],
+                    timeout=TIEMPO_LLM,
+                    max_retries=0,
+                )
                 self.clientes.append((p["nombre"], p["modelo"], cliente))
             else:
                 for idx, clave in enumerate(claves):
                     slot_nombre = f"{p['nombre']}#{idx + 1}"
-                    cliente = OpenAI(api_key=clave, base_url=p["base_url"],
-                                     timeout=TIEMPO_LLM, max_retries=0)
+                    cliente = OpenAI(
+                        api_key=clave,
+                        base_url=p["base_url"],
+                        timeout=TIEMPO_LLM,
+                        max_retries=0,
+                    )
                     self.clientes.append((slot_nombre, p["modelo"], cliente))
+
         self.en_reposo: dict[str, float] = {}
-        self.ultimo = None
+        self.ultimo: str | None = None
 
     @property
     def disponibles(self) -> list[str]:
-        return [f"{n} ({m})" for n, m, _ in self.clientes]
+        return [
+            f"{n} ({self._modelos_resueltos.get(n, m)})"
+            for n, m, _ in self.clientes
+        ]
 
-    def _candidatos(self):
+    def _candidatos(self) -> list[tuple[str, str, OpenAI]]:
         ahora = time.time()
         return [c for c in self.clientes if self.en_reposo.get(c[0], 0) < ahora] or self.clientes
+
+    def _modelos_para_slot(self, nombre: str, modelo_inicial: str) -> list[str]:
+        preferido = self._modelos_resueltos.get(nombre, modelo_inicial)
+        return _modelos_candidatos_slot(nombre, preferido)
+
+    def _registrar_exito(self, nombre: str, modelo_usado: str) -> None:
+        self._modelos_resueltos[nombre] = modelo_usado
+        if _familia_proveedor(nombre) == "gemini":
+            self._modelo_gemini = modelo_usado
+        if self.ultimo != nombre:
+            registrar("proveedor", nombre=nombre, modelo=modelo_usado)
+        self.ultimo = nombre
 
     def completar(
         self,
         mensajes: list[dict],
-        herramientas: list[dict],
+        herramientas: list[dict] | None = None,
         timeout_max: float | None = None,
+        temperatura: float = 0.2,
     ) -> dict:
         """Devuelve el mensaje del asistente como dict, con '_proveedor' añadido."""
         if not self.clientes:
-            raise ErrorLLM("No hay ninguna clave de API configurada. Copia .env.example a .env y complétalo.")
+            raise ErrorLLM("No hay ninguna clave de API configurada en el servidor.")
 
         fecha_limite = (time.monotonic() + float(timeout_max)) if timeout_max is not None else None
         es_ruta_rapida = timeout_max is not None and float(timeout_max) <= 5.0
-        fallos = []
-        for nombre, modelo, cliente in self._candidatos():
+        fallos: list[str] = []
+
+        for nombre, modelo_base, cliente in self._candidatos():
+            modelos_a_probar = self._modelos_para_slot(nombre, modelo_base)
+            idx_modelo = 0
             mensajes_intento = mensajes
             reintento_sin_imagen = False
-            while True:
+
+            while idx_modelo < len(modelos_a_probar):
+                modelo_actual = modelos_a_probar[idx_modelo]
                 cliente_llamada = cliente
                 if fecha_limite is not None:
                     restante = fecha_limite - time.monotonic()
@@ -324,29 +472,33 @@ class CadenaLLM:
                         cliente_llamada = cliente.with_options(timeout=timeout_llamada)
                 try:
                     r = cliente_llamada.chat.completions.create(
-                        model=modelo,
+                        model=modelo_actual,
                         messages=_limpiar(mensajes_intento, nombre),
                         tools=herramientas or None,
-                        temperature=0.2,
+                        temperature=temperatura,
                     )
                     if not r.choices:
                         raise ValueError("respuesta vacía")
                     msg = r.choices[0].message.model_dump(exclude_none=True)
                     msg["_proveedor"] = nombre
-                    if self.ultimo != nombre:
-                        registrar("proveedor", nombre=nombre, modelo=modelo)
-                    self.ultimo = nombre
+                    self._registrar_exito(nombre, modelo_actual)
                     return msg
                 except (APIError, ValueError, TimeoutError) as e:
                     codigo = getattr(e, "status_code", None)
-                    if (not reintento_sin_imagen and codigo in (400, 422)
-                            and _tiene_imagenes(mensajes_intento)):
+                    if _es_error_modelo_no_encontrado(e) and idx_modelo + 1 < len(modelos_a_probar):
+                        idx_modelo += 1
+                        continue
+                    if (
+                        not reintento_sin_imagen
+                        and codigo in (400, 422)
+                        and _tiene_imagenes(mensajes_intento)
+                    ):
                         reintento_sin_imagen = True
                         mensajes_intento = _quitar_imagenes(mensajes_intento)
                         continue
                     detalle_err = _ocultar_claves(str(e), self._claves_activas)[:160]
                     motivo = _ocultar_claves(
-                        f"{nombre}: {codigo or type(e).__name__} {detalle_err}",
+                        f"{nombre} ({modelo_actual}): {codigo or type(e).__name__} {detalle_err}",
                         self._claves_activas,
                     )
                     fallos.append(motivo)
@@ -357,34 +509,191 @@ class CadenaLLM:
                         reposo = _calcular_reposo(e)
                     self.en_reposo[nombre] = time.time() + reposo
                     break
+
         raise ErrorLLM("Ningún proveedor respondió:\n  - " + "\n  - ".join(fallos))
+
+    def completar_json(
+        self,
+        mensajes: list[dict],
+        temperatura: float = 0.3,
+        timeout_max: float | None = None,
+    ) -> dict[str, Any]:
+        """Solicita una respuesta JSON estructurada rotando entre claves y proveedores."""
+        if not self.clientes:
+            raise ErrorLLM("No hay ninguna clave de API configurada en el servidor.")
+
+        fecha_limite = (time.monotonic() + float(timeout_max)) if timeout_max is not None else None
+        es_ruta_rapida = timeout_max is not None and float(timeout_max) <= 5.0
+        fallos: list[str] = []
+
+        for nombre, modelo_base, cliente in self._candidatos():
+            modelos_a_probar = self._modelos_para_slot(nombre, modelo_base)
+            idx_modelo = 0
+            usar_response_format = True
+
+            while idx_modelo < len(modelos_a_probar):
+                modelo_actual = modelos_a_probar[idx_modelo]
+                cliente_llamada = cliente
+                if fecha_limite is not None:
+                    restante = fecha_limite - time.monotonic()
+                    if restante <= 0.15:
+                        raise ErrorLLM("Tiempo límite rápido agotado")
+                    timeout_llamada = min(TIEMPO_LLM, max(0.5, restante))
+                    if hasattr(cliente, "with_options"):
+                        cliente_llamada = cliente.with_options(timeout=timeout_llamada)
+                try:
+                    kwargs: dict[str, Any] = {
+                        "model": modelo_actual,
+                        "messages": _limpiar(mensajes, nombre),
+                        "temperature": temperatura,
+                    }
+                    if usar_response_format:
+                        kwargs["response_format"] = {"type": "json_object"}
+                    r = cliente_llamada.chat.completions.create(**kwargs)
+                    if not r.choices:
+                        raise ValueError("respuesta vacía")
+                    contenido = _extraer_texto_contenido(r.choices[0].message.content)
+                    objeto = _extraer_objeto_json(contenido)
+                    self._registrar_exito(nombre, modelo_actual)
+                    return objeto
+                except (APIError, ValueError, TimeoutError) as e:
+                    codigo = getattr(e, "status_code", None)
+                    if _es_error_modelo_no_encontrado(e) and idx_modelo + 1 < len(modelos_a_probar):
+                        idx_modelo += 1
+                        continue
+                    if usar_response_format and _es_error_response_format(e):
+                        usar_response_format = False
+                        continue
+                    detalle_err = _ocultar_claves(str(e), self._claves_activas)[:160]
+                    motivo = _ocultar_claves(
+                        f"{nombre} ({modelo_actual}): {codigo or type(e).__name__} {detalle_err}",
+                        self._claves_activas,
+                    )
+                    fallos.append(motivo)
+                    registrar("fallo_proveedor", detalle=motivo)
+                    if es_ruta_rapida and isinstance(e, (APITimeoutError, TimeoutError)):
+                        reposo = REPOSO_RAPIDO
+                    else:
+                        reposo = _calcular_reposo(e)
+                    self.en_reposo[nombre] = time.time() + reposo
+                    break
+
+        raise ErrorLLM("Ningún proveedor devolvió JSON válido:\n  - " + "\n  - ".join(fallos))
+
+    def transcribir_audio(self, audio_bytes: bytes, mime_type: str = "audio/ogg") -> str:
+        """Transcribe audio infantil en español usando Gemini v1beta REST con rotación multiclave."""
+        if not audio_bytes:
+            return ""
+
+        claves = list(self._claves_gemini) or obtener_claves_gemini()
+        if not claves:
+            raise ErrorLLM("No hay claves de Gemini configuradas para transcribir audio.")
+
+        claves_ocultables = list(set(self._claves_activas + claves))
+        audio_b64 = base64.b64encode(audio_bytes).decode("ascii")
+        mime_limpio = (mime_type or "audio/ogg").split(";", 1)[0].strip() or "audio/ogg"
+        modelos = _modelos_candidatos_slot("gemini", self._modelo_gemini)
+
+        cuerpo = {
+            "contents": [
+                {
+                    "parts": [
+                        {"text": INSTRUCCION_TRANSCRIPCION_VOZ},
+                        {
+                            "inline_data": {
+                                "mime_type": mime_limpio,
+                                "data": audio_b64,
+                            }
+                        },
+                    ]
+                }
+            ],
+            "generationConfig": {"temperature": 0.0},
+        }
+
+        fallos: list[str] = []
+        ahora = time.time()
+        slots_gemini = [
+            (f"gemini#{idx + 1}" if len(claves) > 1 else "gemini", clave)
+            for idx, clave in enumerate(claves)
+        ]
+        candidatos = [s for s in slots_gemini if self.en_reposo.get(s[0], 0) < ahora] or slots_gemini
+
+        for nombre_slot, clave in candidatos:
+            for modelo_actual in modelos:
+                url = (
+                    f"https://generativelanguage.googleapis.com/v1beta/"
+                    f"models/{modelo_actual}:generateContent"
+                )
+                try:
+                    respuesta = httpx.post(
+                        url,
+                        headers={
+                            "x-goog-api-key": clave,
+                            "Content-Type": "application/json",
+                        },
+                        json=cuerpo,
+                        timeout=TIEMPO_LLM,
+                    )
+                    if respuesta.status_code == 404:
+                        continue
+                    if respuesta.status_code >= 400:
+                        detalle = _ocultar_claves(respuesta.text[:160], claves_ocultables)
+                        fallos.append(f"{nombre_slot} ({modelo_actual}): HTTP {respuesta.status_code} {detalle}")
+                        reposo = REPOSO_CUOTA if respuesta.status_code in (401, 403, 429) else REPOSO
+                        self.en_reposo[nombre_slot] = time.time() + reposo
+                        break
+
+                    datos = respuesta.json()
+                    partes_texto: list[str] = []
+                    for cand in datos.get("candidates") or []:
+                        contenido = cand.get("content") or {}
+                        for parte in contenido.get("parts") or []:
+                            t = parte.get("text")
+                            if isinstance(t, str) and t.strip():
+                                partes_texto.append(t.strip())
+                    texto = " ".join(partes_texto).strip().strip("\"'").strip()
+                    self._modelo_gemini = modelo_actual
+                    if not texto or es_alucinacion(texto):
+                        return ""
+                    return texto
+                except Exception as exc:
+                    detalle = _ocultar_claves(str(exc), claves_ocultables)[:160]
+                    fallos.append(f"{nombre_slot} ({modelo_actual}): {type(exc).__name__} {detalle}")
+                    self.en_reposo[nombre_slot] = time.time() + REPOSO
+                    break
+
+        raise ErrorLLM(
+            "No fue posible transcribir el audio:\n  - "
+            + "\n  - ".join(_ocultar_claves(f, claves_ocultables) for f in fallos)
+        )
 
     def completar_stream(
         self,
         mensajes: list[dict],
-        herramientas: list[dict],
+        herramientas: list[dict] | None = None,
         al_texto: Callable[[str], None] | None = None,
     ) -> dict:
-        """Ejecuta la consulta en streaming emitiendo deltas de texto al vuelo.
-
-        Devuelve el mismo formato de dict que `completar()`, incluyendo
-        `content`, `tool_calls` (si hubo) y `_proveedor`.
-        """
+        """Ejecuta la consulta en streaming emitiendo deltas de texto al vuelo."""
         if not self.clientes:
-            raise ErrorLLM("No hay ninguna clave de API configurada. Copia .env.example a .env y complétalo.")
+            raise ErrorLLM("No hay ninguna clave de API configurada en el servidor.")
 
-        fallos = []
-        for nombre, modelo, cliente in self._candidatos():
+        fallos: list[str] = []
+        for nombre, modelo_base, cliente in self._candidatos():
+            modelos_a_probar = self._modelos_para_slot(nombre, modelo_base)
+            idx_modelo = 0
             mensajes_intento = mensajes
             reintento_sin_imagen = False
-            while True:
+
+            while idx_modelo < len(modelos_a_probar):
+                modelo_actual = modelos_a_probar[idx_modelo]
                 contenido_partes: list[str] = []
                 herramientas_acc: dict[int, dict] = {}
                 vio_choice = False
                 emitio_texto = False
                 try:
                     flujo = cliente.chat.completions.create(
-                        model=modelo,
+                        model=modelo_actual,
                         messages=_limpiar(mensajes_intento, nombre),
                         tools=herramientas or None,
                         temperature=0.2,
@@ -409,27 +718,38 @@ class CadenaLLM:
                             _acumular_tool_call(herramientas_acc, tc)
                     if not vio_choice:
                         raise ValueError("respuesta vacía")
-                    msg: dict = {
+                    msg: dict[str, Any] = {
                         "role": "assistant",
                         "content": "".join(contenido_partes),
                         "_proveedor": nombre,
                     }
                     if herramientas_acc:
                         msg["tool_calls"] = [herramientas_acc[i] for i in sorted(herramientas_acc)]
-                    if self.ultimo != nombre:
-                        registrar("proveedor", nombre=nombre, modelo=modelo)
-                    self.ultimo = nombre
+                    self._registrar_exito(nombre, modelo_actual)
                     return msg
                 except (APIError, ValueError) as e:
                     codigo = getattr(e, "status_code", None)
-                    if (not emitio_texto and not herramientas_acc and not reintento_sin_imagen
-                            and codigo in (400, 422) and _tiene_imagenes(mensajes_intento)):
+                    if (
+                        not emitio_texto
+                        and not herramientas_acc
+                        and _es_error_modelo_no_encontrado(e)
+                        and idx_modelo + 1 < len(modelos_a_probar)
+                    ):
+                        idx_modelo += 1
+                        continue
+                    if (
+                        not emitio_texto
+                        and not herramientas_acc
+                        and not reintento_sin_imagen
+                        and codigo in (400, 422)
+                        and _tiene_imagenes(mensajes_intento)
+                    ):
                         reintento_sin_imagen = True
                         mensajes_intento = _quitar_imagenes(mensajes_intento)
                         continue
                     detalle_err = _ocultar_claves(str(e), self._claves_activas)[:160]
                     motivo = _ocultar_claves(
-                        f"{nombre}: {codigo or type(e).__name__} {detalle_err}",
+                        f"{nombre} ({modelo_actual}): {codigo or type(e).__name__} {detalle_err}",
                         self._claves_activas,
                     )
                     if emitio_texto:
@@ -438,4 +758,5 @@ class CadenaLLM:
                     registrar("fallo_proveedor", detalle=motivo, parcial=emitio_texto)
                     self.en_reposo[nombre] = time.time() + _calcular_reposo(e)
                     break
+
         raise ErrorLLM("Ningún proveedor respondió:\n  - " + "\n  - ".join(fallos))

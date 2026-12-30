@@ -1,0 +1,307 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model — Apolo Educativo
+// ===============================================================
+//
+// This security rules file enforces strict access control and schema
+// validation for the Apolo Educativo cloud platform (PWA + Serverless API).
+//
+// 1. Collection: apolo_educativo_sesiones
+//    Document ID: {uid} (matches Firebase Auth request.auth.uid)
+//    Access: Owner-only get, create, update. Client list & delete forbidden.
+//    Allowed Fields (strict hasOnly):
+//      - uid: string (required, immutable, must equal {uid} and request.auth.uid)
+//      - nombre: string (required, 0..80 chars) - child/teacher display alias
+//      - rol: string (required, enum: ['nino', 'docente', 'telegram'])
+//             'docente' requires Google OAuth 2.0 sign-in provider ('google.com')
+//      - estrellas: int (required, 0..10000; on update, max +1 per write)
+//      - medallas: list (optional, max 100 items) - earned achievement badges
+//      - guia_activa: string | map | null (optional, <= 120 chars or <= 15 keys)
+//      - estado_tutor: string | map | null (optional, <= 120 chars or <= 20 keys)
+//      - mensajes: list (required, max 50 items) - bounded recent conversation history
+//      - actualizado_en: timestamp | string | number (optional, string <= 64 chars)
+//
+// 2. Collection: apolo_educativo_guias
+//    Document ID: {guiaId}
+//    Access:
+//      - get, list: Any authenticated user (1-tap anonymous child or Google teacher)
+//      - create: Only authenticated Google OAuth 2.0 users ('google.com')
+//      - update, delete: Only the original creator (resource.data.creada_por == request.auth.uid)
+//    Allowed Fields (strict hasOnly):
+//      - id: string (required, immutable, must equal {guiaId}, 1..120 chars)
+//      - titulo: string (required, 3..120 chars)
+//      - icono: string (optional, 0..40 chars)
+//      - ambito: string (required, enum: ['lenguaje', 'comprension',
+//                'ciencias_glosario', 'organizacion', 'creatividad', 'salud_habitos'])
+//      - nivel_neuro: string | list | null (optional, <= 120 chars or <= 10 tags)
+//      - descripcion_corta: string (optional, 0..300 chars)
+//      - pasos: list (required, 3..5 items; each item bounded string <= 600 or map <= 10 keys)
+//      - creada_por: string (required, immutable, must equal request.auth.uid on create)
+//      - creada_en: timestamp | string | number (optional, immutable once set, string <= 64 chars)
+//      - enlace_compartir: string | map | null (optional, safe http/https/?guia= URL or social share map)
+//
+// 3. Collection: apolo_educativo_ratelimit
+//    Document ID: {bucketId}
+//    Access: Completely denied to client SDKs (Admin SDK / Vercel backend only).
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function isGoogleAuth() {
+      return isAuthenticated() &&
+             'firebase' in request.auth.token &&
+             'sign_in_provider' in request.auth.token.firebase &&
+             request.auth.token.firebase.sign_in_provider == 'google.com';
+    }
+
+    function hasRequiredFields(data, fields) {
+      return data.keys().hasAll(fields);
+    }
+
+    function hasOnlyAllowedFields(data, fields) {
+      return data.keys().hasOnly(fields);
+    }
+
+    function isValidTimestampOrIso(val) {
+      return val is timestamp ||
+             (val is string && val.size() <= 64) ||
+             (val is number && val >= 0);
+    }
+
+    function isValidShareLink(urlStr) {
+      return urlStr is string &&
+             urlStr.size() <= 1024 &&
+             (urlStr == '' ||
+              urlStr.matches("^https://.*") ||
+              urlStr.matches("^http://.*") ||
+              urlStr.matches("^/\\?.*") ||
+              urlStr.matches("^\\?.*"));
+    }
+
+    function isValidEnlaceCompartir(enlace) {
+      return enlace == null ||
+             isValidShareLink(enlace) ||
+             (enlace is map &&
+              enlace.keys().hasOnly(['url_directa', 'whatsapp', 'telegram', 'texto_invitacion']) &&
+              (!('url_directa' in enlace) || isValidShareLink(enlace.url_directa)) &&
+              (!('whatsapp' in enlace) || isValidShareLink(enlace.whatsapp)) &&
+              (!('telegram' in enlace) || isValidShareLink(enlace.telegram)) &&
+              (!('texto_invitacion' in enlace) || (
+                enlace.texto_invitacion is string && enlace.texto_invitacion.size() <= 600
+              )));
+    }
+
+    function isValidEstadoTutor(estado) {
+      return estado == null ||
+             (estado is string && estado.size() <= 120) ||
+             (estado is map &&
+              estado.keys().size() <= 20 &&
+              (!('tema_actual' in estado) || (
+                estado.tema_actual is string && estado.tema_actual.size() <= 300
+              )));
+    }
+
+    function isValidMensajeItem(item) {
+      return (item is map &&
+              item.keys().size() <= 15 &&
+              (!('texto' in item) || (item.texto is string && item.texto.size() <= 4000))) ||
+             (item is string && item.size() <= 4000);
+    }
+
+    function isValidPaso(paso) {
+      return (paso is string && paso.size() >= 1 && paso.size() <= 600) ||
+             (paso is map &&
+              paso.keys().size() >= 1 &&
+              paso.keys().size() <= 10 &&
+              (!('consigna' in paso) || (paso.consigna is string && paso.consigna.size() <= 600)));
+    }
+
+    // ===============================================================
+    // Domain Validators (Invoked on BOTH create and update)
+    // ===============================================================
+
+    function isValidSesion(data, uid) {
+      let allowedFields = [
+        'uid',
+        'nombre',
+        'rol',
+        'estrellas',
+        'medallas',
+        'guia_activa',
+        'estado_tutor',
+        'mensajes',
+        'actualizado_en'
+      ];
+      let requiredFields = ['uid', 'nombre', 'rol', 'estrellas', 'mensajes'];
+
+      return hasOnlyAllowedFields(data, allowedFields) &&
+             hasRequiredFields(data, requiredFields) &&
+             // Identity & ownership binding
+             data.uid is string &&
+             data.uid == uid &&
+             data.uid == request.auth.uid &&
+             // Alias & role validation (prevent non-Google users from claiming 'docente')
+             data.nombre is string &&
+             data.nombre.size() <= 80 &&
+             data.rol is string &&
+             data.rol in ['nino', 'docente', 'telegram'] &&
+             (data.rol != 'docente' || isGoogleAuth()) &&
+             // Stars bounds
+             data.estrellas is int &&
+             data.estrellas >= 0 &&
+             data.estrellas <= 10000 &&
+             // Messages list & element bounds
+             data.mensajes is list &&
+             data.mensajes.size() <= 50 &&
+             (data.mensajes.size() == 0 || (
+               isValidMensajeItem(data.mensajes[0]) &&
+               isValidMensajeItem(data.mensajes[data.mensajes.size() - 1])
+             )) &&
+             // Optional fields strict type & size bounds
+             (!('medallas' in data) || (
+               data.medallas is list && data.medallas.size() <= 100
+             )) &&
+             (!('guia_activa' in data) ||
+               data.guia_activa == null ||
+               (data.guia_activa is string && data.guia_activa.size() <= 120) ||
+               (data.guia_activa is map && data.guia_activa.keys().size() <= 15)
+             ) &&
+             (!('estado_tutor' in data) || isValidEstadoTutor(data.estado_tutor)) &&
+             (!('actualizado_en' in data) || isValidTimestampOrIso(data.actualizado_en));
+    }
+
+    function isValidSesionUpdate(newData, oldData) {
+      return newData.uid == oldData.uid &&
+             // Prevent arbitrary star inflation (+1 max per client update)
+             (('estrellas' in oldData && newData.estrellas <= oldData.estrellas + 1) ||
+              (!('estrellas' in oldData) && newData.estrellas <= 1)) &&
+             // Prevent privilege escalation on role transition
+             (newData.rol == oldData.rol ||
+              newData.rol == 'nino' ||
+              (newData.rol == 'docente' && isGoogleAuth()));
+    }
+
+    function isValidGuia(data, guiaId) {
+      let allowedFields = [
+        'id',
+        'titulo',
+        'icono',
+        'ambito',
+        'nivel_neuro',
+        'descripcion_corta',
+        'pasos',
+        'creada_por',
+        'creada_en',
+        'enlace_compartir'
+      ];
+      let requiredFields = ['id', 'titulo', 'ambito', 'pasos', 'creada_por'];
+      let allowedAmbitos = [
+        'lenguaje',
+        'comprension',
+        'ciencias_glosario',
+        'organizacion',
+        'creatividad',
+        'salud_habitos'
+      ];
+
+      return hasOnlyAllowedFields(data, allowedFields) &&
+             hasRequiredFields(data, requiredFields) &&
+             data.id is string &&
+             data.id == guiaId &&
+             data.id.size() >= 1 &&
+             data.id.size() <= 120 &&
+             data.titulo is string &&
+             data.titulo.size() >= 3 &&
+             data.titulo.size() <= 120 &&
+             data.ambito is string &&
+             data.ambito in allowedAmbitos &&
+             // Steps list (3..5 steps) with full per-element validation
+             data.pasos is list &&
+             data.pasos.size() >= 3 &&
+             data.pasos.size() <= 5 &&
+             isValidPaso(data.pasos[0]) &&
+             isValidPaso(data.pasos[1]) &&
+             isValidPaso(data.pasos[2]) &&
+             (data.pasos.size() < 4 || isValidPaso(data.pasos[3])) &&
+             (data.pasos.size() < 5 || isValidPaso(data.pasos[4])) &&
+             // Author UID validation
+             data.creada_por is string &&
+             data.creada_por.size() >= 1 &&
+             data.creada_por.size() <= 128 &&
+             // Optional fields strict type & size bounds
+             (!('icono' in data) || (
+               data.icono is string && data.icono.size() <= 40
+             )) &&
+             (!('nivel_neuro' in data) ||
+               data.nivel_neuro == null ||
+               (data.nivel_neuro is string && data.nivel_neuro.size() <= 120) ||
+               (data.nivel_neuro is list && data.nivel_neuro.size() <= 10)
+             ) &&
+             (!('descripcion_corta' in data) || (
+               data.descripcion_corta is string && data.descripcion_corta.size() <= 300
+             )) &&
+             (!('creada_en' in data) || isValidTimestampOrIso(data.creada_en)) &&
+             (!('enlace_compartir' in data) || isValidEnlaceCompartir(data.enlace_compartir));
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    // 1. User Sessions (chat memory, step-by-step tutor state, stars & medals)
+    match /apolo_educativo_sesiones/{uid} {
+      allow get: if isOwner(uid);
+      allow list: if false;
+      allow create: if isOwner(uid) &&
+                       isValidSesion(request.resource.data, uid);
+      allow update: if isOwner(uid) &&
+                       isValidSesion(request.resource.data, uid) &&
+                       isValidSesionUpdate(request.resource.data, resource.data);
+      allow delete: if false;
+    }
+
+    // 2. Shareable Educational Guides (?guia=<id>)
+    match /apolo_educativo_guias/{guiaId} {
+      allow get, list: if isAuthenticated();
+      allow create: if isGoogleAuth() &&
+                       request.resource.data.creada_por == request.auth.uid &&
+                       isValidGuia(request.resource.data, guiaId);
+      allow update: if isAuthenticated() &&
+                       resource.data.creada_por == request.auth.uid &&
+                       request.resource.data.creada_por == resource.data.creada_por &&
+                       request.resource.data.id == resource.data.id &&
+                       (!('creada_en' in resource.data) || (
+                         'creada_en' in request.resource.data &&
+                         request.resource.data.creada_en == resource.data.creada_en
+                       )) &&
+                       isValidGuia(request.resource.data, guiaId);
+      allow delete: if isAuthenticated() &&
+                       resource.data.creada_por == request.auth.uid;
+    }
+
+    // 3. Server-Managed Rate-Limit Buckets (Admin / Service Account only)
+    match /apolo_educativo_ratelimit/{bucketId} {
+      allow read, write: if false;
+    }
+
+    // 4. Default Deny-All Catch-All
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
