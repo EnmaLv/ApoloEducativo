@@ -2,12 +2,12 @@
    Cachea únicamente el cascarón estático de la PWA.
    NUNCA cachea respuestas de /api/* ni peticiones de otros orígenes. */
 
-const CACHE_SHELL = "apolo-educativo-shell-v10";
+const CACHE_SHELL = "apolo-educativo-shell-v11";
 const ARCHIVOS_SHELL = [
   "/",
   "/index.html",
-  "/estilos.css?v=20261230v10",
-  "/app.js?v=20261230v10",
+  "/estilos.css?v=20261230v11",
+  "/app.js?v=20261230v11",
   "/manifest.webmanifest",
   "/iconos/apolo.svg",
   "/iconos/apolo-192.png",

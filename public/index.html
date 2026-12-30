@@ -35,7 +35,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Lexend:wght@400;500;600;700&family=Nunito:wght@600;700;800&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/estilos.css?v=20261230v10">
+  <link rel="stylesheet" href="/estilos.css?v=20261230v11">
   <!-- Compatibilidad opcional para Telegram Mini App (carga sin bloquear) -->
   <script src="https://telegram.org/js/telegram-web-app.js" defer></script>
 </head>
@@ -198,20 +198,20 @@
     <div id="vista-estudio" class="vista-estudio" hidden>
       <!-- Navegación simple entre Chat con Apolo, Guía paso a paso y Elegir guía -->
       <nav aria-label="Vistas de estudio" class="barra-vistas">
-        <button type="button" id="btn-tab-chat" class="btn-tab" aria-current="page">
+        <button type="button" id="btn-tab-chat" class="btn-tab" aria-current="page" aria-label="Chat con Apolo">
           <span aria-hidden="true">💬</span>
-          <span>Chat con Apolo</span>
+          <span class="tab-etiqueta-larga">Chat con Apolo</span>
+          <span class="tab-etiqueta-corta">Chat</span>
         </button>
-        <button type="button" id="btn-tab-mision" class="btn-tab" aria-current="false">
+        <button type="button" id="btn-tab-mision" class="btn-tab" aria-current="false" aria-label="Guía paso a paso">
           <span aria-hidden="true">🎯</span>
-          <span>Guía paso a paso</span>
+          <span class="tab-etiqueta-larga">Guía paso a paso</span>
+          <span class="tab-etiqueta-corta">Guía</span>
         </button>
-        <button type="button" id="btn-tab-guias" class="btn-tab" aria-current="false">
+        <button type="button" id="btn-tab-guias" class="btn-tab" aria-current="false" aria-label="Elegir guía">
           <span aria-hidden="true">📚</span>
-          <span>Elegir guía</span>
-        </button>
-        <button type="button" id="btn-instalar-pwa" class="btn-tab btn-instalar" hidden>
-          Instalar app
+          <span class="tab-etiqueta-larga">Elegir guía</span>
+          <span class="tab-etiqueta-corta">Guías</span>
         </button>
       </nav>
 
@@ -320,7 +320,7 @@
               class="chat-input"
               rows="1"
               maxlength="600"
-              placeholder="Pregúntale a Apolo o pídele ayuda con tu tarea…"
+              placeholder="Escribe o habla con Apolo…"
               enterkeyhint="send"
             ></textarea>
             <button
@@ -477,6 +477,9 @@
 
   <footer class="pie">
     <p>Apolo Educativo · Aprender paso a paso con calma y accesibilidad.</p>
+    <button type="button" id="btn-instalar-pwa" class="btn-instalar-pie" hidden>
+      📲 Instalar app
+    </button>
     <button type="button" id="btn-modo-profe-pie" class="btn-enlace-pie" aria-haspopup="dialog">
       Panel Docente (crear guías con IA)
     </button>
@@ -802,6 +805,6 @@
     </div>
   </dialog>
 
-  <script src="/app.js?v=20261230v10" defer></script>
+  <script src="/app.js?v=20261230v11" defer></script>
 </body>
 </html>
